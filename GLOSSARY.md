@@ -33,7 +33,7 @@ A series of **Turns** that follow each other. The **Companion** forgets it when 
 _Avoid_: Chat, thread
 
 **Turn**:
-One **Press**, what the child says during it, and the **Companion**'s reply. The next **Press** starts a new turn, even if the reply has not ended.
+One **Press**, what the child says during it, and the **Companion**'s reply. A **Tap** is not a turn.
 _Avoid_: Exchange, round
 
 **Press**:
