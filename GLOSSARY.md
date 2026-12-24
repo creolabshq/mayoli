@@ -29,7 +29,7 @@ The app an adult uses to install, follow and adjust a **Robot**.
 _Avoid_: Companion app
 
 **Conversation**:
-A series of **Turns** that follow each other. When it ends, the **Companion** forgets it, and only a **Danger record** can stay.
+A series of **Turns** that follow each other. When it ends, the **Companion** forgets every word of it, except those in a **Danger record**.
 _Avoid_: Chat, thread
 
 **Turn**:

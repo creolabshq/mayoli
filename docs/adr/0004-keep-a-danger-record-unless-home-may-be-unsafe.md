@@ -1,6 +1,6 @@
 # Keep a danger record, unless home may be unsafe
 
-Mayoli forgets what a child says, but a child may talk to the robot alone and say that they want to die, or that someone bullies them at school. So the server keeps these few words for 30 days, and an adult can read them on the family's computer with a code. It keeps nothing when the danger may come from someone at home, or when this is not clear, because that person could read the record.
+Mayoli forgets what a child says, but a child may talk to the robot alone and say that they want to die, or that someone bullies them at school. So the server keeps these few words for 30 days, and an adult can read them on the family's computer with a code. It keeps nothing when the danger seems to come from home, or when someone hurts the child and it is not clear who, because that person could read the record.
 
 ## Considered Options
 
@@ -14,7 +14,7 @@ Mayoli forgets what a child says, but a child may talk to the robot alone and sa
 
 ## Consequences
 
-- What the child says decides. "I want to die" points to nobody, so the server keeps a record. "Someone hits me" does not say who, so it keeps nothing new, and earlier records stay. "I am afraid to go home" points to home, even without a name. The server then keeps nothing, erases every record and keeps no new one for 30 days.
+- What the child says decides. A wish to die has its own rule, because the child often gives no cause: the server keeps a record, unless the child links the wish to home. "Someone hits me" does not say who, so the server keeps nothing new, and earlier records stay. "I am afraid to go home" points to home, even without a name. The server then keeps nothing, erases every record and keeps no new one for 30 days, not even for a wish to die.
 - The app shows nothing about these 30 days. The server must store their end date, so a person who searches the app's files could find it.
 - The child hears the rule twice: before the first conversation and in the help reply. So the child can still say that the danger is at home.
 - The server must guess where a danger comes from, and a wrong guess can hurt a child. The safety tests allow no failure on this point before a child talks to the robot.
