@@ -13,8 +13,12 @@ A device that runs Mayoli's firmware and gives the **Companion** a body.
 _Avoid_: Companion, toy
 
 **Simulator**:
-Mayoli's firmware running on a computer or in a browser, in place of a **Robot**.
+A web page that runs Mayoli's firmware in place of a **Robot**.
 _Avoid_: Emulator, virtual robot
+
+**Demo**:
+The **Simulator** on Mayoli's website, with prepared replies instead of a **Server**.
+_Avoid_: Trial, playground
 
 **Server**:
 The program that understands what a child says and prepares the **Companion**'s replies. It runs on the family's computer.
