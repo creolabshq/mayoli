@@ -33,8 +33,20 @@ A series of **Turns** that follow each other. The **Companion** forgets it when 
 _Avoid_: Chat, thread
 
 **Turn**:
-One press by the child, what the child then says, and the **Companion**'s reply.
+One **Press**, what the child says during it, and the **Companion**'s reply. A **Tap** is not a turn.
 _Avoid_: Exchange, round
+
+**Press**:
+The time a hand stays on top of a **Robot**'s head. The microphone is on only during a press.
+_Avoid_: Click, push
+
+**Tap**:
+A short **Press** without speech. It silences the **Companion** and keeps the **Conversation**.
+_Avoid_: Click, pat
+
+**Stop**:
+A long touch on a **Robot**'s screen, or the same command in the **Parent app**. It silences the **Companion** and ends the **Conversation**.
+_Avoid_: Pause, mute
 
 **Face**:
 A pixel drawing that a **Robot** shows on its screen for a state, a mood or a character.
