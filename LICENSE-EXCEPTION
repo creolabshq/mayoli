@@ -1,0 +1,17 @@
+Additional permissions under section 7 of the GNU Affero General Public License, version 3
+
+Copyright (C) 2026 Creolabs
+
+The copyright holders of Mayoli add these permissions to every part of Mayoli that they license under the GNU Affero General Public License. They also apply if you choose a later version of that license.
+
+1. Radio libraries
+
+"Radio Libraries" means the Wi-Fi, Bluetooth, coexistence and PHY libraries that Espressif publishes without source code for the ESP32-S3.
+
+If you modify this program, or any covered work, by linking or combining it with the Radio Libraries (or a modified version of them), the licensors of this program grant you additional permission to convey the resulting work. The Corresponding Source, also for section 13, need not include the source code of the Radio Libraries. It must name the version of each Radio Library and say where to get it. The rest of the Corresponding Source is still required. The duty to give Installation Information in section 6 stays.
+
+2. App stores
+
+You may convey an app that contains this program, or a covered work based on it, in non-source form through the Apple App Store, TestFlight or Google Play, even if the store adds terms or technical measures that conflict with this license. You must comply with this license in all other respects, add no restriction of your own, and offer everyone the complete Corresponding Source of that exact version, at no charge, under this license. This permission does not cover firmware.
+
+These permissions change nothing else in the license. You may remove them from your copy, as section 7 says.
