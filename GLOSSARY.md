@@ -29,7 +29,7 @@ The app an adult uses to install, follow and adjust a **Robot**.
 _Avoid_: Companion app
 
 **Conversation**:
-A series of **Turns** that follow each other. The **Companion** forgets it when it ends.
+A series of **Turns** that follow each other. When it ends, the **Companion** forgets every word of it, except those in a **Danger record**.
 _Avoid_: Chat, thread
 
 **Turn**:
@@ -47,6 +47,14 @@ _Avoid_: Click, pat
 **Stop**:
 A long touch on a **Robot**'s screen, or the same command in the **Parent app**. It silences the **Companion** and ends the **Conversation**.
 _Avoid_: Pause, mute
+
+**Help reply**:
+A fixed reply to a child who may be in danger. It sends the child to an adult they trust, gives a help number and ends the **Conversation**.
+_Avoid_: Alert, refusal
+
+**Danger record**:
+The few words that the **Server** keeps for a limited time when a child speaks of a danger that clearly does not come from home. An adult reads them on the family's computer.
+_Avoid_: Alert, log, report
 
 **Face**:
 A pixel drawing that a **Robot** shows on its screen for a state, a mood or a character.
