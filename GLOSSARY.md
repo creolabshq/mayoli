@@ -49,11 +49,11 @@ A long touch on a **Robot**'s screen, or the same command in the **Parent app**.
 _Avoid_: Pause, mute
 
 **Help reply**:
-A fixed reply to a child who may be in danger. It sends the child to an adult, gives a help number and ends the **Conversation**.
+A fixed reply to a child who may be in danger. It sends the child to an adult they trust, gives a help number and ends the **Conversation**.
 _Avoid_: Alert, refusal
 
 **Danger record**:
-The few words that the **Server** keeps when a child speaks of a danger that clearly does not come from home. An adult reads them on the family's computer.
+The few words that the **Server** keeps for a limited time when a child speaks of a danger that clearly does not come from home. An adult reads them on the family's computer.
 _Avoid_: Alert, log, report
 
 **Face**:
