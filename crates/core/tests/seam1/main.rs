@@ -1,19 +1,35 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
+mod access;
 mod adapter_feedback;
 mod commands;
+mod continuity;
 mod full_quiz;
 mod validation_and_recovery;
 
 use std::collections::VecDeque;
 
 use mayoli_core::{
-    Action, ActionId, Core, CoreSnapshot, DrawStrategy, Effect, EffectBatch, Event, HostProposal,
-    HostTurnRequest, ListenId, ListenMode, ListeningIndicator, MicState, PhaseKind, QuestionId,
-    QuizConfig, ReplyId, RequestAttempt, SpokenPrompt, StepNotice, StepOutput, TargetCapabilities,
-    TurnStageKind, Verdict, ask_question, confirm_correct, give_hint, reply_text,
-    reveal_after_errors, reveal_skipped,
+    AccessEvent, Action, ActionId, CodeId, Configuration, Core, CoreSnapshot, DeviceId,
+    DrawStrategy, Effect, EffectBatch, Event, HostProposal, HostTurnRequest, ListenId, ListenMode,
+    ListeningIndicator, MicState, PhaseKind, QuestionId, QuizConfig, Reauthenticated, ReplyId,
+    RequestAttempt, Route, SpokenPrompt, StepNotice, StepOutput, TargetCapabilities, TurnStageKind,
+    Verdict, VoiceLink, ask_question, confirm_correct, give_hint, reply_text, reveal_after_errors,
+    reveal_skipped,
 };
+
+const CONTROLLER: DeviceId = DeviceId(1);
+const LAN: VoiceLink = VoiceLink {
+    host: CONTROLLER,
+    route: Route::Lan,
+};
+
+fn configure(by: DeviceId, change: Configuration) -> Event {
+    Event::Access(AccessEvent::Configure {
+        by: Reauthenticated(by),
+        change,
+    })
+}
 
 pub struct SimulatedTarget {
     pub core: Core,
@@ -36,6 +52,46 @@ impl SimulatedTarget {
         draw_strategy: DrawStrategy,
     ) -> Self {
         let core = Core::new(config, capabilities, draw_strategy).expect("valid core setup");
+        let mut target = Self::from_core(core);
+        target.connect(LAN);
+        target
+    }
+
+    fn unpaired() -> Self {
+        Self::from_core(
+            Core::new(
+                QuizConfig::v1_preset(),
+                TargetCapabilities::full_robot(),
+                DrawStrategy::CatalogOrder,
+            )
+            .expect("valid core setup"),
+        )
+    }
+
+    fn grant(&self, by: DeviceId, link: VoiceLink) -> Event {
+        configure(
+            by,
+            Configuration::Authorize {
+                link,
+                revision: self.core.access().revision(),
+            },
+        )
+    }
+
+    fn connect(&mut self, link: VoiceLink) {
+        let code = CodeId(2);
+        self.step(Event::Access(AccessEvent::PairingGesture(code)));
+        self.step(Event::Access(AccessEvent::PairController {
+            device: CONTROLLER,
+            code,
+            approved_by: None,
+        }));
+        self.step(configure(CONTROLLER, Configuration::SelectHost(link.host)));
+        self.step(self.grant(CONTROLLER, link));
+        self.step(Event::HostReady(link));
+    }
+
+    fn from_core(core: Core) -> Self {
         Self {
             core,
             spoken: Vec::new(),
@@ -49,6 +105,14 @@ impl SimulatedTarget {
             pending_speech: None,
             pending_mic: None,
         }
+    }
+
+    fn v1_desktop() -> Self {
+        Self::new(
+            QuizConfig::v1_preset(),
+            TargetCapabilities::desktop(),
+            DrawStrategy::CatalogOrder,
+        )
     }
 
     pub fn v1_robot() -> Self {
@@ -93,7 +157,14 @@ impl SimulatedTarget {
                     self.indicators.push(indicator);
                     self.pending_actions.push_back(action_id);
                 }
-                Action::OpenMic { action_id, .. } => {
+                Action::OpenMic {
+                    action_id,
+                    destination,
+                    ..
+                } => {
+                    assert_eq!(snapshot.connected, Some(destination));
+                    assert!(self.core.access().allows(destination));
+                    assert!(snapshot.incident.is_none());
                     self.pending_mic = Some(action_id);
                     self.pending_actions.push_back(action_id);
                 }
@@ -103,12 +174,23 @@ impl SimulatedTarget {
                     }
                 }
                 Action::RequestHostTurn(request) => {
+                    assert_eq!(snapshot.connected, Some(request.destination));
+                    assert_ne!(snapshot.phase, PhaseKind::Paused);
                     self.host_requests.push(request);
                 }
                 Action::ClearExchange { listen_id } => {
                     self.cleared_exchanges.push(listen_id);
                 }
-                Action::Express(_) => {}
+                Action::RequestPauseCommand {
+                    listen_id,
+                    destination,
+                    ..
+                } => {
+                    assert_eq!(snapshot.connected, Some(destination));
+                    assert_eq!(snapshot.phase, PhaseKind::Paused);
+                    assert_eq!(snapshot.active_listen_id, Some(listen_id));
+                }
+                Action::Express(_) | Action::StopSending | Action::AlertAdult(_) => {}
                 Action::HeadMotion { action_id, .. } => {
                     self.pending_actions.push_back(action_id);
                 }
@@ -146,28 +228,17 @@ impl SimulatedTarget {
         self.settle_adapter();
         self.step(Event::WakeGesture);
         self.settle_adapter();
-        let listen_id = self.active_listen_id();
-        self.step(Event::SpeechCaptured { listen_id });
-        self.settle_adapter();
-        self.step(Event::HostProposal(proposal(
-            listen_id,
-            RequestAttempt::Initial,
-            Verdict::AcceptPlay,
-            &[Effect::StartGame],
-        )));
-        self.settle_adapter();
+        self.submit_turn(Verdict::AcceptPlay, &[Effect::StartGame]);
     }
 
     pub fn submit_turn(&mut self, verdict: Verdict, effects: &[Effect]) {
         let listen_id = self.active_listen_id();
         self.step(Event::SpeechCaptured { listen_id });
         self.settle_adapter();
-        self.step(Event::HostProposal(proposal(
-            listen_id,
-            RequestAttempt::Initial,
-            verdict,
-            effects,
-        )));
+        self.step(Event::HostProposal(HostProposal {
+            source: self.snapshot().connected.expect("voice link"),
+            ..proposal(listen_id, RequestAttempt::Initial, verdict, effects)
+        }));
         self.settle_adapter();
     }
 
@@ -211,6 +282,8 @@ impl SimulatedTarget {
             | TurnStageKind::Speaking
             | TurnStageKind::ArmingListening
             | TurnStageKind::AwaitingHost
+            | TurnStageKind::WaitingForResumeGesture
+            | TurnStageKind::WaitingForHost
             | TurnStageKind::PausedMicOff
             | TurnStageKind::WaitingForRetryGesture => {
                 assert_eq!(snapshot.mic, MicState::Off);
@@ -247,6 +320,7 @@ pub fn proposal(
     items: &[Effect],
 ) -> HostProposal {
     HostProposal {
+        source: LAN,
         listen_id,
         attempt,
         verdict,

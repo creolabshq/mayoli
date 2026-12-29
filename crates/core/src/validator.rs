@@ -542,28 +542,9 @@ fn validate_paused(
                 transition: BatchTransition::FinishToRest,
             })
         }
-        Verdict::AskClarification | Verdict::AskRepeatUnclear => {
-            if parsed.transition.is_some() {
-                return Err(BatchRejection::ForbiddenEffectForVerdict);
-            }
-            if !parsed.repeat_prompt {
-                let _ = require_reply_kind(parsed.speak, |kind| {
-                    matches!(kind, ReplyKind::AskRepeatUnclear | ReplyKind::PausedPrompt)
-                })?;
-            }
-            Ok(ValidatedBatch {
-                consume_attempt: 0,
-                consume_hint: 0,
-                award_points: 0,
-                awaiting_confirmation: None,
-                speak: parsed.speak_reply(),
-                repeat_prompt: parsed.repeat_prompt,
-                express: parsed.express,
-                head_motion: parsed.head_motion,
-                transition: BatchTransition::Stay,
-            })
-        }
-        Verdict::AcceptPlay
+        Verdict::AskClarification
+        | Verdict::AskRepeatUnclear
+        | Verdict::AcceptPlay
         | Verdict::DeclinePlay
         | Verdict::CorrectAnswer
         | Verdict::WrongAnswer

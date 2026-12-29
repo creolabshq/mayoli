@@ -1,19 +1,14 @@
 use mayoli_core::{
-    Action, ActionFailure, Command, Core, DrawStrategy, Effect, Event, ListeningIndicator,
-    MicState, PhaseKind, QUESTION_CAT, QuizConfig, RequestAttempt, STOP_ACK, SpokenPrompt,
-    StepNotice, TRY_AGAIN_AFTER_FAILURE, TargetCapabilities, TurnStageKind, Verdict,
+    Action, ActionFailure, Command, Effect, Event, ListeningIndicator, MicState, PhaseKind,
+    QUESTION_CAT, RequestAttempt, STOP_ACK, SpokenPrompt, StepNotice, TRY_AGAIN_AFTER_FAILURE,
+    TurnStageKind, Verdict,
 };
 
 use crate::{SimulatedTarget, ask, confirm, proposal};
 
 #[test]
 fn mic_opens_only_after_speech_and_listening_indicator_both_complete() {
-    let mut core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::full_robot(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut core = SimulatedTarget::v1_robot().core;
 
     let ready_out = core.handle(Event::Ready);
     let wake_speech = ready_out
@@ -86,12 +81,7 @@ fn mic_opens_only_after_speech_and_listening_indicator_both_complete() {
 
 #[test]
 fn late_speech_or_indicator_completion_after_stop_never_reopens_mic() {
-    let mut core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::full_robot(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut core = SimulatedTarget::v1_robot().core;
 
     let wake_out = core.handle(Event::WakeGesture);
     let offer_speech = wake_out
@@ -244,12 +234,7 @@ fn vocal_stop_ack_completion_never_reopens_mic() {
 
 #[test]
 fn action_failures_keep_mic_closed_and_preserve_progress() {
-    let mut core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::full_robot(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut core = SimulatedTarget::v1_robot().core;
 
     let wake_out = core.handle(Event::WakeGesture);
     let offer_speech = wake_out
@@ -283,15 +268,15 @@ fn action_failures_keep_mic_closed_and_preserve_progress() {
         failed_indicator.notice,
         Some(StepNotice::ListeningIndicatorFailed(indicator_action))
     );
+    assert!(failed_indicator.actions.contains(&Action::AlertAdult(
+        mayoli_core::CriticalIncident::ListeningIndicator
+    )));
+    assert!(failed_indicator.actions.contains(&Action::StopSending));
+    assert!(!core.access().allows(crate::LAN));
     assert_eq!(core.snapshot().phase, PhaseKind::Resting);
     assert_eq!(core.snapshot().mic, MicState::Off);
 
-    let mut speech_fail_core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut speech_fail_core = SimulatedTarget::v1_desktop().core;
     let wake2 = speech_fail_core.handle(Event::WakeGesture);
     let offer_speech2 = wake2
         .actions
@@ -312,12 +297,7 @@ fn action_failures_keep_mic_closed_and_preserve_progress() {
     );
     assert_eq!(speech_fail_core.snapshot().mic, MicState::Off);
 
-    let mut mic_fail = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut mic_fail = SimulatedTarget::v1_desktop().core;
     let w = mic_fail.handle(Event::WakeGesture);
     let s = w
         .actions
@@ -470,12 +450,7 @@ fn head_motion_completion_and_failure_never_open_mic_or_penalize_child() {
 fn failed_brief_instructions_retry_replays_instructions_before_first_question() {
     use mayoli_core::BRIEF_INSTRUCTIONS;
 
-    let mut core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut core = SimulatedTarget::v1_desktop().core;
 
     let wake = core.handle(Event::WakeGesture);
     let offer_speech = wake
@@ -568,12 +543,7 @@ fn failed_brief_instructions_retry_replays_instructions_before_first_question() 
 fn failed_wake_invitation_can_retry_and_paused_retry_rearms_pause_listening() {
     use mayoli_core::{PAUSED_PROMPT, WAKE_INVITATION};
 
-    let mut core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut core = SimulatedTarget::v1_desktop().core;
 
     let first_ready = core.handle(Event::Ready);
     let wake_speech = first_ready

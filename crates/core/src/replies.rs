@@ -16,6 +16,8 @@ pub const WRONG_TRY_AGAIN: ReplyId = ReplyId(12);
 pub const OFFER_SKIP: ReplyId = ReplyId(13);
 pub const SILENCE_REPROMPT: ReplyId = ReplyId(14);
 pub const HOST_NOT_READY: ReplyId = ReplyId(15);
+pub const HOST_DISCONNECTED: ReplyId = ReplyId(16);
+pub const RESUME_GESTURE: ReplyId = ReplyId(17);
 
 const ASK_QUESTION_BASE: u16 = 1000;
 const CONFIRM_CORRECT_BASE: u16 = 2000;
@@ -47,6 +49,8 @@ pub enum ReplyKind {
     OfferSkip,
     SilenceReprompt,
     HostNotReady,
+    HostDisconnected,
+    ResumeGesture,
     AskQuestion(QuestionId),
     ConfirmCorrect(QuestionId),
     GiveHint(QuestionId),
@@ -105,6 +109,8 @@ pub fn reply_kind(reply: ReplyId) -> Option<ReplyKind> {
         OFFER_SKIP => Some(ReplyKind::OfferSkip),
         SILENCE_REPROMPT => Some(ReplyKind::SilenceReprompt),
         HOST_NOT_READY => Some(ReplyKind::HostNotReady),
+        HOST_DISCONNECTED => Some(ReplyKind::HostDisconnected),
+        RESUME_GESTURE => Some(ReplyKind::ResumeGesture),
         other => question_reply_kind(other),
     }
 }
@@ -145,6 +151,10 @@ pub fn reply_text(reply: ReplyId) -> Option<&'static str> {
         ReplyKind::HostNotReady => {
             Some("Je ne peux pas encore t’entendre. Demande à un grand de m’aider.")
         }
+        ReplyKind::HostDisconnected => Some(
+            "Je ne peux plus t’entendre. Je garde ta partie. Pour arrêter, garde ta main sur ma tête.",
+        ),
+        ReplyKind::ResumeGesture => Some("Je suis là. Touche ma tête pour continuer."),
         ReplyKind::AskQuestion(id) => quiz_entry(id).map(|entry| entry.question_text),
         ReplyKind::ConfirmCorrect(id) => quiz_entry(id).map(|entry| entry.confirm_text),
         ReplyKind::GiveHint(id) => quiz_entry(id).map(|entry| entry.hint_text),
