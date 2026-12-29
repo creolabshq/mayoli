@@ -1,5 +1,8 @@
 # mayoli
 
+Le [banc StackChan K151](apps/k151/README.md) réutilise le cœur Rust du jeu.
+Avant toute écriture sur un robot, vérifier le [retour au firmware officiel et la sauvegarde de la calibration](apps/k151/RECOVERY.md).
+
 ## License
 
 Copyright (C) 2026 Creolabs

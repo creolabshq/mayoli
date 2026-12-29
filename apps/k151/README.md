@@ -1,0 +1,168 @@
+# Banc StackChan K151
+
+**Avant toute écriture, suivre [la procédure de retour et de sauvegarde](RECOVERY.md).**
+Aucun K151 n’a été flashé pour ce travail. La calibration, le retour constructeur,
+les mesures sur carte et les essais de lisibilité restent à réaliser.
+
+Le banc de [#56](https://github.com/creolabshq/mayoli/issues/56) fait jouer un
+scénario court au vrai `mayoli-core` sans hôte connecté. Le cœur choisit les
+répliques, valide les propositions simulées et décide quand ouvrir le micro.
+Les tests hôte remplacent la carte via `Board`. Seul `firmware/` exige Xtensa.
+Il compile le cœur sans options par défaut et utilise `std` pour ESP-IDF 6.1.1.
+
+## Compiler sans robot
+
+Depuis la racine, `cargo test -p mayoli-k151` exerce le banc et le rendu 320 × 240.
+Pour le binaire, prévoir Rustup, [espup](https://github.com/esp-rs/espup),
+Git, Python 3.12 avec venv, CMake, Ninja, les [prérequis ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32s3/get-started/linux-macos-setup.html),
+eSpeak NG, FFmpeg et esptool 5 dans le PATH. Utiliser un shell dédié au worktree.
+Le premier build télécharge les outils et composants manquants.
+
+```bash
+set -e
+cargo fmt --manifest-path apps/k151/firmware/Cargo.toml -- --check
+export BENCH="$PWD/target/k151-tools"
+mkdir -p "$BENCH"
+export CARGO_HOME="$BENCH/cargo" XDG_CACHE_HOME="$BENCH/cache"
+export PIP_CACHE_DIR="$BENCH/pip" ESP_COMPONENTS_CACHE_PATH="$BENCH/components"
+export IDF_TOOLS_PATH="$BENCH/idf-tools" ESP_IDF_TOOLS_INSTALL_DIR="custom:$BENCH/idf-tools"
+export PATH="$CARGO_HOME/bin:$PATH"
+cargo +stable install ldproxy --version 0.3.5 --locked
+export HOME="$BENCH" RUSTUP_HOME="$BENCH/rustup"
+unset IDF_PATH IDF_PYTHON_ENV_PATH CARGO_TARGET_DIR
+espup install --std --targets esp32s3 --toolchain-version 1.100.0.0 --export-file "$BENCH/export-esp.sh"
+source "$BENCH/export-esp.sh"
+cd apps/k151/firmware
+cargo +esp build --release --locked
+cargo +esp clippy --release --locked --all-targets -- -D warnings
+dir=target/xtensa-esp32s3-espidf/release
+esptool --chip esp32s3 elf2image --flash-size 16MB --flash-mode qio --flash-freq 80m \
+    -o "$dir/mayoli.bin" "$dir/mayoli-k151-firmware"
+esptool --chip esp32s3 image-info "$dir/mayoli.bin"
+test "$(wc -c < "$dir/mayoli.bin")" -le $((0x4f0000))
+```
+
+Avec ESP-IDF v6.1.1 déjà activé **dans ce worktree**, conserver son `IDF_PATH`
+et son environnement Python, puis choisir `ESP_IDF_TOOLS_INSTALL_DIR=fromenv`
+avant Cargo. C’est le montage utilisé pour la vérification. Conserver les deux
+fichiers de verrouillage du firmware. `esp-idf-sys` 0.39.0 utilise encore
+`libc::flock` sur ESP-IDF. Le verrouillage retient `libc` 0.2.191 et
+`rustix` 1.1.6. Réessayer la compilation Xtensa à chaque mise à jour.
+
+`mayoli.bin` contient uniquement l’application. Le contrôle de taille utilise
+un slot M5Stack de référence de 5 056 Kio. Vérifier la table **lue sur le robot**
+et les paramètres du chargeur avant de décider si l’image est compatible.
+Ne pas installer le chargeur ou la table générés par ESP-IDF.
+
+## Ce que mesure le build
+
+Avec eSpeak NG 1.52.0 en français à 150 mots/minute et FFmpeg 8.0.1,
+`build.rs` produit du PCM mono signé 16 bits, 16 kHz, à partir de `reply_text`.
+Les clips restent dans la partition applicative. Leurs tailles varient avec
+les synthétiseurs. Cette sélection couvre le banc, pas un jeu entier.
+
+| Réplique du cœur | Octets |
+| --- | ---: |
+| 1 · réveil | 61 272 |
+| 2 · proposition du jeu | 49 978 |
+| 3 · consignes | 237 620 |
+| 5 · pause | 95 962 |
+| 1001 · question sur le chat | 66 212 |
+| **PCM embarqué** | **511 044** |
+| **Image applicative de référence, PCM inclus** | **1 696 752** |
+
+## Essais sur carte à effectuer après autorisation
+
+Isoler le banc des conversations. Utiliser un son synthétique extérieur à niveau
+modéré et une alimentation stable. Retirer la microSD. Ouvrir uniquement le
+port USB Serial/JTAG réservé au robot. Les commandes sont des caractères ASCII
+minuscules, traités entre les essais. Aucun essai ne démarre seul.
+
+1. Comparer les journaux du FT6336U et du [BSP CoreS3 4.1.0](https://github.com/espressif/esp-bsp/blob/299f29dc50455c5d696f576ff69d82d09c5c0e33/bsp/m5stack_core_s3/src/bsp_display.c#L36-L109)
+   à la révision physique. `0x10` correspond à ILI9342C, `0x12` à ILI9342E.
+   Interrompre en cas d’erreur, de repli du BSP sur C, d’inversion ou de mauvais
+   cadrage. Le BSP pilote les rails AXP2101 et l’expandeur AW9523.
+   Le PY32 commande VM_EN, coupé au démarrage.
+2. Envoyer `r` pour **Réduire les animations** (valeur par défaut). Redémarrer
+   et vérifier `reduced=true`. La NVS `mayoli/reduce` conserve ce choix.
+   Les repères restent fixes dans les deux modes. La réduction supprime
+   les mouvements de tête facultatifs. `m` doit être refusé.
+3. Envoyer `s` pour l’essai immobile. Dans les 30 s, toucher brièvement la tête
+   (Si12T, 40 ms à moins de 1 s) et relâcher. Écouter l’invitation, les consignes,
+   la question et la pause. La capture suit la fin de lecture **et** le transfert
+   complet du repère à l’écran. Le banc simule « oui » puis « pause » après
+   deux fenêtres de 3 s. Il ferme l’écoute de pause à 29,9 s, délai compté
+   dès le début du changement de repère. Vérifier encore l’écoute à 29 s
+   et le micro coupé à 30 s. La cadence réelle reste à chronométrer.
+4. Si l’essai est complet, le son audible sans perte et la calibration vérifiée,
+   dégager les deux axes. Envoyer `f` puis `m`. Refaire le même geste.
+   Le banc exige un essai immobile valide depuis le démarrage. Il lit les deux
+   zéros NVS sans valeur de secours. Au premier mouvement, il alimente les
+   servos et demande deux petits allers-retours successifs de 5° sur UART1,
+   d’abord en inclinaison puis en rotation. Vérifier le retour à la position
+   de départ. Le banc contrôle les limites, la charge et la position.
+   Il refuse le mode roue libre à limites nulles. Il ne modifie ni les limites
+   en EEPROM ni les zéros. Couper l’alimentation au premier signe de blocage.
+   Revenir à `r` après les essais.
+5. Dans des essais séparés, maintenir la tête 1 s pendant la lecture puis
+   pendant l’écoute. Vérifier l’arrêt sans reprise au relâchement. Toucher
+   **l’écran** pendant l’écoute, sans réseau. Cette commande distincte arrête
+   le banc, coupe les moteurs et le son, puis écrit et relit le masque nul
+   `mayoli/voice_routes` (réseau local et Tailscale). Une panne de repère
+   pendant le scénario impose aussi l’arrêt. Recontrôler le masque après
+   redémarrage. Le banc ne délivre aucun accord et n’envoie aucun enregistrement.
+   La gestion partagée des accords relève de [#50](https://github.com/creolabshq/mayoli/issues/50).
+6. À la distance réelle de jeu, dans plusieurs éclairages, faire identifier
+   dans le désordre **micro barré** (coupé), **yeux et sourire** (écoute)
+   et **yeux et deux barres** (pause avec écoute). Tester sans son, lecture,
+   couleur ou mouvement, avec chaque réglage. Noter distance, angle, contraste
+   mesuré (cible ≥ 3:1) et confusions. Refaire le contrôle après redémarrage.
+
+## Relevés à publier
+
+Conserver la révision de carte, le commit, la source d’alimentation et le mode.
+Répéter les essais sur batterie. Publier les pires valeurs en octets, sans
+identifiant de carte, audio, SSID ou image mémoire.
+
+| Relevé sur K151 | `s` immobile | `m` avec servos |
+| --- | --- | --- |
+| Interne 8 bits, minimum libre / plus grand bloc | non mesuré | non mesuré |
+| Interne DMA, minimum libre / plus grand bloc | non mesuré | non mesuré |
+| PSRAM 8 bits, minimum libre / plus grand bloc | non mesuré | non mesuré |
+| Marge de pile, trames reçues, crête, pertes RX / TX, scans Wi-Fi | non mesuré | non mesuré |
+| SPIFFS libre, deux versions installables, budget Wasm validé | non mesuré | non mesuré |
+
+- Le banc ouvre une [fenêtre de mesure du tas](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32s3/api-reference/system/heap_debug.html)
+  par essai. `min_free` vient du minimum ESP-IDF par capacité. `largest` est
+  le minimum des plus grands blocs contigus échantillonnés à chaque tour.
+  Ne pas additionner ces mémoires qui se recouvrent. `stack` indique la marge
+  minimale de la tâche principale depuis son démarrage.
+- L’écran utilise une bande DMA de 20 lignes. Le Wi-Fi effectue des balayages
+  passifs en boucle, sans association. `scans` compte les succès. Refaire les
+  mesures avec un hôte connecté et des reconnexions pour [#57](https://github.com/creolabshq/mayoli/issues/57).
+- Le bus I²S utilise six blocs stéréo de 10 ms par sens. TX fournit l’horloge
+  par du silence pendant RX. Le micro ES7210 est coupé pendant la lecture
+  sur AW88298. `frames` et `peak` indiquent le nombre de trames et la crête
+  absolue en unités PCM. Les tampons de capture sont effacés. `rx_lost` et
+  `tx_lost` comptent les débordements de file et transferts courts ou en erreur.
+  Ils ne détectent pas tous les défauts acoustiques. Vérifier aussi à l’oreille.
+  L’essai exige une pause terminée, un scan réussi, un signal non nul et zéro perte.
+
+## Plafonds initiaux à confronter aux mesures
+
+- `assets_free` vaut le total SPIFFS moins l’occupation de `assets`. En cas
+  d’échec, zéro et aucun formatage. Pour la partition de référence de 4 Mio,
+  réserver 1 Mio pour la [marge SPIFFS](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32s3/api-reference/storage/spiffs.html)
+  et 256 Kio pour les métadonnées et les mises à jour. Diviser le reste positif
+  par deux, plafonné à **1 Mio par version**, ressources et signature comprises.
+  Aucun paquet n’est écrit par le banc. Vérifier ensuite la coexistence et le
+  retour à la version précédente sans sacrifier les ressources d’usine.
+- Pour [#52](https://github.com/creolabshq/mayoli/issues/52), essayer **64 Kio**
+  de mémoire linéaire, **5 ms** par appel et **1 Kio** de sortie uniquement
+  s’il reste 32 Kio internes, un bloc DMA de 8 Kio, 512 Kio libres en PSRAM
+  et un bloc PSRAM de 256 Kio. Sinon le banc propose zéro pour Wasm.
+  Mesurer aussi la pile et le coût de l’interpréteur quand il sera intégré.
+- Retenir le plus petit budget des essais valides. Refaire les deux séries
+  avec deux paquets et l’interpréteur à la limite. Réduire les plafonds si
+  l’audio perd des blocs, si la mémoire manque ou si l’arrêt prend du retard.
+  **Aucun plafond V1 définitif ne peut être déduit de la compilation seule.**

@@ -6,10 +6,11 @@
 
 ## Rust workspace
 
-Single Rust workspace (`edition = "2024"`, `resolver = "3"`, `rust-toolchain.toml` selects `stable` with `rustfmt`, `clippy`, and `riscv32imac-unknown-none-elf`; CI also checks MSRV `1.85.0`):
+The host workspace uses edition 2024 and resolver 3. `rust-toolchain.toml` selects `stable` with `rustfmt`, `clippy`, and `riscv32imac-unknown-none-elf`. CI also checks the core on Rust 1.85.0.
 
 - `crates/core` (`mayoli-core`): `#![no_std]`, zero-allocation, zero-dependency shared game core. Owns official game state (`Core`), validates every host `EffectBatch` atomically before applying it once, and emits platform-agnostic `Action`s. Keep hardware drivers, clocks, RNG syscalls, UI crates, and AI models out of `crates/core`.
-- Future workspace additions follow `#48`: `crates/host` (local French voice transcription + local AI + memory zeroization), `apps/desktop` (Rune desktop app & robotless mini-app sharing `mayoli-core`), `apps/k151` (ESP-IDF 6.1 firmware sharing `mayoli-core`; keep Xtensa-only crates in `[workspace] exclude` so host `--workspace` checks do not require the Xtensa toolchain), and `modules/` (signed game folders).
+- `apps/k151` (`mayoli-k151`) exercises the shared core with a simulated host. Keep its board interface, fixed signs, calibration checks, measurements and tests portable. Keep Xtensa-only crates in `[workspace] exclude`. `apps/k151/firmware` has its own Cargo workspace, configuration and lockfiles. It owns the ESP-IDF FFI and the drivers in `board/`.
+- Future additions follow `#48` with `crates/host` (local French voice transcription + local AI + memory zeroization), `apps/desktop` (Rune desktop app & robotless mini-app sharing `mayoli-core`), and `modules/` (signed game folders).
 
 ## Verification commands
 
@@ -24,6 +25,19 @@ cargo test --workspace
 ```
 
 Aliases in `.cargo/config.toml`: `cargo lint`, `cargo check-nostd`, `cargo lint-nostd`.
+
+## StackChan K151
+
+The five checks above run without Xtensa. For firmware changes also format from the repository root and build from the firmware directory so Cargo loads its local target configuration. Follow the [isolated toolchain setup](apps/k151/README.md).
+
+```bash
+cargo fmt --manifest-path apps/k151/firmware/Cargo.toml -- --check
+cd apps/k151/firmware
+cargo +esp build --release --locked
+cargo +esp clippy --release --locked --all-targets -- -D warnings
+```
+
+Build offline from the robot. Before any physical write, verify the [official recovery path and the two factory servo zeros](apps/k151/RECOVERY.md) on the reserved device and obtain authorization. Never erase NVS or format assets on failure. Keep dumps and credentials outside the repository. Use synthetic sound only. Report build sizes separately from physical measurements. Run the stationary trial before enabling motors. Keep budgets provisional until measured on hardware.
 
 ## Rust conventions
 

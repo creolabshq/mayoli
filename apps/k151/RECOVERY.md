@@ -1,0 +1,115 @@
+# K151 · retour au firmware officiel avant le premier essai
+
+**Aucune écriture autorisée par cette fiche.** La lecture hors carte a été répétée sur
+des données fictives. La sauvegarde et le retour sur robot restent à qualifier.
+Consigner chaque preuve sur le banc. Arrêter au premier écart ou champ inconnu.
+Conserver les images, empreintes et identifiants dans un volume privé chiffré hors
+du dépôt et des journaux partagés. Une copie contient potentiellement les accès Wi-Fi.
+
+## Préparer le retour sans écrire
+
+1. Réserver un K151 de test, son port série et une alimentation stable. Retirer la
+   microSD. Noter la révision, le numéro du robot, la version officielle, la position
+   de repos et le résultat des autotests écran, micro (son synthétique) et servos.
+   Ne jamais forcer la tête. Arrêter si les moteurs frottent ou si l’origine est douteuse.
+2. Suivre la [notice M5Stack](https://docs.m5stack.com/en/StackChan/#restore-factory-firmware).
+   Dans M5Burner, rechercher **StackChan**, cocher **Only Official** et télécharger
+   l’image adaptée. Consigner version et empreinte. Vérifier sa disponibilité hors
+   ligne et la détection du bon port, puis quitter **avant Burn**. Privilégier
+   le câble USB-C de données de la base. Pour le mode téléchargement, maintenir
+   RST trois secondes et relâcher au voyant vert. Ne pas dissocier le compte.
+3. Dans un nouveau répertoire privé vide, avec ESP-IDF **v6.1.1** (`IDF_PATH`)
+   et esptool **5**, définir `PORT` avec le chemin stable du seul robot réservé.
+   Laisser le robot en mode téléchargement entre les lectures. Vérifier son identité,
+   [l’état des protections](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/esptool/advanced-commands.html)
+   et les 16 Mio annoncés avant de poursuivre. Secure Boot, chiffrement de flash
+   ou NVS, téléchargement restreint, lecture impossible ou identité ambiguë
+   imposent l’arrêt. Ne modifier aucun eFuse, ne jamais forcer une opération.
+
+```bash
+set -euo pipefail
+umask 077
+robot=(esptool --chip esp32s3 --port "${PORT:?}" --after no-reset)
+"${robot[@]}" get-security-info
+"${robot[@]}" flash-id
+"${robot[@]}" read-mac
+```
+
+## Deux copies indépendantes et les deux zéros
+
+[Lire la flash](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/esptool/basic-commands.html#read-flash-contents-read-flash)
+deux fois. Aucun redémarrage du firmware entre les lectures. Ne jamais réutiliser
+un répertoire de sauvegarde existant.
+
+```bash
+"${robot[@]}" read-flash 0 0x1000000 original.bin
+"${robot[@]}" read-flash 0 0x1000000 second.bin
+test "$(wc -c < original.bin)" -eq 16777216
+cmp original.bin second.bin
+dd if=original.bin of=table.bin bs=4096 skip=8 count=1
+python "$IDF_PATH/components/partition_table/gen_esp32part.py" table.bin table.csv
+cat table.csv
+```
+
+Comparer **la table lue** à la [table M5Stack de référence](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/partitions.csv).
+La suite suppose exactement cette disposition, notamment `nvs` à 0x9000 sur
+0x4000 octets, `otadata` à 0xd000, deux applications de 0x4f0000 à 0x20000
+et 0x510000 et `assets` SPIFFS de 4 Mio à 0xa00000. Vérifier le journal de
+démarrage officiel et l’adresse chargée pour identifier le slot actif. Ne pas
+supposer `ota_0` actif ni compter sur un rollback automatique.
+
+```bash
+dd if=original.bin of=nvs.bin bs=4096 skip=9 count=4
+"${robot[@]}" read-flash 0x9000 0x4000 nvs-readback.bin
+cmp nvs.bin nvs-readback.bin
+tool="$IDF_PATH/components/nvs_flash/nvs_partition_tool/nvs_tool.py"
+python "$tool" -i -d none nvs.bin
+python "$tool" -f json -d minimal nvs.bin | python -c '
+import json, sys
+values = {}
+for item in json.load(sys.stdin):
+    key = item["key"]
+    if item["namespace"] == "servo" and key in ("zero_pos_1", "zero_pos_2"):
+        if key in values or item["encoding"] != "int32_t" or not 0 <= item["data"] <= 1000:
+            sys.exit("Calibration ambiguë ou invalide")
+        values[key] = item["data"]
+if len(values) != 2:
+    sys.exit("Calibration incomplète")
+print(json.dumps(values, sort_keys=True))
+' > servo.json
+sha256sum original.bin second.bin table.bin table.csv nvs.bin servo.json > SHA256SUMS
+sha256sum -c SHA256SUMS
+```
+
+Inspecter le rapport d’intégrité, y compris les CRC. Refuser toute anomalie,
+même si le programme renvoie zéro. Comparer les deux valeurs signées à celles
+du robot d’origine. Les [clés du constructeur](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/main/hal/hal_servo.cpp#L331-L353)
+sont propres au robot. Une valeur par défaut ne prouve aucune calibration.
+Vérifier une deuxième copie sur un autre support avec `sha256sum -c SHA256SUMS`.
+
+## Décider et contrôler le retour
+
+- Avant d’autoriser le premier essai, faire relire le dossier de preuves et
+  répéter le plan de retour hors ligne. Vérifier le bon port, l’accès au
+  chargeur ROM, les deux images lisibles, le slot actif, la calibration et
+  l’image officielle téléchargée. Si une preuve manque, **aucun flash**.
+- Pour un essai autorisé séparément, limiter le plan d’écriture à l’image
+  applicative dans le slot actif vérifié. Contrôler `esptool image-info`, taille
+  arrondie au secteur comprise, et les adresses. Préserver le chargeur, la
+  table, l’autre slot, les données OTA, NVS et les ressources. Aucun effacement
+  global ou flash automatique d’un projet ESP-IDF. Les réglages de banc peuvent
+  ensuite modifier la NVS. Vérifier les zéros après chaque essai.
+- Pour revenir exactement à l’état initial avec autorisation, reprendre le
+  même robot en mode téléchargement, recontrôler identité, protections et
+  empreintes. Restaurer la copie intégrale `original.bin` du même appareil à
+  l’adresse 0 en préservant les paramètres flash. Relire les 16 Mio **avant**
+  démarrage et exiger une égalité octet par octet. Arrêter en cas d’écart.
+- Le secours constructeur **M5Burner → StackChan → Only Official → Burn →
+  port vérifié → Start** remet la version distribuée. Il peut perdre les
+  données et la calibration. Refaire les lectures et la comparaison des zéros
+  avant de commander les moteurs. Si elles échouent, maintenir les servos
+  hors tension et demander la procédure de recalibration à M5Stack.
+- Démarrer hors ligne. Contrôler version, écran, alimentation, son, test
+  microphone synthétique puis **Servo Test → Move To Home** sous surveillance.
+  Couper à la première anomalie. N’attester le retour physique qu’après ces
+  contrôles. Publier uniquement les résultats anonymisés.
