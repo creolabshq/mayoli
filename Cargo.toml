@@ -8,6 +8,7 @@ ed25519-dalek = { version = "2.2.0", default-features = false, features = ["zero
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10.9", default-features = false }
+tempfile = { version = "3.27", default-features = false }
 zeroize = { version = "1.8", default-features = false }
 
 [workspace.package]
