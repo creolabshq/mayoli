@@ -1,0 +1,10 @@
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.aarch64-pc-windows-msvc]
+linker = "rust-lld"
+
+[alias]
+lint = "clippy --workspace --all-targets -- -D warnings"
+check-nostd = "check -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf"
+lint-nostd = "clippy -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf -- -D warnings"
