@@ -1,0 +1,5 @@
+Associe les mots aux lettres en respectant l'ordre.
+« chien » = A, annoncer chat
+« chat » = B, annoncer chien
+« {annonce}, {premier} » = C, ordre inversé, terminé
+« {premier}, {annonce} » = D, même ordre, réessayer

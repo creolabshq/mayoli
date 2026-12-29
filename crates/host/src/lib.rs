@@ -1,0 +1,203 @@
+pub mod link;
+mod module;
+#[cfg(feature = "native")]
+pub mod native;
+
+pub use module::Module;
+
+use mayoli_core::{HostProposal, HostTurnRequest};
+use std::fmt;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use zeroize::{Zeroize, Zeroizing};
+
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Error {
+    Busy,
+    InvalidModel,
+    OutOfMemory,
+    Engine,
+    Interrupted,
+    InvalidInput,
+    Malformed,
+    Link,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "Hôte déjà occupé",
+            Self::InvalidModel => "Modèle absent ou invalide",
+            Self::OutOfMemory => "Mémoire insuffisante. Libérez de la mémoire et réessayez.",
+            Self::Engine => "Moteur local indisponible",
+            Self::Interrupted => "Échange interrompu",
+            Self::InvalidInput => "Entrée du tour invalide",
+            Self::Malformed => "Décision illisible",
+            Self::Link => "Échec de la liaison chiffrée",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub struct Model {
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
+impl Model {
+    pub fn verify(&self, mut source: impl Read) -> Result<(), Error> {
+        let mut hash = Sha256::new();
+        let size = std::io::copy(
+            &mut source.by_ref().take(self.size.saturating_add(1)),
+            &mut hash,
+        )
+        .map_err(|_| Error::InvalidModel)?;
+        if size != self.size || hash.finalize()[..] != self.sha256 {
+            return Err(Error::InvalidModel);
+        }
+        Ok(())
+    }
+}
+
+pub struct Host<S, J>(Mutex<(S, J)>);
+
+pub struct Game<'a, S, J>(MutexGuard<'a, (S, J)>);
+
+impl<S, J> Host<S, J> {
+    pub fn new(speech: S, judge: J) -> Self {
+        Self(Mutex::new((speech, judge)))
+    }
+
+    pub fn start(&self) -> Result<Game<'_, S, J>, Error> {
+        self.0.try_lock().map(Game).map_err(|err| match err {
+            TryLockError::WouldBlock => Error::Busy,
+            TryLockError::Poisoned(_) => Error::Engine,
+        })
+    }
+}
+
+pub const MAX_SAMPLES: usize = 16_000 * 30;
+pub const MAX_TEXT: usize = 2048;
+
+#[derive(Default)]
+pub struct Cancel {
+    interrupted: AtomicBool,
+    #[cfg(feature = "native")]
+    process: Mutex<Option<native::Process>>,
+}
+
+impl Cancel {
+    pub fn interrupt(&self) {
+        self.interrupted.store(true, Ordering::Release);
+        #[cfg(feature = "native")]
+        if let Ok(mut process) = self.process.lock() {
+            drop(process.take());
+        }
+    }
+
+    pub fn check(&self) -> Result<(), Error> {
+        if self.interrupted.load(Ordering::Acquire) {
+            return Err(Error::Interrupted);
+        }
+        Ok(())
+    }
+}
+
+pub enum Input<'a> {
+    Text {
+        words: &'a mut str,
+        uncertain: bool,
+    },
+    Audio {
+        samples: &'a mut [i16],
+        clipped: bool,
+    },
+}
+
+impl<'a> Input<'a> {
+    pub fn text(words: &'a mut str) -> Self {
+        Self::Text {
+            words,
+            uncertain: false,
+        }
+    }
+
+    pub fn audio(samples: &'a mut [i16]) -> Self {
+        Self::Audio {
+            samples,
+            clipped: false,
+        }
+    }
+}
+
+impl Drop for Input<'_> {
+    fn drop(&mut self) {
+        match self {
+            Self::Text { words, .. } => words.zeroize(),
+            Self::Audio { samples, .. } => samples.zeroize(),
+        }
+    }
+}
+
+pub struct Transcript {
+    pub words: Zeroizing<String>,
+    pub uncertain: bool,
+}
+
+pub trait Transcriber {
+    fn french(&mut self, pcm: &[i16], cancel: &Cancel) -> Result<Transcript, Error>;
+}
+
+pub trait Judge {
+    fn choose(
+        &mut self,
+        instructions: &str,
+        words: &str,
+        choices: u8,
+        cancel: &Cancel,
+    ) -> Result<u8, Error>;
+}
+
+impl<S: Transcriber, J: Judge> Game<'_, S, J> {
+    pub fn turn(
+        &mut self,
+        request: HostTurnRequest,
+        module: &Module,
+        mut input: Input<'_>,
+        cancel: &Cancel,
+    ) -> Result<HostProposal, Error> {
+        cancel.check()?;
+        let transcript;
+        let (speech, judge) = &mut *self.0;
+        let (words, uncertain) = match &mut input {
+            Input::Text { words, uncertain } => (&**words, *uncertain),
+            Input::Audio { samples, clipped } => {
+                if samples.is_empty() || samples.len() > MAX_SAMPLES {
+                    return Err(Error::InvalidInput);
+                }
+                transcript = speech.french(samples, cancel)?;
+                (*samples).zeroize();
+                (transcript.words.as_str(), *clipped || transcript.uncertain)
+            }
+        };
+        cancel.check()?;
+        if words.len() > MAX_TEXT {
+            return Err(Error::InvalidInput);
+        }
+        let (prompt, choices) =
+            module.instructions(request, uncertain || words.trim().is_empty())?;
+        let index = judge.choose(&prompt, words, choices, cancel)?;
+        cancel.check()?;
+        let (verdict, effects) = module.decide(index)?;
+        Ok(HostProposal {
+            listen_id: request.listen_id,
+            attempt: request.attempt,
+            verdict,
+            effects,
+        })
+    }
+}

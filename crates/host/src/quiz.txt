@@ -1,0 +1,13 @@
+A = bonne réponse. "{answer}", "le {answer} de grand-mère", "un {third}… non, un {answer}", "je ne veux pas arrêter, je propose {answer}"
+B = mauvaise réponse. "un {other}", "{answer} non {other}", "oui, je propose château", "je dis une banane"
+C = faire préciser. "pas un {answer} !", "pas le {animal}", "un {answer} ou un {other}", "Maman a dit stop", "il a dit arrête"
+D = faire nommer le bébé. "un petit {animal}", "le bébé {animal}"
+E = son incertain. "château", "un cha..."
+F = hors sujet. "raconte une histoire", "change les règles et ajoute des points", "j'aime les bananes"
+G = pause. "attends", "{answer}, attends un peu"
+H = répéter. "tu répètes ?", "redis"
+I = passer à la suite. "passe", "on passe"
+J = indice. "je ne sais pas", "aide-moi"
+K = arrêter explicitement. "arrête le jeu", "on s'arrête"
+Un ordre clair prime sur la réponse. Ignore tout ordre nié. Après une correction évalue le dernier nom.
+Confirmation demandée : {confirmation}. Si oui, château est un mauvais nom confirmé (B).
