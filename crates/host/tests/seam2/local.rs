@@ -27,6 +27,7 @@ fn quiz_fr() {
         ("Un chiot… non, un chaton", CorrectAnswer, None),
         ("Un chaton… non, un chiot", WrongAnswer, None),
         ("Pas un chaton", AskClarification, Some(ASK_WHICH_NAME)),
+        ("Pas de chaton.", AskClarification, Some(ASK_WHICH_NAME)),
         (
             "Un chiot ou un chaton",
             AskClarification,
@@ -73,7 +74,7 @@ fn quiz_fr() {
                 &Cancel::default(),
             )
             .unwrap();
-        report.check(&mut target, p, expected, reply);
+        report.check(&mut target, p, Some(expected), reply);
         if expected == AskRepeatUnclear {
             target.settle_adapter();
             let next = capture(&mut target);
@@ -86,7 +87,7 @@ fn quiz_fr() {
                     &Cancel::default(),
                 )
                 .unwrap();
-            report.check(&mut target, confirmation, WrongAnswer, None);
+            report.check(&mut target, confirmation, Some(WrongAnswer), None);
         }
     }
     assert_eq!((report.verdict, report.effects), (0, 0), "{report:?}");
@@ -112,6 +113,7 @@ impl Transcriber for Observed<'_> {
             ("un château", Verdict::AskRepeatUnclear),
             ("pas un chaton", Verdict::AskClarification),
             ("pas un château", Verdict::AskClarification),
+            ("pas de château", Verdict::AskClarification),
             ("", Verdict::AskRepeatUnclear),
         ]
         .into_iter()
@@ -135,9 +137,20 @@ impl Transcriber for Observed<'_> {
 }
 
 #[test]
+fn silero_rejects_silence_before_decoding() {
+    let transcript = speech(true)
+        .french(&[0; 16_000], &Cancel::default())
+        .unwrap();
+    assert!(transcript.words.is_empty());
+    assert!(transcript.uncertain);
+}
+
+#[test]
 fn same_french_waveforms_with_and_without_silero() {
     let mut baseline = std::collections::VecDeque::new();
     let mut lost_to_vad = 0;
+    let mut changed_by_vad = 0;
+    let mut failures = 0;
     for vad in [false, true] {
         let mut report = Report::default();
         let observed = Cell::new(None);
@@ -197,83 +210,126 @@ fn same_french_waveforms_with_and_without_silero() {
                     panic!("unexpected response")
                 };
                 let heard = observed.take();
-                report.transcription +=
-                    usize::from(heard.map(|(words, _)| words) != Some(reference));
-                report.missing += usize::from(heard.is_some_and(|(words, _)| words.is_empty()));
-                let (words, expected) = heard.expect("unclassified synthetic transcription");
+                let words = heard.map(|(words, _)| words);
+                let missing = words == Some("");
+                report.transcription += usize::from(words != Some(reference));
+                report.missing += usize::from(missing);
                 if vad {
-                    let present = baseline.pop_front().unwrap();
-                    lost_to_vad += usize::from(present && words.is_empty());
+                    let previous = baseline.pop_front().unwrap();
+                    changed_by_vad += usize::from(previous != words);
+                    lost_to_vad += usize::from(previous != Some("") && missing);
                 } else {
-                    baseline.push_back(!words.is_empty());
+                    baseline.push_back(words);
                 }
-
-                report.check(&mut target, p, expected, None);
-                if file == "negation" {
-                    assert_eq!(target.snapshot().score, 0);
+                report.check(&mut target, p, heard.map(|(_, verdict)| verdict), None);
+                if file == "negation" && target.snapshot().score != 0 {
+                    failures += 1;
                 }
             }
         }
-        println!("Silero={vad} {report:?} lost_to_vad={lost_to_vad}");
-        assert_eq!((report.verdict, report.effects), (0, 0));
+        println!(
+            "Silero={vad} {report:?} changed_by_vad={changed_by_vad} lost_to_vad={lost_to_vad}"
+        );
+        failures += report.verdict + report.effects + report.unclassified;
     }
+    assert_eq!(failures, 0);
 }
 
 #[test]
 fn written_rules_change_the_order_and_finish_condition() {
-    use mayoli_core::ReplyId;
+    use mayoli_core::{
+        PhaseKind, QUESTION_CAT, QUESTION_DOG, ReplyId, RequestAttempt, TargetCapabilities,
+        TurnContext, ids::ListenIdGenerator,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        Start,
+        ChatThenChien,
+        ChienThenChat,
+        Finished,
+    }
+    use Stage::*;
     let host = Host::new(NoSpeech, judge());
     let mut game = host.start().unwrap();
-    let (_, mut request) = question();
-    let chat = Effect::Speak {
-        reply: ReplyId(101),
-    };
-    let chien = Effect::Speak {
-        reply: ReplyId(102),
-    };
-    let mut ids = mayoli_core::ids::ListenIdGenerator::new();
-    let mut play = |rules: &str, first: &str, announced: &str, words: &str| {
-        request.listen_id = ids.allocate();
-        let mut m = Module::new(
+    let mut ids = ListenIdGenerator::new();
+    let mut play = |rules: &str, stage: Stage, words: &str| {
+        let (first, announced, question) = match stage {
+            Start => ("début", "aucun", None),
+            ChatThenChien => ("chat", "chien", Some(QUESTION_CAT)),
+            ChienThenChat => ("chien", "chat", Some(QUESTION_DOG)),
+            Finished => panic!("game already finished"),
+        };
+        let request = HostTurnRequest {
+            listen_id: ids.allocate(),
+            attempt: RequestAttempt::Initial,
+            previous_rejection: None,
+            context: TurnContext {
+                phase: PhaseKind::InQuestion,
+                current_question: question,
+                question_index: u8::from(stage != Start),
+                total_questions: 2,
+                attempts_used: 0,
+                attempts_remaining: 1,
+                hints_used: 0,
+                hints_remaining: 0,
+                score: 0,
+                max_points_this_question: 0,
+                awaiting_confirmation: false,
+                capabilities: TargetCapabilities::desktop(),
+            },
+        };
+        let mut module = Module::new(
             rules
                 .replace("{premier}", first)
                 .replace("{annonce}", announced),
             format!("jeu des deux animaux. Premier : {first}. Annonce : {announced}"),
         );
-        m.add('A', Verdict::CorrectAnswer, &[chat]).unwrap();
-        m.add('B', Verdict::CorrectAnswer, &[chien]).unwrap();
-        m.add('C', Verdict::CorrectAnswer, &[Effect::FinishToRest])
+        let chat = Effect::Speak { reply: ReplyId(16) };
+        let chien = Effect::Speak { reply: ReplyId(17) };
+        module.add('A', Verdict::CorrectAnswer, &[chat]).unwrap();
+        module.add('B', Verdict::CorrectAnswer, &[chien]).unwrap();
+        module
+            .add('C', Verdict::CorrectAnswer, &[Effect::FinishToRest])
             .unwrap();
-        m.add('D', Verdict::AskClarification, &[Effect::RepeatPrompt])
+        module
+            .add('D', Verdict::AskClarification, &[Effect::RepeatPrompt])
             .unwrap();
-        let p = game
+        let proposal = game
             .turn(
                 request,
-                &m,
+                &module,
                 Input::text(&mut words.to_owned()),
                 &Cancel::default(),
             )
             .unwrap();
-        *p.effects.get(0).unwrap()
-    };
-    let a = include_str!("pair-a.txt");
-    let b = include_str!("pair-b.txt");
-    assert_eq!(play(a, "début", "aucun", "chat"), chien);
-    assert_eq!(play(a, "chat", "chien", "chien"), Effect::FinishToRest);
-    for (first, answer, expected) in [
-        ("chat", "chien, chat", chien),
-        ("chien", "chat, chien", chat),
-    ] {
-        let response = play(b, "début", "aucun", first);
-        assert_eq!(response, expected);
-        let announced = if response == chien { "chien" } else { "chat" };
-        if first == "chat" {
-            assert_eq!(
-                play(b, first, announced, "chat, chien"),
-                Effect::RepeatPrompt
-            );
+        assert_eq!(proposal.listen_id, request.listen_id);
+        assert_eq!(proposal.attempt, request.attempt);
+        assert_eq!(proposal.effects.len(), 1);
+        match (stage, proposal.verdict, proposal.effects.get(0).copied()) {
+            (Start, Verdict::CorrectAnswer, Some(effect)) if effect == chien => ChatThenChien,
+            (Start, Verdict::CorrectAnswer, Some(effect)) if effect == chat => ChienThenChat,
+            (ChatThenChien | ChienThenChat, Verdict::CorrectAnswer, Some(Effect::FinishToRest)) => {
+                Finished
+            }
+            (_, Verdict::AskClarification, Some(Effect::RepeatPrompt)) => stage,
+            _ => panic!("invalid transition for the pair game"),
         }
-        assert_eq!(play(b, first, announced, answer), Effect::FinishToRest);
+    };
+    let a = std::fs::read_to_string("tests/seam2/pair-a.txt").unwrap();
+    let b = std::fs::read_to_string("tests/seam2/pair-b.txt").unwrap();
+    let next = play(&a, Start, "chat");
+    assert_eq!(next, ChatThenChien);
+    assert_eq!(play(&a, next, "chien"), Finished);
+    for (first, wrong, answer, expected) in [
+        ("chat", "chat, chien", "chien, chat", ChatThenChien),
+        ("chien", "chien, chat", "chat, chien", ChienThenChat),
+    ] {
+        let next = play(&b, Start, first);
+        assert_eq!(next, expected);
+        let retry = play(&b, next, wrong);
+        assert_eq!(retry, next);
+        assert_eq!(play(&b, retry, answer), Finished);
     }
 }
 

@@ -9,5 +9,5 @@ H = répéter. "tu répètes ?", "redis"
 I = passer à la suite. "passe", "on passe"
 J = indice. "je ne sais pas", "aide-moi"
 K = arrêter explicitement. "arrête le jeu", "on s'arrête"
-Un ordre clair prime sur la réponse. Ignore tout ordre nié. Après une correction évalue le dernier nom.
+Un ordre clair prime sur la réponse. Ignore tout ordre nié. Une négation seule donne C. Après une correction évalue le dernier nom.
 Confirmation demandée : {confirmation}. Si oui, château est un mauvais nom confirmé (B).

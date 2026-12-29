@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::process::ExitCode;
 
 use llama_cpp_2::{
+    DecodeError,
     context::params::LlamaContextParams,
     llama_backend::LlamaBackend,
     llama_batch::LlamaBatch,
@@ -84,7 +85,12 @@ fn classify() -> Result<(), Error> {
     } else {
         LlamaBatch::get_one(&tokens)
             .map_err(|_| Error::InvalidInput)
-            .and_then(|mut batch| ctx.decode(&mut batch).map_err(|_| Error::Engine))
+            .and_then(|mut batch| {
+                ctx.decode(&mut batch).map_err(|error| match error {
+                    DecodeError::Unknown(-2) => Error::OutOfMemory,
+                    _ => Error::Engine,
+                })
+            })
     };
     for token in &mut tokens {
         token.0.zeroize();

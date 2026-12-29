@@ -3,7 +3,10 @@ mod common;
 use mayoli_host::{Error, MAX_SAMPLES, MAX_TEXT, Model};
 use std::io::Write;
 use std::process::ExitCode;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext,
+    WhisperVadParams,
+};
 use zeroize::Zeroizing;
 
 const SMALL: Model = Model {
@@ -45,12 +48,13 @@ fn transcribe() -> Result<(), Error> {
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
     params.set_temperature_inc(0.0);
-    let vad;
-    if std::env::args_os().nth(2).is_some() {
-        vad = common::model("ggml-silero-v6.2.0.bin", SILERO)?;
-        params.set_vad_model_path(Some(vad.path.to_str().ok_or(Error::InvalidModel)?));
-        params.enable_vad(true);
-    }
+    let vad = if std::env::args_os().nth(2).is_some() {
+        let weights = common::model("ggml-silero-v6.2.0.bin", SILERO)?;
+        let path = weights.path.to_str().ok_or(Error::InvalidModel)?;
+        Some(WhisperVadContext::new(path, Default::default()).map_err(|_| Error::OutOfMemory)?)
+    } else {
+        None
+    };
     let data = common::input(MAX_SAMPLES * 2)?;
     if data.len() % 2 != 0 {
         return Err(Error::InvalidInput);
@@ -63,7 +67,24 @@ fn transcribe() -> Result<(), Error> {
             .map(|p| f32::from(i16::from_le_bytes([p[0], p[1]])) / 32768.0),
     );
     drop(data);
-    state.full(params, &pcm).map_err(|_| Error::Engine)?;
+    let samples = if let Some(mut vad) = vad {
+        let mut settings = WhisperVadParams::default();
+        settings.set_min_speech_duration(100);
+        settings.set_speech_pad(300);
+        let mut segments = vad
+            .segments_from_samples(settings, &pcm)
+            .map_err(|_| Error::Engine)?;
+        let Some(first) = segments.next() else {
+            return std::io::stdout().write_all(&[1]).map_err(|_| Error::Engine);
+        };
+        let last = segments.last().unwrap_or(first);
+        let start = (first.start * 160.0) as usize;
+        let end = ((last.end * 160.0).ceil() as usize).min(pcm.len());
+        pcm.get(start..end).ok_or(Error::Engine)?
+    } else {
+        pcm.as_slice()
+    };
+    state.full(params, samples).map_err(|_| Error::Engine)?;
     drop(pcm);
     let mut output = Zeroizing::new(Vec::new());
     output

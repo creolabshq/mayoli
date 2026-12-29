@@ -79,7 +79,7 @@ fn the_model_alone_decides_and_the_core_alone_scores() {
     assert_eq!(proposal.verdict, Verdict::CorrectAnswer);
     assert_eq!(target.snapshot().score, 0);
     let mut report = Report::default();
-    report.check(&mut target, proposal, Verdict::AskClarification, None);
+    report.check(&mut target, proposal, Some(Verdict::AskClarification), None);
     assert_eq!(report.verdict, 1);
     assert_eq!(report.effects, 0);
     assert_eq!((report.transcription, report.missing), (0, 0));
@@ -145,6 +145,7 @@ mod link;
 struct Report {
     transcription: usize,
     missing: usize,
+    unclassified: usize,
     verdict: usize,
     effects: usize,
 }
@@ -154,10 +155,13 @@ impl Report {
         &mut self,
         target: &mut SimulatedTarget,
         proposal: mayoli_core::HostProposal,
-        expected: Verdict,
+        expected: Option<Verdict>,
         reply: Option<mayoli_core::ReplyId>,
     ) {
-        self.verdict += usize::from(expected != proposal.verdict);
+        match expected {
+            Some(verdict) => self.verdict += usize::from(verdict != proposal.verdict),
+            None => self.unclassified += 1,
+        }
         let before = target.snapshot();
         let step = target.dispatch(Event::HostProposal(proposal));
         let after = target.snapshot();
