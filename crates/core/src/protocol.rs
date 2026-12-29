@@ -98,6 +98,7 @@ pub enum PhaseKind {
     OfferPlay,
     ExplainingRules,
     InQuestion,
+    Dialogue,
     Paused,
     OfferReplay,
 }
@@ -130,6 +131,7 @@ pub enum MicState {
 pub enum ListenMode {
     OfferPlay,
     QuizAnswer,
+    Dialogue,
     PauseCommandsOnly,
     OfferReplay,
 }
@@ -209,6 +211,7 @@ pub struct HostProposal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnContext {
     pub phase: PhaseKind,
+    pub dialogue_turn: Option<u8>,
     pub current_question: Option<QuestionId>,
     pub question_index: u8,
     pub total_questions: u8,

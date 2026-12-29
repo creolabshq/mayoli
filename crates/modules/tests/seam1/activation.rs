@@ -1,0 +1,215 @@
+use super::{Result, manifest};
+use ed25519_dalek::{Signer, SigningKey};
+use mayoli_core::{
+    Action, Capability, DrawStrategy, Event, MicState, StepNotice, TargetCapabilities,
+};
+use mayoli_modules::{Error, Limits, Slot, pack};
+use serde_json::json;
+
+fn slot<'a>() -> std::result::Result<Slot<'a>, Error> {
+    Slot::new(
+        "echo",
+        TargetCapabilities::desktop(),
+        DrawStrategy::CatalogOrder,
+        Limits {
+            file: 8192,
+            storage: 8192,
+        },
+    )
+}
+
+fn signed(version: u32, key: u8, samples: usize) -> std::result::Result<Vec<u8>, Error> {
+    let mut input = manifest();
+    input["version"] = json!(version);
+    pack(
+        &SigningKey::from_bytes(&[key; 32]),
+        &input.to_string(),
+        |_| Ok(vec![20; samples]),
+    )
+}
+
+#[test]
+fn incompatible_or_incomplete_transfer_keeps_the_active_game() -> Result {
+    let a = signed(1, 1, 800)?;
+    let b = signed(2, 1, 800)?;
+    let other = signed(2, 2, 800)?;
+    let big = signed(2, 1, 2000)?;
+    let oversized = signed(2, 1, 3000)?;
+    let mut incompatible = b.clone();
+    let (signature, payload) = incompatible.split_at_mut(64);
+    let field = br#""contract":1"#;
+    let index = payload
+        .windows(field.len())
+        .position(|v| v == field)
+        .ok_or(Error::Manifest)?;
+    payload[index + field.len() - 1] = b'2';
+    signature.copy_from_slice(&SigningKey::from_bytes(&[1; 32]).sign(payload).to_bytes());
+    let mut slot = slot()?;
+    slot.install(&a, |_, _| Ok(()))?;
+    let listening = listen(&mut slot)?;
+    for (bytes, error) in [
+        (&b[..b.len() - 1], Error::Signature),
+        (&other[..], Error::Author),
+        (&big[..], Error::Space),
+        (&oversized[..], Error::Resources),
+        (&incompatible[..], Error::Contract),
+        (&a[..], Error::Version),
+    ] {
+        assert_eq!(slot.install(bytes, |_, _| Err(Error::Launch)), Err(error));
+        assert_eq!(slot.active().ok_or(Error::Launch)?.bytes(), a);
+        assert_eq!(slot.snapshot().active_listen_id, Some(listening));
+    }
+    let step = slot
+        .answer(
+            listening,
+            mayoli_core::RequestAttempt::Initial,
+            mayoli_modules::Answer::Word(0),
+        )
+        .ok_or(Error::Launch)?;
+    assert!(step.notice.is_none());
+    assert_eq!(slot.snapshot().games_completed, 1);
+    Ok(())
+}
+
+#[test]
+fn failed_shutdown_must_finish_before_switching() -> Result {
+    let a = signed(1, 1, 800)?;
+    let b = signed(2, 1, 800)?;
+    let mut slot = slot()?;
+    slot.install(&a, |_, _| Ok(()))?;
+    let id = listen(&mut slot)?;
+    assert!(
+        slot.install(&b, |_, action| {
+            if matches!(action, Action::CloseMic { .. }) {
+                Err(Error::Launch)
+            } else {
+                Ok(())
+            }
+        })
+        .is_err()
+    );
+    assert!(slot.handle(Event::WakeGesture).is_none());
+    let mut closed = false;
+    slot.install(&b, |_, action| {
+        if let Action::CloseMic { listen_id } = action {
+            closed = listen_id == Some(id);
+        }
+        if matches!(action, Action::Speak { .. }) {
+            assert!(closed);
+        }
+        Ok(())
+    })?;
+    assert!(closed);
+    Ok(())
+}
+
+#[test]
+fn protection_and_voice_are_mandatory_even_with_a_fallback() {
+    let desktop = TargetCapabilities::desktop();
+    for (target, missing) in [
+        (
+            TargetCapabilities {
+                voice_input: false,
+                ..desktop
+            },
+            Capability::VoiceInput,
+        ),
+        (
+            TargetCapabilities {
+                voice_output: false,
+                ..desktop
+            },
+            Capability::VoiceOutput,
+        ),
+        (
+            TargetCapabilities {
+                listening_indicator: false,
+                ..desktop
+            },
+            Capability::ListeningIndicator,
+        ),
+    ] {
+        let result = Slot::new(
+            "echo",
+            target,
+            DrawStrategy::CatalogOrder,
+            Limits {
+                file: 8192,
+                storage: 8192,
+            },
+        );
+        assert_eq!(result.err(), Some(Error::Missing(missing)));
+    }
+}
+
+#[test]
+fn target_checks_game_identity_and_declared_servo_requirement() -> Result {
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let mut input = manifest();
+    input["capabilities"]["head_motion"] = json!("required");
+    let mut slot = slot()?;
+    let required = pack(&key, &input.to_string(), |_| Ok(vec![12; 800]))?;
+    assert_eq!(
+        slot.install(required, |_, _| Ok(())),
+        Err(Error::Missing(Capability::HeadMotion))
+    );
+    input["id"] = json!("another-game");
+    let other = pack(&key, &input.to_string(), |_| Ok(vec![12; 800]))?;
+    assert_eq!(slot.install(other, |_, _| Ok(())), Err(Error::Identity));
+    assert!(slot.active().is_none());
+    Ok(())
+}
+
+#[test]
+fn first_playback_failure_rolls_back_and_stale_events_cannot_reopen_the_mic() -> Result {
+    let a = signed(1, 1, 800)?;
+    let b = signed(2, 1, 800)?;
+    let mut slot = slot()?;
+    slot.install(&a, |_, _| Ok(()))?;
+    let first = listen(&mut slot)?;
+    let mut closed = false;
+    let mut cleared = false;
+    let result = slot.install(&b, |package, action| {
+        match action {
+            Action::CloseMic { listen_id } => closed = listen_id == Some(first),
+            Action::ClearExchange { listen_id } => cleared = listen_id == Some(first),
+            Action::Speak { .. } => {
+                assert!(closed && cleared);
+                assert_eq!(package.manifest().version, 2);
+                return Err(Error::Launch);
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    assert_eq!(result, Err(Error::Launch));
+    assert_eq!(slot.active().ok_or(Error::Launch)?.bytes(), a);
+    assert_eq!(slot.snapshot().mic, MicState::Off);
+    let second = listen(&mut slot)?;
+    assert_ne!(first, second);
+    slot.install(&b, |_, _| Ok(()))?;
+    let third = listen(&mut slot)?;
+    let stale = slot
+        .handle(Event::SpeechCaptured { listen_id: second })
+        .ok_or(Error::Launch)?;
+    assert_eq!(stale.notice, Some(StepNotice::IgnoredStaleListenId(second)));
+    assert_eq!(slot.snapshot().active_listen_id, Some(third));
+    let mut stopped = false;
+    slot.remove(|_, action| {
+        stopped |= matches!(action, Action::CloseMic{listen_id: Some(id)} if id==third);
+        Ok(())
+    })?;
+    assert!(stopped);
+    assert_eq!(slot.snapshot().mic, MicState::Off);
+    assert!(slot.handle(Event::WakeGesture).is_none());
+    assert_eq!(
+        slot.install(signed(3, 2, 800)?, |_, _| Ok(())),
+        Err(Error::Author)
+    );
+    Ok(())
+}
+
+fn listen(slot: &mut Slot<'_>) -> std::result::Result<mayoli_core::ListenId, Error> {
+    super::dispatch(slot, Event::WakeGesture)?;
+    slot.snapshot().active_listen_id.ok_or(Error::Launch)
+}

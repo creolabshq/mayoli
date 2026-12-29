@@ -1,5 +1,7 @@
 # mayoli
 
+The first signed game is [Les bébés animaux](modules/bebes-animaux/README.md), a French voice quiz for ages five and up. See the [offline module guide](crates/modules/README.md) to inspect a file or sign your own game.
+
 ## License
 
 Copyright (C) 2026 Creolabs

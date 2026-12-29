@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/core"]
+members = ["crates/core", "crates/modules"]
+
+[workspace.dependencies]
+mayoli-core = { path = "crates/core", default-features = false }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["zeroize"] }
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10.9", default-features = false }
+zeroize = { version = "1.8", default-features = false }
 
 [workspace.package]
 version = "0.1.0"
@@ -33,6 +41,18 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.zeroize]
+opt-level = 3
 
 [profile.release]
 overflow-checks = true

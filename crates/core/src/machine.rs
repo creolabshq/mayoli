@@ -12,9 +12,13 @@ use crate::replies::{
 };
 use crate::validator::{BatchTransition, ValidatedBatch, ValidationPhase, validate_proposal};
 
+mod dialogue;
+pub use dialogue::DialogueStep;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoreSnapshot {
     pub phase: PhaseKind,
+    pub dialogue_turn: Option<u8>,
     pub stage: TurnStageKind,
     pub mic: MicState,
     pub indicator: ListeningIndicator,
@@ -132,6 +136,11 @@ enum State {
         progress: QuizProgress,
         stage: TurnStage,
     },
+    Dialogue {
+        turn: u8,
+        prompt: ReplyId,
+        stage: TurnStage,
+    },
     Paused {
         progress: QuizProgress,
         stage: TurnStage,
@@ -148,6 +157,7 @@ impl State {
         match *self {
             Self::OfferPlay { stage } => Some((stage, ListenMode::OfferPlay)),
             Self::InQuestion { stage, .. } => Some((stage, ListenMode::QuizAnswer)),
+            Self::Dialogue { stage, .. } => Some((stage, ListenMode::Dialogue)),
             Self::Paused { stage, .. } => Some((stage, ListenMode::PauseCommandsOnly)),
             Self::OfferReplay { stage, .. } => Some((stage, ListenMode::OfferReplay)),
             Self::Booting
@@ -163,6 +173,7 @@ impl State {
         match self {
             Self::OfferPlay { stage }
             | Self::InQuestion { stage, .. }
+            | Self::Dialogue { stage, .. }
             | Self::Paused { stage, .. }
             | Self::OfferReplay { stage, .. } => *stage = next,
             Self::Booting
@@ -221,6 +232,21 @@ impl Core {
     }
 
     #[must_use]
+    pub fn configure_at_rest(&mut self, config: QuizConfig) -> bool {
+        if !matches!(self.state, State::Resting | State::Booting) {
+            return false;
+        }
+        self.config = config;
+        self.state = State::Booting;
+        self.pending_mic_off_indicator = None;
+        self.previous_round_mask = 0;
+        self.rounds_started = 0;
+        self.games_completed = 0;
+        self.wake_invitation_spoken = false;
+        true
+    }
+
+    #[must_use]
     pub fn capabilities(&self) -> TargetCapabilities {
         self.capabilities
     }
@@ -276,11 +302,16 @@ impl Core {
             | State::SpeakingWakeInvitation { .. }
             | State::SpeakingClosing { .. }
             | State::Resting
-            | State::OfferPlay { .. } => (None, 0, 0, 0, 0, 0, 0, 0, false),
+            | State::OfferPlay { .. }
+            | State::Dialogue { .. } => (None, 0, 0, 0, 0, 0, 0, 0, false),
         };
 
         CoreSnapshot {
             phase,
+            dialogue_turn: match self.state {
+                State::Dialogue { turn, .. } => Some(turn),
+                _ => None,
+            },
             stage,
             mic,
             indicator,
@@ -336,6 +367,7 @@ impl Core {
                 PhaseKind::ExplainingRules
             }
             State::InQuestion { .. } => PhaseKind::InQuestion,
+            State::Dialogue { .. } => PhaseKind::Dialogue,
             State::Paused { .. } => PhaseKind::Paused,
             State::OfferReplay { .. } => PhaseKind::OfferReplay,
         };
@@ -374,6 +406,17 @@ impl Core {
     fn on_wake_gesture(&mut self) -> StepOutput {
         let mut output = StepOutput::empty();
         match self.state {
+            State::Dialogue {
+                turn,
+                prompt,
+                stage: TurnStage::WaitingForRetryGesture { speech_action },
+            } => {
+                if speech_action.is_some() {
+                    output.push_action(Action::StopSpeech);
+                }
+                self.play_turn(turn, prompt, &mut output);
+            }
+            State::Dialogue { .. } => {}
             State::Booting | State::Resting => {
                 self.wake_invitation_spoken = true;
                 self.start_offer_play(&mut output);
@@ -647,7 +690,7 @@ impl Core {
         self.emit_indicator(&mut output, ListeningIndicator::MicOff);
 
         match self.state {
-            State::OfferPlay { .. } | State::OfferReplay { .. } => {
+            State::OfferPlay { .. } | State::OfferReplay { .. } | State::Dialogue { .. } => {
                 self.state = State::Resting;
             }
             State::InQuestion { mut progress, .. } => {
@@ -1007,6 +1050,7 @@ impl Core {
                     };
                 }
                 State::Booting
+                | State::Dialogue { .. }
                 | State::SpeakingWakeInvitation { .. }
                 | State::SpeakingClosing { .. }
                 | State::Resting
@@ -1225,6 +1269,7 @@ impl Core {
                 hints_used: progress.hints_used,
             }),
             State::Booting
+            | State::Dialogue { .. }
             | State::SpeakingWakeInvitation { .. }
             | State::SpeakingClosing { .. }
             | State::Resting
@@ -1243,6 +1288,7 @@ impl Core {
         };
         TurnContext {
             phase: snapshot.phase,
+            dialogue_turn: snapshot.dialogue_turn,
             current_question: snapshot.current_question,
             question_index: snapshot.question_index,
             total_questions: snapshot.total_questions,
@@ -1283,9 +1329,10 @@ impl Core {
 const fn listening_indicator_for(mode: ListenMode) -> ListeningIndicator {
     match mode {
         ListenMode::PauseCommandsOnly => ListeningIndicator::PausedListening,
-        ListenMode::OfferPlay | ListenMode::QuizAnswer | ListenMode::OfferReplay => {
-            ListeningIndicator::Attentive
-        }
+        ListenMode::OfferPlay
+        | ListenMode::QuizAnswer
+        | ListenMode::Dialogue
+        | ListenMode::OfferReplay => ListeningIndicator::Attentive,
     }
 }
 

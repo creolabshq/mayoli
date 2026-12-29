@@ -10,7 +10,7 @@ mod validator;
 
 pub use collections::{CapacityExceeded, FixedList, FixedListIter};
 pub use ids::{ActionId, ListenId, QuestionId, ReplyId};
-pub use machine::{Core, CoreSnapshot};
+pub use machine::{Core, CoreSnapshot, DialogueStep};
 pub use protocol::{
     Action, ActionFailure, BatchRejection, Capability, Command, Effect, EffectBatch, Event,
     HeadMotion, HostProposal, HostTurnRequest, ListenMode, ListeningIndicator,
