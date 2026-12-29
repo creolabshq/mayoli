@@ -462,3 +462,101 @@ fn head_motion_completion_and_failure_never_open_mic_or_penalize_child() {
     assert_eq!(target.snapshot().mic, MicState::Open);
     assert_eq!(target.snapshot().score, 1);
 }
+
+#[test]
+fn failed_brief_instructions_retry_replays_instructions_before_first_question() {
+    use mayoli_core::{BRIEF_INSTRUCTIONS, ask_question};
+
+    let mut core = Core::new(
+        QuizConfig::v1_preset(),
+        TargetCapabilities::desktop(),
+        DrawStrategy::CatalogOrder,
+    )
+    .expect("valid core");
+
+    let wake = core.handle(Event::WakeGesture);
+    let offer_speech = wake
+        .actions
+        .iter()
+        .find_map(|a| match *a {
+            Action::Speak { action_id, .. } => Some(action_id),
+            _ => None,
+        })
+        .expect("offer speech");
+    let arm = core.handle(Event::ActionCompleted {
+        action_id: offer_speech,
+    });
+    let ind = arm
+        .actions
+        .iter()
+        .find_map(|a| match *a {
+            Action::SetIndicator {
+                action_id,
+                indicator: ListeningIndicator::Attentive,
+            } => Some(action_id),
+            _ => None,
+        })
+        .expect("ind");
+    let open = core.handle(Event::ActionCompleted { action_id: ind });
+    let listen_id = open
+        .actions
+        .iter()
+        .find_map(|a| match *a {
+            Action::OpenMic { listen_id, .. } => Some(listen_id),
+            _ => None,
+        })
+        .expect("listen");
+
+    let accept = core.handle(Event::HostProposal(proposal(
+        listen_id,
+        RequestAttempt::Initial,
+        Verdict::AcceptPlay,
+        &[Effect::StartGame],
+    )));
+    let instr_action = accept
+        .actions
+        .iter()
+        .find_map(|a| match *a {
+            Action::Speak {
+                action_id,
+                prompt: SpokenPrompt::Reply(BRIEF_INSTRUCTIONS),
+            } => Some(action_id),
+            _ => None,
+        })
+        .expect("instructions speech");
+
+    let failed = core.handle(Event::ActionFailed {
+        action_id: instr_action,
+        reason: ActionFailure::SpeechPlayback,
+    });
+    assert!(failed.notice.is_none());
+    assert_eq!(core.snapshot().phase, PhaseKind::ExplainingRules);
+    assert_eq!(core.snapshot().stage, TurnStageKind::WaitingForRetryGesture);
+    assert_eq!(core.snapshot().mic, MicState::Off);
+
+    let retry = core.handle(Event::WakeGesture);
+    let retry_instr = retry
+        .actions
+        .iter()
+        .find_map(|a| match *a {
+            Action::Speak {
+                action_id,
+                prompt: SpokenPrompt::Reply(BRIEF_INSTRUCTIONS),
+            } => Some(action_id),
+            _ => None,
+        })
+        .expect("retried instructions speech");
+    assert_eq!(core.snapshot().phase, PhaseKind::ExplainingRules);
+
+    let after_instr = core.handle(Event::ActionCompleted {
+        action_id: retry_instr,
+    });
+    assert!(after_instr.actions.iter().any(|a| matches!(
+        a,
+        Action::Speak {
+            prompt: SpokenPrompt::Reply(reply),
+            ..
+        } if *reply == ask_question(QUESTION_CAT)
+    )));
+    assert_eq!(core.snapshot().phase, PhaseKind::InQuestion);
+}

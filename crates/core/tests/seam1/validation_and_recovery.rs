@@ -513,7 +513,10 @@ fn host_timeout_cuts_mic_clears_exchange_and_waits_for_gesture_without_penalty()
 
 #[test]
 fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
-    use mayoli_core::{ASK_WHICH_NAME, Command, reveal_after_errors, reveal_skipped};
+    use mayoli_core::{
+        ASK_REPEAT_UNCLEAR, ASK_WHICH_NAME, Command, WRONG_TRY_AGAIN, reveal_after_errors,
+        reveal_skipped,
+    };
 
     let cases: &[(&str, Verdict, &[Effect], BatchRejection)] = &[
         (
@@ -590,6 +593,62 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
                 Effect::AdvanceQuestion,
             ],
             BatchRejection::PointsNotAllowedForVerdict,
+        ),
+        (
+            "skip speaking question instead of reveal",
+            Verdict::Command(Command::Skip),
+            &[
+                Effect::Speak {
+                    reply: ask_question(QUESTION_CAT),
+                },
+                Effect::AdvanceQuestion,
+            ],
+            BatchRejection::ReplyNotAllowedForVerdict(ask_question(QUESTION_CAT)),
+        ),
+        (
+            "wrong answer speaking confirm reply",
+            Verdict::WrongAnswer,
+            &[
+                Effect::ConsumeAttempt { count: 1 },
+                Effect::Speak {
+                    reply: confirm_correct(QUESTION_CAT),
+                },
+            ],
+            BatchRejection::ReplyNotAllowedForVerdict(confirm_correct(QUESTION_CAT)),
+        ),
+        (
+            "wrong answer speaking hint without consuming hint",
+            Verdict::WrongAnswer,
+            &[
+                Effect::ConsumeAttempt { count: 1 },
+                Effect::Speak {
+                    reply: give_hint(QUESTION_CAT),
+                },
+            ],
+            BatchRejection::ReplyNotAllowedForVerdict(give_hint(QUESTION_CAT)),
+        ),
+        (
+            "wrong answer consuming hint without speaking hint",
+            Verdict::WrongAnswer,
+            &[
+                Effect::ConsumeAttempt { count: 1 },
+                Effect::ConsumeHint { count: 1 },
+                Effect::Speak {
+                    reply: WRONG_TRY_AGAIN,
+                },
+            ],
+            BatchRejection::ReplyNotAllowedForVerdict(WRONG_TRY_AGAIN),
+        ),
+        (
+            "speak combined with repeat prompt",
+            Verdict::Command(Command::Repeat),
+            &[
+                Effect::Speak {
+                    reply: ASK_REPEAT_UNCLEAR,
+                },
+                Effect::RepeatPrompt,
+            ],
+            BatchRejection::DuplicateEffect,
         ),
     ];
 

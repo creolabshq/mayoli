@@ -27,8 +27,8 @@ pub use quiz::{
 };
 pub use replies::{
     ASK_BABY_NAME, ASK_REPEAT_UNCLEAR, ASK_WHICH_NAME, BRIEF_INSTRUCTIONS, DECLINE_ACK,
-    HOST_NOT_READY, OFFER_GAME, OFFER_SKIP, PAUSED_PROMPT, RESUME_ACK, SILENCE_REPROMPT, STOP_ACK,
-    SpokenPrompt, TRY_AGAIN_AFTER_FAILURE, WAKE_INVITATION, WRONG_TRY_AGAIN, ask_question,
-    catalog_contains, confirm_correct, give_hint, reply_question_scope, reply_text,
-    reveal_after_errors, reveal_skipped,
+    HOST_NOT_READY, OFFER_GAME, OFFER_SKIP, PAUSED_PROMPT, RESUME_ACK, ReplyKind, SILENCE_REPROMPT,
+    STOP_ACK, SpokenPrompt, TRY_AGAIN_AFTER_FAILURE, WAKE_INVITATION, WRONG_TRY_AGAIN,
+    ask_question, catalog_contains, confirm_correct, give_hint, reply_kind, reply_question_scope,
+    reply_text, reveal_after_errors, reveal_skipped,
 };

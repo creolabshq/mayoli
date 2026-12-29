@@ -96,12 +96,13 @@ impl QuizConfig {
         if let HintPolicy::Enabled {
             points_after_hint, ..
         } = hint_policy
-            && points_after_hint > points_per_correct_answer.get()
         {
-            return Err(ConfigError::PointsAfterHintExceedsBase {
-                points_after_hint,
-                base_points: points_per_correct_answer.get(),
-            });
+            if points_after_hint > points_per_correct_answer.get() {
+                return Err(ConfigError::PointsAfterHintExceedsBase {
+                    points_after_hint,
+                    base_points: points_per_correct_answer.get(),
+                });
+            }
         }
         let available = questions_for_difficulty_count(difficulty);
         if usize::from(question_count.get()) > available {
@@ -184,10 +185,8 @@ impl QuizConfig {
     }
 
     #[must_use]
-    pub const fn max_possible_score(&self) -> u8 {
-        self.question_count
-            .get()
-            .saturating_mul(self.points_per_correct_answer.get())
+    pub const fn max_possible_score(&self) -> u16 {
+        (self.question_count.get() as u16) * (self.points_per_correct_answer.get() as u16)
     }
 }
 

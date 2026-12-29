@@ -641,4 +641,78 @@ fn configurable_quiz_settings_and_capability_guards_are_enforced() {
     );
     assert_eq!(target.snapshot().phase, PhaseKind::OfferReplay);
     assert_eq!(target.snapshot().score, 1);
+
+    let high_points = QuizConfig::new(2, Difficulty::Easy, 1, 200, HintPolicy::Disabled)
+        .expect("valid high-point config");
+    assert_eq!(high_points.max_possible_score(), 400);
+    let mut high_target = SimulatedTarget::new(
+        high_points,
+        TargetCapabilities::desktop(),
+        DrawStrategy::CatalogOrder,
+    );
+    high_target.boot_and_start_quiz();
+
+    let h0 = high_target.snapshot().current_question.expect("h0");
+    let underpay_listen = high_target.active_listen_id();
+    high_target.step(Event::SpeechCaptured {
+        listen_id: underpay_listen,
+    });
+    let underpaid = high_target.dispatch(Event::HostProposal(proposal(
+        underpay_listen,
+        RequestAttempt::Initial,
+        Verdict::CorrectAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::AwardPoints { points: 1 },
+            Effect::Speak {
+                reply: confirm_correct(h0),
+            },
+            Effect::AdvanceQuestion,
+        ],
+    )));
+    assert_eq!(
+        underpaid.notice,
+        Some(StepNotice::BatchRejected {
+            listen_id: underpay_listen,
+            attempt: RequestAttempt::Initial,
+            reason: BatchRejection::PointsOutOfBounds {
+                proposed: 1,
+                max_allowed: 200,
+            },
+        })
+    );
+    high_target.step(Event::HostProposal(proposal(
+        underpay_listen,
+        RequestAttempt::Retry,
+        Verdict::CorrectAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::AwardPoints { points: 200 },
+            Effect::Speak {
+                reply: confirm_correct(h0),
+            },
+            Effect::AdvanceQuestion,
+        ],
+    )));
+    high_target.settle_adapter();
+    let h1 = high_target.snapshot().current_question.expect("h1");
+    high_target.submit_turn(
+        Verdict::CorrectAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::AwardPoints { points: 200 },
+            Effect::Speak {
+                reply: confirm_correct(h1),
+            },
+            Effect::AdvanceQuestion,
+        ],
+    );
+    assert_eq!(high_target.snapshot().score, 400);
+    assert_eq!(
+        high_target.spoken.last(),
+        Some(&SpokenPrompt::ScoreAndOfferReplay {
+            score: 400,
+            total: 2,
+        })
+    );
 }

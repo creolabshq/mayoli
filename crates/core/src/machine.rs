@@ -26,7 +26,7 @@ pub struct CoreSnapshot {
     pub attempts_remaining: u8,
     pub hints_used: u8,
     pub hints_remaining: u8,
-    pub score: u8,
+    pub score: u16,
     pub awaiting_confirmation: bool,
     pub games_completed: u32,
     pub wake_invitation_spoken: bool,
@@ -38,7 +38,7 @@ struct QuizProgress {
     current_index: u8,
     attempts_used: u8,
     hints_used: u8,
-    score: u8,
+    score: u16,
     awaiting_confirmation: bool,
     silence_reprompts: u8,
 }
@@ -125,6 +125,9 @@ enum State {
         progress: QuizProgress,
         speech_action: ActionId,
     },
+    ExplainingRulesRetry {
+        progress: QuizProgress,
+    },
     InQuestion {
         progress: QuizProgress,
         stage: TurnStage,
@@ -134,7 +137,7 @@ enum State {
         stage: TurnStage,
     },
     OfferReplay {
-        last_score: u8,
+        last_score: u16,
         total_questions: u8,
         stage: TurnStage,
     },
@@ -151,7 +154,8 @@ impl State {
             | Self::SpeakingWakeInvitation { .. }
             | Self::SpeakingClosing { .. }
             | Self::Resting
-            | Self::ExplainingRules { .. } => None,
+            | Self::ExplainingRules { .. }
+            | Self::ExplainingRulesRetry { .. } => None,
         }
     }
 
@@ -165,7 +169,8 @@ impl State {
             | Self::SpeakingWakeInvitation { .. }
             | Self::SpeakingClosing { .. }
             | Self::Resting
-            | Self::ExplainingRules { .. } => {}
+            | Self::ExplainingRules { .. }
+            | Self::ExplainingRulesRetry { .. } => {}
         }
     }
 }
@@ -235,6 +240,7 @@ impl Core {
             awaiting_confirmation,
         ) = match &self.state {
             State::ExplainingRules { progress, .. }
+            | State::ExplainingRulesRetry { progress }
             | State::InQuestion { progress, .. }
             | State::Paused { progress, .. } => (
                 progress.current_question(),
@@ -326,7 +332,9 @@ impl Core {
             | State::SpeakingClosing { .. }
             | State::Resting => PhaseKind::Resting,
             State::OfferPlay { .. } => PhaseKind::OfferPlay,
-            State::ExplainingRules { .. } => PhaseKind::ExplainingRules,
+            State::ExplainingRules { .. } | State::ExplainingRulesRetry { .. } => {
+                PhaseKind::ExplainingRules
+            }
             State::InQuestion { .. } => PhaseKind::InQuestion,
             State::Paused { .. } => PhaseKind::Paused,
             State::OfferReplay { .. } => PhaseKind::OfferReplay,
@@ -340,6 +348,7 @@ impl Core {
             State::SpeakingWakeInvitation { .. }
             | State::SpeakingClosing { .. }
             | State::ExplainingRules { .. } => TurnStageKind::Speaking,
+            State::ExplainingRulesRetry { .. } => TurnStageKind::WaitingForRetryGesture,
             _ => TurnStageKind::Idle,
         };
         (
@@ -410,6 +419,14 @@ impl Core {
                 self.teardown_turn_stage(stage, &mut output);
                 self.ask_current_question(progress, None, needs_mic_off, &mut output);
             }
+            State::ExplainingRulesRetry { progress } => {
+                let speech_action =
+                    self.emit_speak(&mut output, SpokenPrompt::Reply(BRIEF_INSTRUCTIONS));
+                self.state = State::ExplainingRules {
+                    progress,
+                    speech_action,
+                };
+            }
             State::OfferPlay { .. }
             | State::ExplainingRules { .. }
             | State::InQuestion { .. }
@@ -430,6 +447,9 @@ impl Core {
             }
             State::ExplainingRules { .. } => {
                 output.push_action(Action::StopSpeech);
+                output.push_action(Action::ClearExchange { listen_id: None });
+            }
+            State::ExplainingRulesRetry { .. } => {
                 output.push_action(Action::ClearExchange { listen_id: None });
             }
             _ => {
@@ -491,7 +511,9 @@ impl Core {
         }
         if self.pending_mic_off_indicator == Some(action_id) {
             self.pending_mic_off_indicator = None;
-            return StepOutput::with_notice(StepNotice::ListeningIndicatorFailed(action_id));
+            let mut output = self.on_stop_gesture();
+            output.notice = Some(StepNotice::ListeningIndicatorFailed(action_id));
+            return output;
         }
 
         let mut output = StepOutput::empty();
@@ -509,12 +531,7 @@ impl Core {
             } if speech_action == action_id => {
                 output.push_action(Action::ClearExchange { listen_id: None });
                 self.emit_indicator(&mut output, ListeningIndicator::MicOff);
-                self.state = State::InQuestion {
-                    progress,
-                    stage: TurnStage::WaitingForRetryGesture {
-                        speech_action: None,
-                    },
-                };
+                self.state = State::ExplainingRulesRetry { progress };
                 return output;
             }
             _ => {}
@@ -641,7 +658,8 @@ impl Core {
             | State::SpeakingWakeInvitation { .. }
             | State::SpeakingClosing { .. }
             | State::Resting
-            | State::ExplainingRules { .. } => {}
+            | State::ExplainingRules { .. }
+            | State::ExplainingRulesRetry { .. } => {}
         }
         output
     }
@@ -897,7 +915,7 @@ impl Core {
                     progress.attempts_used =
                         progress.attempts_used.saturating_add(batch.consume_attempt);
                     progress.hints_used = progress.hints_used.saturating_add(batch.consume_hint);
-                    progress.score = progress.score.saturating_add(batch.award_points);
+                    progress.score = progress.score.saturating_add(u16::from(batch.award_points));
                     progress.silence_reprompts = 0;
                     if let Some(awaiting) = batch.awaiting_confirmation {
                         progress.awaiting_confirmation = awaiting;
@@ -957,7 +975,7 @@ impl Core {
                     progress.attempts_used =
                         progress.attempts_used.saturating_add(batch.consume_attempt);
                     progress.hints_used = progress.hints_used.saturating_add(batch.consume_hint);
-                    progress.score = progress.score.saturating_add(batch.award_points);
+                    progress.score = progress.score.saturating_add(u16::from(batch.award_points));
                     progress.silence_reprompts = 0;
                     if let Some(awaiting) = batch.awaiting_confirmation {
                         progress.awaiting_confirmation = awaiting;
@@ -978,7 +996,8 @@ impl Core {
                 | State::SpeakingWakeInvitation { .. }
                 | State::SpeakingClosing { .. }
                 | State::Resting
-                | State::ExplainingRules { .. } => {}
+                | State::ExplainingRules { .. }
+                | State::ExplainingRulesRetry { .. } => {}
             },
         }
     }
@@ -1059,7 +1078,7 @@ impl Core {
 
     fn start_offer_replay(
         &mut self,
-        last_score: u8,
+        last_score: u16,
         total_questions: u8,
         lead_in: Option<ReplyId>,
         emit_mic_off: bool,
@@ -1195,7 +1214,8 @@ impl Core {
             | State::SpeakingWakeInvitation { .. }
             | State::SpeakingClosing { .. }
             | State::Resting
-            | State::ExplainingRules { .. } => None,
+            | State::ExplainingRules { .. }
+            | State::ExplainingRulesRetry { .. } => None,
         }
     }
 
