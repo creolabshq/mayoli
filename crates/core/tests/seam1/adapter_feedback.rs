@@ -4,7 +4,7 @@ use mayoli_core::{
     StepNotice, TRY_AGAIN_AFTER_FAILURE, TargetCapabilities, TurnStageKind, Verdict,
 };
 
-use crate::{SimulatedTarget, proposal};
+use crate::{SimulatedTarget, ask, confirm, proposal};
 
 #[test]
 fn mic_opens_only_after_speech_and_listening_indicator_both_complete() {
@@ -416,7 +416,7 @@ fn action_failures_keep_mic_closed_and_preserve_progress() {
 
 #[test]
 fn head_motion_completion_and_failure_never_open_mic_or_penalize_child() {
-    use mayoli_core::{HeadMotion, QUESTION_DOG, confirm_correct};
+    use mayoli_core::HeadMotion;
 
     let mut target = SimulatedTarget::v1_robot();
     target.boot_and_start_quiz();
@@ -431,7 +431,7 @@ fn head_motion_completion_and_failure_never_open_mic_or_penalize_child() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::HeadMotion(HeadMotion::Nod),
             Effect::AdvanceQuestion,
@@ -455,7 +455,10 @@ fn head_motion_completion_and_failure_never_open_mic_or_penalize_child() {
     assert!(failed_motion.notice.is_none());
     assert_eq!(target.snapshot().mic, MicState::Off);
     assert_eq!(target.snapshot().score, 1);
-    assert_eq!(target.snapshot().current_question, Some(QUESTION_DOG));
+    assert_eq!(
+        target.snapshot().current_question,
+        Some(mayoli_core::QUESTION_DOG)
+    );
 
     target.settle_adapter();
     assert_eq!(target.snapshot().stage, TurnStageKind::Listening);
@@ -465,7 +468,7 @@ fn head_motion_completion_and_failure_never_open_mic_or_penalize_child() {
 
 #[test]
 fn failed_brief_instructions_retry_replays_instructions_before_first_question() {
-    use mayoli_core::{BRIEF_INSTRUCTIONS, ask_question};
+    use mayoli_core::BRIEF_INSTRUCTIONS;
 
     let mut core = Core::new(
         QuizConfig::v1_preset(),
@@ -556,7 +559,92 @@ fn failed_brief_instructions_retry_replays_instructions_before_first_question() 
         Action::Speak {
             prompt: SpokenPrompt::Reply(reply),
             ..
-        } if *reply == ask_question(QUESTION_CAT)
+        } if *reply == ask(QUESTION_CAT)
     )));
     assert_eq!(core.snapshot().phase, PhaseKind::InQuestion);
+}
+
+#[test]
+fn failed_wake_invitation_can_retry_and_paused_retry_rearms_pause_listening() {
+    use mayoli_core::{PAUSED_PROMPT, WAKE_INVITATION};
+
+    let mut core = Core::new(
+        QuizConfig::v1_preset(),
+        TargetCapabilities::desktop(),
+        DrawStrategy::CatalogOrder,
+    )
+    .expect("valid core");
+
+    let first_ready = core.handle(Event::Ready);
+    let wake_speech = first_ready
+        .actions
+        .iter()
+        .find_map(|a| match *a {
+            Action::Speak {
+                action_id,
+                prompt: SpokenPrompt::Reply(WAKE_INVITATION),
+            } => Some(action_id),
+            _ => None,
+        })
+        .expect("wake speech");
+    assert!(!core.snapshot().wake_invitation_spoken);
+
+    let failed = core.handle(Event::ActionFailed {
+        action_id: wake_speech,
+        reason: ActionFailure::SpeechPlayback,
+    });
+    assert!(failed.notice.is_none());
+    assert_eq!(core.snapshot().phase, PhaseKind::Booting);
+    assert!(!core.snapshot().wake_invitation_spoken);
+
+    let retry_ready = core.handle(Event::Ready);
+    let retry_speech = retry_ready
+        .actions
+        .iter()
+        .find_map(|a| match *a {
+            Action::Speak {
+                action_id,
+                prompt: SpokenPrompt::Reply(WAKE_INVITATION),
+            } => Some(action_id),
+            _ => None,
+        })
+        .expect("retried wake speech");
+    let done = core.handle(Event::ActionCompleted {
+        action_id: retry_speech,
+    });
+    assert!(done.notice.is_none());
+    assert_eq!(core.snapshot().phase, PhaseKind::Resting);
+    assert!(core.snapshot().wake_invitation_spoken);
+
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+    target.submit_turn(
+        Verdict::Command(Command::Pause),
+        &[
+            Effect::EnterPause,
+            Effect::Speak {
+                reply: PAUSED_PROMPT,
+            },
+        ],
+    );
+    let pause_listen = target.active_listen_id();
+    target.step(Event::HostTimeout {
+        listen_id: pause_listen,
+        attempt: RequestAttempt::Initial,
+    });
+    target.settle_adapter();
+    assert_eq!(target.snapshot().phase, PhaseKind::Paused);
+    assert_eq!(
+        target.snapshot().stage,
+        TurnStageKind::WaitingForRetryGesture
+    );
+
+    target.step(Event::WakeGesture);
+    target.settle_adapter();
+    assert_eq!(target.snapshot().phase, PhaseKind::Paused);
+    assert_eq!(target.snapshot().stage, TurnStageKind::Listening);
+    assert_eq!(
+        target.snapshot().indicator,
+        ListeningIndicator::PausedListening
+    );
 }

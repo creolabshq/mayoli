@@ -364,7 +364,6 @@ impl Core {
         if self.wake_invitation_spoken || self.state != State::Booting {
             return StepOutput::empty();
         }
-        self.wake_invitation_spoken = true;
         let mut output = StepOutput::empty();
         self.emit_indicator(&mut output, ListeningIndicator::MicOff);
         let speech_action = self.emit_speak(&mut output, SpokenPrompt::Reply(WAKE_INVITATION));
@@ -410,6 +409,15 @@ impl Core {
                     output.push_action(Action::StopSpeech);
                 }
                 self.start_offer_replay(last_score, total_questions, None, false, &mut output);
+            }
+            State::Paused {
+                progress,
+                stage: TurnStage::WaitingForRetryGesture { speech_action },
+            } => {
+                if speech_action.is_some() {
+                    output.push_action(Action::StopSpeech);
+                }
+                self.enter_pause(progress, PAUSED_PROMPT, false, &mut output);
             }
             State::Paused { progress, stage } => {
                 let needs_mic_off = matches!(
@@ -475,10 +483,12 @@ impl Core {
 
         let mut output = StepOutput::empty();
         match self.state {
-            State::SpeakingWakeInvitation { speech_action }
-            | State::SpeakingClosing { speech_action }
-                if speech_action == action_id =>
-            {
+            State::SpeakingWakeInvitation { speech_action } if speech_action == action_id => {
+                self.wake_invitation_spoken = true;
+                self.state = State::Resting;
+                return output;
+            }
+            State::SpeakingClosing { speech_action } if speech_action == action_id => {
                 self.state = State::Resting;
                 return output;
             }
@@ -518,10 +528,11 @@ impl Core {
 
         let mut output = StepOutput::empty();
         match self.state {
-            State::SpeakingWakeInvitation { speech_action }
-            | State::SpeakingClosing { speech_action }
-                if speech_action == action_id =>
-            {
+            State::SpeakingWakeInvitation { speech_action } if speech_action == action_id => {
+                self.state = State::Booting;
+                return output;
+            }
+            State::SpeakingClosing { speech_action } if speech_action == action_id => {
                 self.state = State::Resting;
                 return output;
             }
@@ -837,11 +848,11 @@ impl Core {
             output.push_action(Action::CloseMic {
                 listen_id: Some(listen_id),
             });
+            self.emit_indicator(output, ListeningIndicator::MicOff);
         }
         output.push_action(Action::ClearExchange {
             listen_id: Some(listen_id),
         });
-        self.emit_indicator(output, ListeningIndicator::MicOff);
         let speech_action = self.emit_speak(output, SpokenPrompt::Reply(TRY_AGAIN_AFTER_FAILURE));
         self.state
             .set_turn_stage(TurnStage::WaitingForRetryGesture {
@@ -981,7 +992,10 @@ impl Core {
                         progress.awaiting_confirmation = awaiting;
                     }
                     let reply = batch.speak.unwrap_or_else(|| {
-                        progress.current_question().map_or(OFFER_GAME, ask_question)
+                        progress
+                            .current_question()
+                            .and_then(ask_question)
+                            .unwrap_or(OFFER_GAME)
                     });
                     let speech_action = self.emit_speak(output, SpokenPrompt::Reply(reply));
                     self.state = State::InQuestion {
@@ -1034,11 +1048,11 @@ impl Core {
         emit_mic_off: bool,
         output: &mut StepOutput,
     ) {
-        let Some(question) = progress.current_question() else {
+        let Some(question_reply) = progress.current_question().and_then(ask_question) else {
             self.state = State::Resting;
             return;
         };
-        let question_prompt = SpokenPrompt::Reply(ask_question(question));
+        let question_prompt = SpokenPrompt::Reply(question_reply);
         let (first_prompt, queued_prompt) = match lead_in {
             Some(reply) => (SpokenPrompt::Reply(reply), Some(question_prompt)),
             None => (question_prompt, None),

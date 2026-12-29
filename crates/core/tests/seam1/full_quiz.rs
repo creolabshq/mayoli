@@ -7,11 +7,10 @@ use mayoli_core::{
     QUESTION_DOG, QUESTION_DUCK, QUESTION_HEN, QUESTION_HORSE, QUESTION_LION, QUESTION_PIG,
     QUESTION_RABBIT, QUESTION_SHEEP, QuestionId, QuizConfig, Reaction, RequestAttempt,
     SpokenPrompt, StartError, StepNotice, TargetCapabilities, TurnStageKind, Verdict,
-    WAKE_INVITATION, ask_question, confirm_correct, give_hint, reply_text, reveal_after_errors,
-    reveal_skipped,
+    WAKE_INVITATION, reply_text,
 };
 
-use crate::{SimulatedTarget, proposal};
+use crate::{SimulatedTarget, ask, confirm, hint, proposal, reveal_err, reveal_skip};
 
 #[test]
 fn complete_five_question_quiz_and_replay_with_fresh_animals() {
@@ -59,7 +58,7 @@ fn complete_five_question_quiz_and_replay_with_fresh_animals() {
     );
     assert_eq!(
         target.spoken.last(),
-        Some(&SpokenPrompt::Reply(ask_question(QUESTION_CAT)))
+        Some(&SpokenPrompt::Reply(ask(QUESTION_CAT)))
     );
     assert_eq!(target.snapshot().phase, PhaseKind::InQuestion);
     assert_eq!(target.snapshot().current_question, Some(QUESTION_CAT));
@@ -75,7 +74,7 @@ fn complete_five_question_quiz_and_replay_with_fresh_animals() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::ConsumeHint { count: 1 },
             Effect::Speak {
-                reply: give_hint(QUESTION_CAT),
+                reply: hint(QUESTION_CAT),
             },
             Effect::Express(Reaction::Encouragement),
         ],
@@ -112,7 +111,7 @@ fn complete_five_question_quiz_and_replay_with_fresh_animals() {
     target.submit_turn(
         Verdict::OffTopic,
         &[Effect::Speak {
-            reply: ask_question(QUESTION_CAT),
+            reply: ask(QUESTION_CAT),
         }],
     );
     assert_eq!(target.snapshot().current_question, Some(QUESTION_CAT));
@@ -126,7 +125,7 @@ fn complete_five_question_quiz_and_replay_with_fresh_animals() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::Express(Reaction::Joy),
             Effect::AdvanceQuestion,
@@ -145,7 +144,7 @@ fn complete_five_question_quiz_and_replay_with_fresh_animals() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_DOG),
+                reply: confirm(QUESTION_DOG),
             },
             Effect::AdvanceQuestion,
         ],
@@ -158,7 +157,7 @@ fn complete_five_question_quiz_and_replay_with_fresh_animals() {
         Verdict::Command(Command::Skip),
         &[
             Effect::Speak {
-                reply: reveal_skipped(QUESTION_COW),
+                reply: reveal_skip(QUESTION_COW),
             },
             Effect::AdvanceQuestion,
         ],
@@ -173,7 +172,7 @@ fn complete_five_question_quiz_and_replay_with_fresh_animals() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::ConsumeHint { count: 1 },
             Effect::Speak {
-                reply: give_hint(QUESTION_HORSE),
+                reply: hint(QUESTION_HORSE),
             },
         ],
     );
@@ -186,7 +185,7 @@ fn complete_five_question_quiz_and_replay_with_fresh_animals() {
         &[
             Effect::ConsumeAttempt { count: 1 },
             Effect::Speak {
-                reply: reveal_after_errors(QUESTION_HORSE),
+                reply: reveal_err(QUESTION_HORSE),
             },
             Effect::AdvanceQuestion,
         ],
@@ -201,7 +200,7 @@ fn complete_five_question_quiz_and_replay_with_fresh_animals() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_SHEEP),
+                reply: confirm(QUESTION_SHEEP),
             },
             Effect::AdvanceQuestion,
         ],
@@ -257,7 +256,7 @@ fn complete_five_question_quiz_and_replay_with_fresh_animals() {
             Verdict::Command(Command::Skip),
             &[
                 Effect::Speak {
-                    reply: reveal_skipped(current),
+                    reply: reveal_skip(current),
                 },
                 Effect::AdvanceQuestion,
             ],
@@ -301,9 +300,7 @@ fn k151_and_desktop_produce_identical_snapshots_and_actions_before_adaptation() 
             &[
                 Effect::ConsumeAttempt { count: 1 },
                 Effect::ConsumeHint { count: 1 },
-                Effect::Speak {
-                    reply: give_hint(q0),
-                },
+                Effect::Speak { reply: hint(q0) },
             ],
         );
         target.submit_turn(
@@ -311,9 +308,7 @@ fn k151_and_desktop_produce_identical_snapshots_and_actions_before_adaptation() 
             &[
                 Effect::ConsumeAttempt { count: 1 },
                 Effect::AwardPoints { points: 1 },
-                Effect::Speak {
-                    reply: confirm_correct(q0),
-                },
+                Effect::Speak { reply: confirm(q0) },
                 Effect::Express(Reaction::Joy),
                 Effect::AdvanceQuestion,
             ],
@@ -324,9 +319,7 @@ fn k151_and_desktop_produce_identical_snapshots_and_actions_before_adaptation() 
             &[
                 Effect::ConsumeAttempt { count: 1 },
                 Effect::AwardPoints { points: 1 },
-                Effect::Speak {
-                    reply: confirm_correct(q1),
-                },
+                Effect::Speak { reply: confirm(q1) },
                 Effect::AdvanceQuestion,
             ],
         );
@@ -335,7 +328,7 @@ fn k151_and_desktop_produce_identical_snapshots_and_actions_before_adaptation() 
             Verdict::Command(Command::Skip),
             &[
                 Effect::Speak {
-                    reply: reveal_skipped(q2),
+                    reply: reveal_skip(q2),
                 },
                 Effect::AdvanceQuestion,
             ],
@@ -346,9 +339,7 @@ fn k151_and_desktop_produce_identical_snapshots_and_actions_before_adaptation() 
             &[
                 Effect::ConsumeAttempt { count: 1 },
                 Effect::ConsumeHint { count: 1 },
-                Effect::Speak {
-                    reply: give_hint(q3),
-                },
+                Effect::Speak { reply: hint(q3) },
             ],
         );
         target.submit_turn(
@@ -356,7 +347,7 @@ fn k151_and_desktop_produce_identical_snapshots_and_actions_before_adaptation() 
             &[
                 Effect::ConsumeAttempt { count: 1 },
                 Effect::Speak {
-                    reply: reveal_after_errors(q3),
+                    reply: reveal_err(q3),
                 },
                 Effect::AdvanceQuestion,
             ],
@@ -367,9 +358,7 @@ fn k151_and_desktop_produce_identical_snapshots_and_actions_before_adaptation() 
             &[
                 Effect::ConsumeAttempt { count: 1 },
                 Effect::AwardPoints { points: 1 },
-                Effect::Speak {
-                    reply: confirm_correct(q4),
-                },
+                Effect::Speak { reply: confirm(q4) },
                 Effect::AdvanceQuestion,
             ],
         );
@@ -395,18 +384,11 @@ fn k151_and_desktop_produce_identical_snapshots_and_actions_before_adaptation() 
                     mayoli_core::Action::RequestHostTurn(ra),
                     mayoli_core::Action::RequestHostTurn(rb),
                 ) => {
-                    assert_eq!(ra.listen_id, rb.listen_id);
-                    assert_eq!(ra.attempt, rb.attempt);
-                    assert_eq!(ra.previous_rejection, rb.previous_rejection);
-                    assert_eq!(ra.context.phase, rb.context.phase);
-                    assert_eq!(ra.context.current_question, rb.context.current_question);
-                    assert_eq!(ra.context.attempts_used, rb.context.attempts_used);
-                    assert_eq!(ra.context.hints_used, rb.context.hints_used);
-                    assert_eq!(ra.context.score, rb.context.score);
-                    assert_eq!(
-                        ra.context.max_points_this_question,
-                        rb.context.max_points_this_question
-                    );
+                    assert_eq!(ra.context.capabilities, TargetCapabilities::full_robot());
+                    assert_eq!(rb.context.capabilities, TargetCapabilities::desktop());
+                    let mut normalized = *ra;
+                    normalized.context.capabilities = rb.context.capabilities;
+                    assert_eq!(normalized, *rb, "host turn request diverged at step {step}");
                 }
                 _ => assert_eq!(a, b, "action diverged at step {step}"),
             }
@@ -443,7 +425,7 @@ fn seeded_replay_prioritizes_unseen_animals_even_when_pool_is_less_than_double()
             Verdict::Command(Command::Skip),
             &[
                 Effect::Speak {
-                    reply: reveal_skipped(q),
+                    reply: reveal_skip(q),
                 },
                 Effect::AdvanceQuestion,
             ],
@@ -463,7 +445,7 @@ fn seeded_replay_prioritizes_unseen_animals_even_when_pool_is_less_than_double()
             Verdict::Command(Command::Skip),
             &[
                 Effect::Speak {
-                    reply: reveal_skipped(q),
+                    reply: reveal_skip(q),
                 },
                 Effect::AdvanceQuestion,
             ],
@@ -576,9 +558,7 @@ fn configurable_quiz_settings_and_capability_guards_are_enforced() {
         &[
             Effect::ConsumeAttempt { count: 1 },
             Effect::ConsumeHint { count: 1 },
-            Effect::Speak {
-                reply: give_hint(q0),
-            },
+            Effect::Speak { reply: hint(q0) },
         ],
     );
     assert_eq!(target.snapshot().hints_used, 1);
@@ -592,9 +572,7 @@ fn configurable_quiz_settings_and_capability_guards_are_enforced() {
         &[
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
-            Effect::Speak {
-                reply: confirm_correct(q0),
-            },
+            Effect::Speak { reply: confirm(q0) },
             Effect::AdvanceQuestion,
         ],
     )));
@@ -617,9 +595,7 @@ fn configurable_quiz_settings_and_capability_guards_are_enforced() {
         &[
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 0 },
-            Effect::Speak {
-                reply: confirm_correct(q0),
-            },
+            Effect::Speak { reply: confirm(q0) },
             Effect::AdvanceQuestion,
         ],
     )));
@@ -633,9 +609,7 @@ fn configurable_quiz_settings_and_capability_guards_are_enforced() {
         &[
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
-            Effect::Speak {
-                reply: confirm_correct(q1),
-            },
+            Effect::Speak { reply: confirm(q1) },
             Effect::AdvanceQuestion,
         ],
     );
@@ -664,9 +638,7 @@ fn configurable_quiz_settings_and_capability_guards_are_enforced() {
         &[
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
-            Effect::Speak {
-                reply: confirm_correct(h0),
-            },
+            Effect::Speak { reply: confirm(h0) },
             Effect::AdvanceQuestion,
         ],
     )));
@@ -688,9 +660,7 @@ fn configurable_quiz_settings_and_capability_guards_are_enforced() {
         &[
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 200 },
-            Effect::Speak {
-                reply: confirm_correct(h0),
-            },
+            Effect::Speak { reply: confirm(h0) },
             Effect::AdvanceQuestion,
         ],
     )));
@@ -701,9 +671,7 @@ fn configurable_quiz_settings_and_capability_guards_are_enforced() {
         &[
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 200 },
-            Effect::Speak {
-                reply: confirm_correct(h1),
-            },
+            Effect::Speak { reply: confirm(h1) },
             Effect::AdvanceQuestion,
         ],
     );

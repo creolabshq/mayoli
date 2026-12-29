@@ -589,7 +589,7 @@ fn validate_in_question(
 
     match verdict {
         Verdict::CorrectAnswer => {
-            if parsed.repeat_prompt {
+            if parsed.repeat_prompt || parsed.awaiting_confirmation.is_some() {
                 return Err(BatchRejection::ForbiddenEffectForVerdict);
             }
             if parsed.consume_attempt != Some(1) {
@@ -632,7 +632,7 @@ fn validate_in_question(
             })
         }
         Verdict::WrongAnswer => {
-            if parsed.repeat_prompt {
+            if parsed.repeat_prompt || parsed.awaiting_confirmation.is_some() {
                 return Err(BatchRejection::ForbiddenEffectForVerdict);
             }
             if parsed.consume_attempt != Some(1) {
@@ -757,7 +757,10 @@ fn validate_in_question(
             })
         }
         Verdict::OffTopic => {
-            if parsed.consume_attempt.is_some() || parsed.consume_hint.is_some() {
+            if parsed.consume_attempt.is_some()
+                || parsed.consume_hint.is_some()
+                || parsed.awaiting_confirmation.is_some()
+            {
                 return Err(BatchRejection::ForbiddenEffectForVerdict);
             }
             if parsed.award_points.is_some() {
@@ -775,7 +778,7 @@ fn validate_in_question(
                 consume_attempt: 0,
                 consume_hint: 0,
                 award_points: 0,
-                awaiting_confirmation: parsed.awaiting_confirmation,
+                awaiting_confirmation: None,
                 speak: parsed.speak_reply(),
                 repeat_prompt: parsed.repeat_prompt,
                 express: parsed.express,
@@ -784,7 +787,7 @@ fn validate_in_question(
             })
         }
         Verdict::Command(Command::DontKnow) => {
-            if parsed.repeat_prompt {
+            if parsed.repeat_prompt || parsed.awaiting_confirmation.is_some() {
                 return Err(BatchRejection::ForbiddenEffectForVerdict);
             }
             if parsed.consume_attempt.is_some() {

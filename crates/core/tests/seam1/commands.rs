@@ -3,10 +3,10 @@ use mayoli_core::{
     ListeningIndicator, MicState, OFFER_GAME, OFFER_SKIP, PAUSED_PROMPT, PhaseKind, QUESTION_CAT,
     QUESTION_COW, QUESTION_DOG, QUESTION_HORSE, QuizConfig, RESUME_ACK, RequestAttempt,
     SILENCE_REPROMPT, STOP_ACK, SpokenPrompt, StepNotice, TargetCapabilities, TurnStageKind,
-    Verdict, WAKE_INVITATION, ask_question, confirm_correct, give_hint, reveal_skipped,
+    Verdict, WAKE_INVITATION,
 };
 
-use crate::{SimulatedTarget, proposal};
+use crate::{SimulatedTarget, ask, confirm, hint, proposal, reveal_skip};
 
 #[test]
 fn repeat_command_replays_question_without_losing_attempt() {
@@ -19,7 +19,7 @@ fn repeat_command_replays_question_without_losing_attempt() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::ConsumeHint { count: 1 },
             Effect::Speak {
-                reply: give_hint(QUESTION_CAT),
+                reply: hint(QUESTION_CAT),
             },
         ],
     );
@@ -29,7 +29,7 @@ fn repeat_command_replays_question_without_losing_attempt() {
     target.submit_turn(
         Verdict::Command(Command::Repeat),
         &[Effect::Speak {
-            reply: ask_question(QUESTION_CAT),
+            reply: ask(QUESTION_CAT),
         }],
     );
 
@@ -40,7 +40,7 @@ fn repeat_command_replays_question_without_losing_attempt() {
     assert_eq!(target.snapshot().score, 0);
     assert_eq!(
         target.spoken.last(),
-        Some(&SpokenPrompt::Reply(ask_question(QUESTION_CAT)))
+        Some(&SpokenPrompt::Reply(ask(QUESTION_CAT)))
     );
 }
 
@@ -55,7 +55,7 @@ fn skip_command_reveals_answer_awards_zero_points_and_advances() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::AdvanceQuestion,
         ],
@@ -66,7 +66,7 @@ fn skip_command_reveals_answer_awards_zero_points_and_advances() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_DOG),
+                reply: confirm(QUESTION_DOG),
             },
             Effect::AdvanceQuestion,
         ],
@@ -78,7 +78,7 @@ fn skip_command_reveals_answer_awards_zero_points_and_advances() {
         Verdict::Command(Command::Skip),
         &[
             Effect::Speak {
-                reply: reveal_skipped(QUESTION_COW),
+                reply: reveal_skip(QUESTION_COW),
             },
             Effect::AdvanceQuestion,
         ],
@@ -87,7 +87,7 @@ fn skip_command_reveals_answer_awards_zero_points_and_advances() {
     assert!(
         target
             .spoken
-            .contains(&SpokenPrompt::Reply(reveal_skipped(QUESTION_COW)))
+            .contains(&SpokenPrompt::Reply(reveal_skip(QUESTION_COW)))
     );
     assert_eq!(target.snapshot().score, 2);
     assert_eq!(target.snapshot().current_question, Some(QUESTION_HORSE));
@@ -105,7 +105,7 @@ fn pause_preserves_question_attempts_hints_and_score_across_voice_and_gesture_re
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::AdvanceQuestion,
         ],
@@ -116,7 +116,7 @@ fn pause_preserves_question_attempts_hints_and_score_across_voice_and_gesture_re
             Effect::ConsumeAttempt { count: 1 },
             Effect::ConsumeHint { count: 1 },
             Effect::Speak {
-                reply: give_hint(QUESTION_DOG),
+                reply: hint(QUESTION_DOG),
             },
         ],
     );
@@ -154,7 +154,7 @@ fn pause_preserves_question_attempts_hints_and_score_across_voice_and_gesture_re
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_DOG),
+                reply: confirm(QUESTION_DOG),
             },
             Effect::AdvanceQuestion,
         ],
@@ -183,7 +183,7 @@ fn pause_preserves_question_attempts_hints_and_score_across_voice_and_gesture_re
     assert_eq!(target.snapshot().score, 1);
     assert_eq!(
         target.spoken.last(),
-        Some(&SpokenPrompt::Reply(ask_question(QUESTION_DOG)))
+        Some(&SpokenPrompt::Reply(ask(QUESTION_DOG)))
     );
 
     target.submit_turn(
@@ -230,7 +230,7 @@ fn stop_returns_to_rest_without_recap_during_question_and_during_pause() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::AdvanceQuestion,
         ],
@@ -321,7 +321,7 @@ fn dont_know_uses_available_hint_or_offers_skip_without_consuming_attempt() {
         &[
             Effect::ConsumeHint { count: 1 },
             Effect::Speak {
-                reply: give_hint(QUESTION_CAT),
+                reply: hint(QUESTION_CAT),
             },
         ],
     );
@@ -332,7 +332,7 @@ fn dont_know_uses_available_hint_or_offers_skip_without_consuming_attempt() {
     assert_eq!(target.snapshot().hints_remaining, 0);
     assert_eq!(
         target.spoken.last(),
-        Some(&SpokenPrompt::Reply(give_hint(QUESTION_CAT)))
+        Some(&SpokenPrompt::Reply(hint(QUESTION_CAT)))
     );
 
     let listen_id = target.active_listen_id();
@@ -344,7 +344,7 @@ fn dont_know_uses_available_hint_or_offers_skip_without_consuming_attempt() {
         &[
             Effect::ConsumeHint { count: 1 },
             Effect::Speak {
-                reply: give_hint(QUESTION_CAT),
+                reply: hint(QUESTION_CAT),
             },
         ],
     )));
@@ -400,7 +400,7 @@ fn silence_reprompts_once_then_enters_pause_preserving_progress() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::ConsumeHint { count: 1 },
             Effect::Speak {
-                reply: give_hint(QUESTION_CAT),
+                reply: hint(QUESTION_CAT),
             },
         ],
     );
@@ -421,7 +421,7 @@ fn silence_reprompts_once_then_enters_pause_preserving_progress() {
     );
     assert_eq!(
         target.spoken.last(),
-        Some(&SpokenPrompt::Reply(ask_question(QUESTION_CAT)))
+        Some(&SpokenPrompt::Reply(ask(QUESTION_CAT)))
     );
 
     let second_listen = target.active_listen_id();
@@ -461,7 +461,7 @@ fn repeat_in_offer_replay_repeats_score_without_starting_new_round() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::AdvanceQuestion,
         ],

@@ -5,11 +5,14 @@ mod commands;
 mod full_quiz;
 mod validation_and_recovery;
 
+use std::collections::VecDeque;
+
 use mayoli_core::{
     Action, ActionId, Core, CoreSnapshot, DrawStrategy, Effect, EffectBatch, Event, HostProposal,
-    HostTurnRequest, ListenId, ListenMode, ListeningIndicator, MicState, PhaseKind, QuizConfig,
-    RequestAttempt, SpokenPrompt, StepNotice, StepOutput, TargetCapabilities, TurnStageKind,
-    Verdict, reply_text,
+    HostTurnRequest, ListenId, ListenMode, ListeningIndicator, MicState, PhaseKind, QuestionId,
+    QuizConfig, ReplyId, RequestAttempt, SpokenPrompt, StepNotice, StepOutput, TargetCapabilities,
+    TurnStageKind, Verdict, ask_question, confirm_correct, give_hint, reply_text,
+    reveal_after_errors, reveal_skipped,
 };
 
 pub struct SimulatedTarget {
@@ -21,10 +24,9 @@ pub struct SimulatedTarget {
     pub stop_speech_count: usize,
     pub notices: Vec<StepNotice>,
     pub trace: Vec<(CoreSnapshot, StepOutput)>,
+    pending_actions: VecDeque<ActionId>,
     pending_speech: Option<ActionId>,
-    pending_indicator: Option<ActionId>,
     pending_mic: Option<ActionId>,
-    pending_head_motion: Option<ActionId>,
 }
 
 impl SimulatedTarget {
@@ -43,10 +45,9 @@ impl SimulatedTarget {
             stop_speech_count: 0,
             notices: Vec::new(),
             trace: Vec::new(),
+            pending_actions: VecDeque::new(),
             pending_speech: None,
-            pending_indicator: None,
             pending_mic: None,
-            pending_head_motion: None,
         }
     }
 
@@ -61,18 +62,7 @@ impl SimulatedTarget {
     pub fn dispatch(&mut self, event: Event) -> StepOutput {
         if let Event::ActionCompleted { action_id } | Event::ActionFailed { action_id, .. } = event
         {
-            if self.pending_speech == Some(action_id) {
-                self.pending_speech = None;
-            }
-            if self.pending_indicator == Some(action_id) {
-                self.pending_indicator = None;
-            }
-            if self.pending_mic == Some(action_id) {
-                self.pending_mic = None;
-            }
-            if self.pending_head_motion == Some(action_id) {
-                self.pending_head_motion = None;
-            }
+            self.remove_pending(action_id);
         }
         let output = self.core.handle(event);
         let snapshot = self.core.snapshot();
@@ -88,23 +78,29 @@ impl SimulatedTarget {
                     }
                     self.spoken.push(prompt);
                     self.pending_speech = Some(action_id);
+                    self.pending_actions.push_back(action_id);
                 }
                 Action::StopSpeech => {
                     self.stop_speech_count += 1;
-                    self.pending_speech = None;
+                    if let Some(speech_id) = self.pending_speech.take() {
+                        self.remove_pending(speech_id);
+                    }
                 }
                 Action::SetIndicator {
                     action_id,
                     indicator,
                 } => {
                     self.indicators.push(indicator);
-                    self.pending_indicator = Some(action_id);
+                    self.pending_actions.push_back(action_id);
                 }
                 Action::OpenMic { action_id, .. } => {
                     self.pending_mic = Some(action_id);
+                    self.pending_actions.push_back(action_id);
                 }
                 Action::CloseMic { .. } => {
-                    self.pending_mic = None;
+                    if let Some(mic_id) = self.pending_mic.take() {
+                        self.remove_pending(mic_id);
+                    }
                 }
                 Action::RequestHostTurn(request) => {
                     self.host_requests.push(request);
@@ -114,7 +110,7 @@ impl SimulatedTarget {
                 }
                 Action::Express(_) => {}
                 Action::HeadMotion { action_id, .. } => {
-                    self.pending_head_motion = Some(action_id);
+                    self.pending_actions.push_back(action_id);
                 }
             }
         }
@@ -132,25 +128,17 @@ impl SimulatedTarget {
     }
 
     pub fn settle_adapter(&mut self) {
-        for _ in 0..16 {
-            if let Some(action_id) = self.pending_head_motion.take() {
-                self.step(Event::ActionCompleted { action_id });
-                continue;
-            }
-            if let Some(action_id) = self.pending_speech.take() {
-                self.step(Event::ActionCompleted { action_id });
-                continue;
-            }
-            if let Some(action_id) = self.pending_indicator.take() {
-                self.step(Event::ActionCompleted { action_id });
-                continue;
-            }
-            if let Some(action_id) = self.pending_mic.take() {
-                self.step(Event::ActionCompleted { action_id });
-                continue;
-            }
-            break;
+        for _ in 0..32 {
+            let Some(action_id) = self.pending_actions.pop_front() else {
+                break;
+            };
+            self.step(Event::ActionCompleted { action_id });
         }
+        assert!(
+            self.pending_actions.is_empty(),
+            "unsettled pending actions: {:?}",
+            self.pending_actions
+        );
     }
 
     pub fn boot_and_start_quiz(&mut self) {
@@ -160,6 +148,7 @@ impl SimulatedTarget {
         self.settle_adapter();
         let listen_id = self.active_listen_id();
         self.step(Event::SpeechCaptured { listen_id });
+        self.settle_adapter();
         self.step(Event::HostProposal(proposal(
             listen_id,
             RequestAttempt::Initial,
@@ -172,6 +161,7 @@ impl SimulatedTarget {
     pub fn submit_turn(&mut self, verdict: Verdict, effects: &[Effect]) {
         let listen_id = self.active_listen_id();
         self.step(Event::SpeechCaptured { listen_id });
+        self.settle_adapter();
         self.step(Event::HostProposal(proposal(
             listen_id,
             RequestAttempt::Initial,
@@ -190,6 +180,16 @@ impl SimulatedTarget {
 
     pub fn snapshot(&self) -> CoreSnapshot {
         self.core.snapshot()
+    }
+
+    fn remove_pending(&mut self, action_id: ActionId) {
+        self.pending_actions.retain(|id| *id != action_id);
+        if self.pending_speech == Some(action_id) {
+            self.pending_speech = None;
+        }
+        if self.pending_mic == Some(action_id) {
+            self.pending_mic = None;
+        }
     }
 
     fn assert_invariants(&self, snapshot: &CoreSnapshot, output: &StepOutput) {
@@ -254,7 +254,38 @@ pub fn proposal(
     }
 }
 
+pub fn ask(question: QuestionId) -> ReplyId {
+    ask_question(question).expect("valid question reply")
+}
+
+pub fn confirm(question: QuestionId) -> ReplyId {
+    confirm_correct(question).expect("valid confirm reply")
+}
+
+pub fn hint(question: QuestionId) -> ReplyId {
+    give_hint(question).expect("valid hint reply")
+}
+
+pub fn reveal_err(question: QuestionId) -> ReplyId {
+    reveal_after_errors(question).expect("valid reveal-after-errors reply")
+}
+
+pub fn reveal_skip(question: QuestionId) -> ReplyId {
+    reveal_skipped(question).expect("valid reveal-skipped reply")
+}
+
 #[test]
 fn core_fits_small_embedded_memory_budget() {
     assert!(core::mem::size_of::<Core>() <= 256);
+}
+
+#[test]
+fn invalid_question_ids_return_none_without_overflow_or_aliasing() {
+    assert_eq!(ask_question(QuestionId(0)), None);
+    assert_eq!(ask_question(QuestionId(1001)), None);
+    assert_eq!(ask_question(QuestionId(u16::MAX)), None);
+    assert_eq!(confirm_correct(QuestionId(u16::MAX)), None);
+    assert_eq!(give_hint(QuestionId(u16::MAX)), None);
+    assert_eq!(reveal_after_errors(QuestionId(u16::MAX)), None);
+    assert_eq!(reveal_skipped(QuestionId(u16::MAX)), None);
 }

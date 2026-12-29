@@ -1,5 +1,5 @@
 use crate::ids::{QuestionId, ReplyId};
-use crate::quiz::quiz_entry;
+use crate::quiz::{MAX_QUESTIONS, quiz_entry};
 
 pub const WAKE_INVITATION: ReplyId = ReplyId(1);
 pub const OFFER_GAME: ReplyId = ReplyId(2);
@@ -54,29 +54,37 @@ pub enum ReplyKind {
     RevealSkipped(QuestionId),
 }
 
-#[must_use]
-pub const fn ask_question(question: QuestionId) -> ReplyId {
-    ReplyId(ASK_QUESTION_BASE + question.raw())
+const fn encode_question_reply(base: u16, question: QuestionId) -> Option<ReplyId> {
+    let raw = question.raw();
+    if raw == 0 || raw > MAX_QUESTIONS as u16 {
+        return None;
+    }
+    Some(ReplyId(base + raw))
 }
 
 #[must_use]
-pub const fn confirm_correct(question: QuestionId) -> ReplyId {
-    ReplyId(CONFIRM_CORRECT_BASE + question.raw())
+pub const fn ask_question(question: QuestionId) -> Option<ReplyId> {
+    encode_question_reply(ASK_QUESTION_BASE, question)
 }
 
 #[must_use]
-pub const fn give_hint(question: QuestionId) -> ReplyId {
-    ReplyId(GIVE_HINT_BASE + question.raw())
+pub const fn confirm_correct(question: QuestionId) -> Option<ReplyId> {
+    encode_question_reply(CONFIRM_CORRECT_BASE, question)
 }
 
 #[must_use]
-pub const fn reveal_after_errors(question: QuestionId) -> ReplyId {
-    ReplyId(REVEAL_AFTER_ERRORS_BASE + question.raw())
+pub const fn give_hint(question: QuestionId) -> Option<ReplyId> {
+    encode_question_reply(GIVE_HINT_BASE, question)
 }
 
 #[must_use]
-pub const fn reveal_skipped(question: QuestionId) -> ReplyId {
-    ReplyId(REVEAL_SKIPPED_BASE + question.raw())
+pub const fn reveal_after_errors(question: QuestionId) -> Option<ReplyId> {
+    encode_question_reply(REVEAL_AFTER_ERRORS_BASE, question)
+}
+
+#[must_use]
+pub const fn reveal_skipped(question: QuestionId) -> Option<ReplyId> {
+    encode_question_reply(REVEAL_SKIPPED_BASE, question)
 }
 
 #[must_use]

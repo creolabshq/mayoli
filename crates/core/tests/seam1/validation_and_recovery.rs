@@ -2,10 +2,10 @@ use mayoli_core::{
     Action, BatchRejection, Capability, DrawStrategy, Effect, Event, HeadMotion,
     ListeningIndicator, MicState, PhaseKind, QUESTION_CAT, QUESTION_DOG, QuizConfig, ReplyId,
     RequestAttempt, SpokenPrompt, StepNotice, TRY_AGAIN_AFTER_FAILURE, TargetCapabilities,
-    TurnStageKind, Verdict, ask_question, confirm_correct, give_hint, reply_text,
+    TurnStageKind, Verdict, reply_text,
 };
 
-use crate::{SimulatedTarget, proposal};
+use crate::{SimulatedTarget, ask, confirm, hint, proposal, reveal_err, reveal_skip};
 
 #[test]
 fn two_points_for_chaton_rejected_atomically_single_distinguished_retry_then_applied_once() {
@@ -34,7 +34,7 @@ fn two_points_for_chaton_rejected_atomically_single_distinguished_retry_then_app
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 2 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::HeadMotion(HeadMotion::Nod),
             Effect::AdvanceQuestion,
@@ -87,7 +87,7 @@ fn two_points_for_chaton_rejected_atomically_single_distinguished_retry_then_app
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::AdvanceQuestion,
         ],
@@ -111,7 +111,7 @@ fn two_points_for_chaton_rejected_atomically_single_distinguished_retry_then_app
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::HeadMotion(HeadMotion::Nod),
             Effect::AdvanceQuestion,
@@ -134,7 +134,7 @@ fn two_points_for_chaton_rejected_atomically_single_distinguished_retry_then_app
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::AdvanceQuestion,
         ],
@@ -172,7 +172,7 @@ fn atomic_rejection_checks_unknown_reply_question_scope_capabilities_and_phase()
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::AdvanceQuestion,
         ],
@@ -228,7 +228,7 @@ fn atomic_rejection_checks_unknown_reply_question_scope_capabilities_and_phase()
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_DOG),
+                reply: confirm(QUESTION_DOG),
             },
             Effect::AdvanceQuestion,
         ],
@@ -239,7 +239,7 @@ fn atomic_rejection_checks_unknown_reply_question_scope_capabilities_and_phase()
             listen_id: q_listen,
             attempt: RequestAttempt::Retry,
             reason: BatchRejection::ReplyQuestionMismatch {
-                reply: confirm_correct(QUESTION_DOG),
+                reply: confirm(QUESTION_DOG),
                 expected: QUESTION_CAT,
                 got: QUESTION_DOG,
             },
@@ -268,7 +268,7 @@ fn atomic_rejection_checks_unknown_reply_question_scope_capabilities_and_phase()
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::HeadMotion(HeadMotion::Nod),
             Effect::AdvanceQuestion,
@@ -297,7 +297,7 @@ fn two_rejections_cut_mic_clear_exchange_speak_failure_and_wait_without_penalty(
             Effect::ConsumeAttempt { count: 1 },
             Effect::ConsumeHint { count: 1 },
             Effect::Speak {
-                reply: give_hint(QUESTION_CAT),
+                reply: hint(QUESTION_CAT),
             },
         ],
     );
@@ -327,7 +327,7 @@ fn two_rejections_cut_mic_clear_exchange_speak_failure_and_wait_without_penalty(
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 5 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::AdvanceQuestion,
         ],
@@ -375,7 +375,7 @@ fn two_rejections_cut_mic_clear_exchange_speak_failure_and_wait_without_penalty(
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::AdvanceQuestion,
         ],
@@ -395,7 +395,7 @@ fn two_rejections_cut_mic_clear_exchange_speak_failure_and_wait_without_penalty(
     assert_eq!(target.snapshot().score, 0);
     assert_eq!(
         target.spoken.last(),
-        Some(&SpokenPrompt::Reply(ask_question(QUESTION_CAT)))
+        Some(&SpokenPrompt::Reply(ask(QUESTION_CAT)))
     );
 }
 
@@ -444,7 +444,7 @@ fn host_timeout_cuts_mic_clears_exchange_and_waits_for_gesture_without_penalty()
             Effect::ConsumeAttempt { count: 1 },
             Effect::AwardPoints { points: 1 },
             Effect::Speak {
-                reply: confirm_correct(QUESTION_CAT),
+                reply: confirm(QUESTION_CAT),
             },
             Effect::AdvanceQuestion,
         ],
@@ -513,10 +513,7 @@ fn host_timeout_cuts_mic_clears_exchange_and_waits_for_gesture_without_penalty()
 
 #[test]
 fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
-    use mayoli_core::{
-        ASK_REPEAT_UNCLEAR, ASK_WHICH_NAME, Command, WRONG_TRY_AGAIN, reveal_after_errors,
-        reveal_skipped,
-    };
+    use mayoli_core::{ASK_REPEAT_UNCLEAR, ASK_WHICH_NAME, Command, WRONG_TRY_AGAIN};
 
     let cases: &[(&str, Verdict, &[Effect], BatchRejection)] = &[
         (
@@ -526,7 +523,7 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
                 Effect::ConsumeAttempt { count: 0 },
                 Effect::AwardPoints { points: 1 },
                 Effect::Speak {
-                    reply: confirm_correct(QUESTION_CAT),
+                    reply: confirm(QUESTION_CAT),
                 },
                 Effect::AdvanceQuestion,
             ],
@@ -539,7 +536,7 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
                 Effect::ConsumeAttempt { count: 2 },
                 Effect::AwardPoints { points: 1 },
                 Effect::Speak {
-                    reply: confirm_correct(QUESTION_CAT),
+                    reply: confirm(QUESTION_CAT),
                 },
                 Effect::AdvanceQuestion,
             ],
@@ -553,7 +550,7 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
                 Effect::AwardPoints { points: 1 },
                 Effect::AwardPoints { points: 1 },
                 Effect::Speak {
-                    reply: confirm_correct(QUESTION_CAT),
+                    reply: confirm(QUESTION_CAT),
                 },
                 Effect::AdvanceQuestion,
             ],
@@ -565,7 +562,7 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
             &[
                 Effect::ConsumeAttempt { count: 1 },
                 Effect::Speak {
-                    reply: give_hint(QUESTION_CAT),
+                    reply: hint(QUESTION_CAT),
                 },
                 Effect::AdvanceQuestion,
             ],
@@ -588,7 +585,7 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
             &[
                 Effect::AwardPoints { points: 1 },
                 Effect::Speak {
-                    reply: reveal_skipped(QUESTION_CAT),
+                    reply: reveal_skip(QUESTION_CAT),
                 },
                 Effect::AdvanceQuestion,
             ],
@@ -599,11 +596,11 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
             Verdict::Command(Command::Skip),
             &[
                 Effect::Speak {
-                    reply: ask_question(QUESTION_CAT),
+                    reply: ask(QUESTION_CAT),
                 },
                 Effect::AdvanceQuestion,
             ],
-            BatchRejection::ReplyNotAllowedForVerdict(ask_question(QUESTION_CAT)),
+            BatchRejection::ReplyNotAllowedForVerdict(ask(QUESTION_CAT)),
         ),
         (
             "wrong answer speaking confirm reply",
@@ -611,10 +608,10 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
             &[
                 Effect::ConsumeAttempt { count: 1 },
                 Effect::Speak {
-                    reply: confirm_correct(QUESTION_CAT),
+                    reply: confirm(QUESTION_CAT),
                 },
             ],
-            BatchRejection::ReplyNotAllowedForVerdict(confirm_correct(QUESTION_CAT)),
+            BatchRejection::ReplyNotAllowedForVerdict(confirm(QUESTION_CAT)),
         ),
         (
             "wrong answer speaking hint without consuming hint",
@@ -622,10 +619,10 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
             &[
                 Effect::ConsumeAttempt { count: 1 },
                 Effect::Speak {
-                    reply: give_hint(QUESTION_CAT),
+                    reply: hint(QUESTION_CAT),
                 },
             ],
-            BatchRejection::ReplyNotAllowedForVerdict(give_hint(QUESTION_CAT)),
+            BatchRejection::ReplyNotAllowedForVerdict(hint(QUESTION_CAT)),
         ),
         (
             "wrong answer consuming hint without speaking hint",
@@ -649,6 +646,32 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
                 Effect::RepeatPrompt,
             ],
             BatchRejection::DuplicateEffect,
+        ),
+        (
+            "set awaiting confirmation on correct answer",
+            Verdict::CorrectAnswer,
+            &[
+                Effect::ConsumeAttempt { count: 1 },
+                Effect::AwardPoints { points: 1 },
+                Effect::SetAwaitingConfirmation(true),
+                Effect::Speak {
+                    reply: confirm(QUESTION_CAT),
+                },
+                Effect::AdvanceQuestion,
+            ],
+            BatchRejection::ForbiddenEffectForVerdict,
+        ),
+        (
+            "set awaiting confirmation on dont know",
+            Verdict::Command(Command::DontKnow),
+            &[
+                Effect::ConsumeHint { count: 1 },
+                Effect::SetAwaitingConfirmation(true),
+                Effect::Speak {
+                    reply: hint(QUESTION_CAT),
+                },
+            ],
+            BatchRejection::ForbiddenEffectForVerdict,
         ),
     ];
 
@@ -693,7 +716,7 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
             Effect::ConsumeAttempt { count: 1 },
             Effect::ConsumeHint { count: 1 },
             Effect::Speak {
-                reply: give_hint(QUESTION_CAT),
+                reply: hint(QUESTION_CAT),
             },
         ],
     );
@@ -706,7 +729,7 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
         &[
             Effect::ConsumeAttempt { count: 1 },
             Effect::Speak {
-                reply: reveal_after_errors(QUESTION_CAT),
+                reply: reveal_err(QUESTION_CAT),
             },
         ],
     )));
