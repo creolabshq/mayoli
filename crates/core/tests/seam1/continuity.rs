@@ -260,25 +260,26 @@ fn hiding_minimizing_or_locking_the_game_requires_a_gesture_even_after_reconnect
 }
 
 #[test]
-fn ending_a_disconnected_game_frees_the_route_for_the_next_game() {
-    for end in [
-        Event::StopGesture,
-        Event::GameVisibility(GameVisibility::Closed),
-    ] {
+fn closing_the_game_or_stopping_offline_requires_fresh_host_presence() {
+    let close = Event::GameVisibility(GameVisibility::Closed);
+    for (end, disconnected) in [(close, false), (close, true), (Event::StopGesture, true)] {
         let mut target = SimulatedTarget::v1_desktop();
         target.step(target.grant(CONTROLLER, TAILSCALE));
         target.boot_and_start_quiz();
-        target.step(disconnect(LAN));
+        if disconnected {
+            target.step(disconnect(LAN));
+        }
         assert_eq!(
             target.dispatch(Event::HostReady(TAILSCALE)).notice,
             Some(StepNotice::AccessDenied)
         );
         target.step(end);
-        target.step(Event::HostReady(TAILSCALE));
+        assert_eq!(target.snapshot().connected, None);
         target.step(Event::GameVisibility(GameVisibility::Visible));
+        target.step(Event::WakeGesture);
         target.settle_adapter();
         assert_eq!(target.snapshot().mic, MicState::Off);
-        target.step(Event::WakeGesture);
+        target.step(Event::HostReady(TAILSCALE));
         target.settle_adapter();
         assert_eq!(target.snapshot().connected, Some(TAILSCALE));
         assert_eq!(target.snapshot().phase, PhaseKind::OfferPlay);

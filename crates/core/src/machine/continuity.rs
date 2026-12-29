@@ -100,7 +100,7 @@ impl Core {
                 .selected()
                 .is_some_and(|link| !self.access.allows(link))
         {
-            return self.stop_voice();
+            return self.clear_game();
         }
         StepOutput::empty()
     }
@@ -121,12 +121,13 @@ impl Core {
         }
         self.access.incident = Some(incident);
         self.access.revoke_voice();
-        let mut output = self.stop_voice();
+        let mut output = self.clear_game();
         output.push_action(Action::AlertAdult(incident));
         output
     }
 
     fn clear_game(&mut self) -> StepOutput {
+        self.connection = Connection::Offline;
         self.games_completed = 0;
         self.rounds_started = 0;
         self.previous_round_mask = 0;
@@ -135,11 +136,6 @@ impl Core {
             output.push_action(Action::StopSending);
         }
         output
-    }
-
-    fn stop_voice(&mut self) -> StepOutput {
-        self.connection = Connection::Offline;
-        self.clear_game()
     }
 
     pub(super) fn on_wake_gesture(&mut self) -> StepOutput {
