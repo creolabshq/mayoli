@@ -1,8 +1,8 @@
 use alloc::{borrow::Cow, string::String};
 use mayoli_core::{
     Action, ActionFailure, Core, CoreSnapshot, DialogueStep, DrawStrategy, Event, FixedList,
-    ListenId, MAX_STEP_ACTIONS, PhaseKind, QuizConfig, ReplyId, RequestAttempt, StartError,
-    StepOutput, TargetCapabilities,
+    ListenId, MAX_STEP_ACTIONS, MicState, PhaseKind, QuizConfig, ReplyId, RequestAttempt,
+    StartError, StepOutput, TargetCapabilities,
 };
 
 use crate::{Error, Game, Package, quiz};
@@ -18,12 +18,25 @@ pub enum Answer {
     Stop,
 }
 
+enum Pending<'a> {
+    Closing {
+        listen_id: ListenId,
+        next: Core,
+        after: StepOutput,
+    },
+    Stopping {
+        before: CoreSnapshot,
+        actions: FixedList<Action, MAX_STEP_ACTIONS>,
+        candidate: Option<Package<'a>>,
+    },
+}
+
 pub struct Slot<'a> {
     id: String,
     author: Option<[u8; 32]>,
     limits: Limits,
     active: Option<Package<'a>>,
-    pending_shutdown: FixedList<Action, MAX_STEP_ACTIONS>,
+    pending: Option<Pending<'a>>,
     core: Core,
 }
 
@@ -44,7 +57,7 @@ impl<'a> Slot<'a> {
             author: None,
             limits,
             active: None,
-            pending_shutdown: FixedList::new(),
+            pending: None,
             core,
         })
     }
@@ -54,10 +67,22 @@ impl<'a> Slot<'a> {
     }
 
     pub fn snapshot(&self) -> CoreSnapshot {
-        self.core.snapshot()
+        match &self.pending {
+            Some(Pending::Stopping { before, .. }) => *before,
+            _ => self.core.snapshot(),
+        }
     }
 
     pub fn prepare<'b>(&self, bytes: impl Into<Cow<'b, [u8]>>) -> Result<Package<'b>, Error> {
+        if matches!(
+            self.pending,
+            Some(Pending::Stopping {
+                candidate: Some(_),
+                ..
+            })
+        ) {
+            return Err(Error::Shutdown);
+        }
         let bytes = bytes.into();
         if bytes.len() > self.limits.file {
             return Err(Error::Resources);
@@ -91,15 +116,11 @@ impl<'a> Slot<'a> {
     ) -> Result<(), Error> {
         let candidate = self.prepare(bytes)?;
         self.stop(&mut perform)?;
-        let previous = self.core.config();
         let config = match candidate.manifest().game {
             Game::Quiz { settings, .. } => settings,
             Game::Dialogue { .. } => QuizConfig::v1_preset(),
         };
-        if !self.core.configure_at_rest(config) {
-            return Err(Error::Launch);
-        }
-        let launch = self.core.handle(Event::Ready);
+        let (mut core, launch) = self.core.stage_replacement(config).ok_or(Error::Launch)?;
         for &action in &launch.actions {
             let (action_id, reason) = match action {
                 Action::Speak { action_id, .. } => (action_id, ActionFailure::SpeechPlayback),
@@ -109,19 +130,22 @@ impl<'a> Slot<'a> {
                 _ => return Err(Error::Launch),
             };
             let result = perform(&candidate, action);
-            let feedback = self.core.handle(if result.is_ok() {
+            let feedback = core.handle(if result.is_ok() {
                 Event::ActionCompleted { action_id }
             } else {
                 Event::ActionFailed { action_id, reason }
             });
-            if result.is_err() && !self.core.configure_at_rest(previous) {
-                return Err(Error::Launch);
+            if let Err(error) = result {
+                self.pending = Some(Pending::Stopping {
+                    before: self.core.snapshot(),
+                    actions: feedback.actions,
+                    candidate: Some(candidate),
+                });
+                self.stop(&mut perform)?;
+                return Err(error);
             }
-            for &cleanup in &feedback.actions {
-                perform(&candidate, cleanup)?;
-            }
-            result?;
         }
+        self.core = core;
         self.author = Some(candidate.author_key());
         self.active = Some(candidate);
         Ok(())
@@ -140,15 +164,26 @@ impl<'a> Slot<'a> {
         &mut self,
         mut perform: impl FnMut(&Package<'_>, Action) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let Some(active) = &self.active else {
-            return Ok(());
-        };
-        if self.pending_shutdown.is_empty() {
-            self.pending_shutdown = self.core.handle(Event::StopGesture).actions;
+        if !matches!(self.pending, Some(Pending::Stopping { .. })) {
+            self.pending = Some(Pending::Stopping {
+                before: self.core.snapshot(),
+                actions: self.core.handle(Event::StopGesture).actions,
+                candidate: None,
+            });
         }
-        while let Some(&action) = self.pending_shutdown.get(0) {
-            perform(active, action).map_err(|_| Error::Shutdown)?;
-            self.pending_shutdown.pop_front().ok_or(Error::Shutdown)?;
+        let Some(Pending::Stopping {
+            actions, candidate, ..
+        }) = &mut self.pending
+        else {
+            return Err(Error::Shutdown);
+        };
+        while let Some(&action) = actions.get(0) {
+            let package = candidate
+                .as_ref()
+                .or(self.active.as_ref())
+                .ok_or(Error::Shutdown)?;
+            perform(package, action).map_err(|_| Error::Shutdown)?;
+            actions.pop_front().ok_or(Error::Shutdown)?;
             if let Action::SetIndicator { action_id, .. } = action {
                 let feedback = self.core.handle(Event::ActionCompleted { action_id });
                 if feedback.notice.is_some() {
@@ -156,13 +191,52 @@ impl<'a> Slot<'a> {
                 }
             }
         }
+        self.pending = None;
         Ok(())
     }
 
-    pub fn handle(&mut self, event: Event) -> Option<StepOutput> {
-        if !self.pending_shutdown.is_empty() {
+    fn step(&mut self, advance: impl FnOnce(&mut Core) -> StepOutput) -> Option<StepOutput> {
+        if self.pending.is_some() {
             return None;
         }
+        if self.core.snapshot().mic == MicState::Off {
+            return Some(advance(&mut self.core));
+        }
+        let mut next = self.core.clone();
+        let mut after = advance(&mut next);
+        let Some(
+            &close @ Action::CloseMic {
+                listen_id: Some(listen_id),
+            },
+        ) = after.actions.get(0)
+        else {
+            self.core = next;
+            return Some(after);
+        };
+        after.actions.pop_front()?;
+        let mut actions = FixedList::new();
+        actions.push(close).ok()?;
+        let notice = after.notice.take();
+        self.pending = Some(Pending::Closing {
+            listen_id,
+            next,
+            after,
+        });
+        Some(StepOutput { actions, notice })
+    }
+
+    pub fn mic_closed(&mut self, id: ListenId) -> Option<StepOutput> {
+        if !matches!(self.pending, Some(Pending::Closing { listen_id, .. }) if listen_id == id) {
+            return None;
+        }
+        let Some(Pending::Closing { next, after, .. }) = self.pending.take() else {
+            return None;
+        };
+        self.core = next;
+        Some(after)
+    }
+
+    pub fn handle(&mut self, event: Event) -> Option<StepOutput> {
         let game = &self.active.as_ref()?.manifest().game;
         let event = match (game, event) {
             (Game::Dialogue { turns, .. }, Event::WakeGesture)
@@ -171,7 +245,8 @@ impl<'a> Slot<'a> {
                     PhaseKind::Resting | PhaseKind::Booting
                 ) =>
             {
-                return Some(self.core.start_dialogue(ReplyId(turns.first()?.prompt)));
+                let prompt = ReplyId(turns.first()?.prompt);
+                return self.step(|core| core.start_dialogue(prompt));
             }
             (Game::Dialogue { .. }, Event::HostProposal(proposal)) => Event::HostMalformed {
                 listen_id: proposal.listen_id,
@@ -184,7 +259,7 @@ impl<'a> Slot<'a> {
             }
             _ => event,
         };
-        Some(self.core.handle(event))
+        self.step(|core| core.handle(event))
     }
 
     pub fn answer(
@@ -202,18 +277,13 @@ impl<'a> Slot<'a> {
             Answer::Word(word) => match turn.next.get(usize::from(word)) {
                 Some(next) => *next,
                 None => {
-                    return Some(
-                        self.core
-                            .handle(Event::HostMalformed { listen_id, attempt }),
-                    );
+                    return self.handle(Event::HostMalformed { listen_id, attempt });
                 }
             },
             Answer::Unclear => Some(current),
             Answer::Stop => {
-                return Some(
-                    self.core
-                        .advance_dialogue(listen_id, attempt, DialogueStep::Stop),
-                );
+                return self
+                    .step(|core| core.advance_dialogue(listen_id, attempt, DialogueStep::Stop));
             }
         };
         let step = match next {
@@ -223,6 +293,6 @@ impl<'a> Slot<'a> {
             },
             None => DialogueStep::Finish,
         };
-        Some(self.core.advance_dialogue(listen_id, attempt, step))
+        self.step(|core| core.advance_dialogue(listen_id, attempt, step))
     }
 }

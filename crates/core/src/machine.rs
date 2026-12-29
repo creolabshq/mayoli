@@ -186,6 +186,7 @@ impl State {
     }
 }
 
+#[derive(Clone)]
 pub struct Core {
     config: QuizConfig,
     capabilities: TargetCapabilities,
@@ -232,18 +233,16 @@ impl Core {
     }
 
     #[must_use]
-    pub fn configure_at_rest(&mut self, config: QuizConfig) -> bool {
+    pub fn stage_replacement(&mut self, config: QuizConfig) -> Option<(Self, StepOutput)> {
         if !matches!(self.state, State::Resting | State::Booting) {
-            return false;
+            return None;
         }
-        self.config = config;
-        self.state = State::Booting;
-        self.pending_mic_off_indicator = None;
-        self.previous_round_mask = 0;
-        self.rounds_started = 0;
-        self.games_completed = 0;
-        self.wake_invitation_spoken = false;
-        true
+        let mut candidate = Self::new(config, self.capabilities, self.draw_strategy).ok()?;
+        candidate.action_ids = self.action_ids;
+        candidate.listen_ids = self.listen_ids;
+        let launch = candidate.on_ready();
+        self.action_ids = candidate.action_ids;
+        Some((candidate, launch))
     }
 
     #[must_use]
@@ -572,6 +571,7 @@ impl Core {
         let mut output = StepOutput::empty();
         match self.state {
             State::SpeakingWakeInvitation { speech_action } if speech_action == action_id => {
+                output.push_action(Action::StopSpeech);
                 self.state = State::Booting;
                 return output;
             }

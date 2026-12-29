@@ -22,6 +22,8 @@ jobs:
           targets: riscv32imac-unknown-none-elf
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Test modules without the author CLI
+        run: cargo test -p mayoli-modules --no-default-features
       - name: Clippy workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Check no_std libraries (bare-metal target)

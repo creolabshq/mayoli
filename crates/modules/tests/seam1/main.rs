@@ -1,4 +1,5 @@
 mod activation;
+#[cfg(feature = "cli")]
 mod proof;
 mod quiz;
 
@@ -93,6 +94,14 @@ fn settle(slot: &mut Slot<'_>, step: StepOutput) -> std::result::Result<Vec<Spok
                 action_id
             }
             Action::HeadMotion { .. } => return Err(Error::Launch),
+            Action::CloseMic {
+                listen_id: Some(id),
+            } => {
+                assert_eq!(slot.snapshot().mic, MicState::Open);
+                let after = slot.mic_closed(id).ok_or(Error::Shutdown)?;
+                spoken.extend(settle(slot, after)?);
+                continue;
+            }
             Action::SetIndicator { action_id, .. } | Action::OpenMic { action_id, .. } => action_id,
             _ => continue,
         };

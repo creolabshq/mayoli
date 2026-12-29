@@ -1,9 +1,10 @@
-use super::{Result, manifest};
+use super::{Result, manifest, settle};
 use ed25519_dalek::{Signer, SigningKey};
 use mayoli_core::{
-    Action, Capability, DrawStrategy, Event, MicState, StepNotice, TargetCapabilities,
+    Action, Capability, DrawStrategy, Event, ListeningIndicator, MicState, RequestAttempt,
+    StepNotice, TargetCapabilities,
 };
-use mayoli_modules::{Error, Limits, Slot, pack};
+use mayoli_modules::{Answer, Error, Limits, Slot, pack};
 use serde_json::json;
 
 fn slot<'a>() -> std::result::Result<Slot<'a>, Error> {
@@ -60,13 +61,9 @@ fn incompatible_or_incomplete_transfer_keeps_the_active_game() -> Result {
         assert_eq!(slot.snapshot().active_listen_id, Some(listening));
     }
     let step = slot
-        .answer(
-            listening,
-            mayoli_core::RequestAttempt::Initial,
-            mayoli_modules::Answer::Word(0),
-        )
+        .answer(listening, RequestAttempt::Initial, Answer::Word(0))
         .ok_or(Error::Launch)?;
-    assert!(step.notice.is_none());
+    settle(&mut slot, step)?;
     assert_eq!(slot.snapshot().games_completed, 1);
     Ok(())
 }
@@ -90,6 +87,12 @@ fn failed_shutdown_must_finish_before_switching() -> Result {
         Err(Error::Shutdown)
     );
     assert!(slot.handle(Event::WakeGesture).is_none());
+    assert_eq!(slot.snapshot().mic, MicState::Open);
+    assert_eq!(slot.snapshot().indicator, ListeningIndicator::Attentive);
+    assert!(
+        slot.answer(id, RequestAttempt::Initial, Answer::Stop)
+            .is_none()
+    );
     let mut closed = false;
     slot.install(&b, |_, action| {
         if let Action::CloseMic { listen_id } = action {
@@ -101,6 +104,77 @@ fn failed_shutdown_must_finish_before_switching() -> Result {
         Ok(())
     })?;
     assert!(closed);
+    Ok(())
+}
+
+#[test]
+fn removal_drains_a_close_already_requested_by_capture() -> Result {
+    let mut slot = slot()?;
+    slot.install(signed(1, 1, 800)?, |_, _| Ok(()))?;
+    let id = listen(&mut slot)?;
+    let capture = slot
+        .handle(Event::SpeechCaptured { listen_id: id })
+        .ok_or(Error::Launch)?;
+    assert_eq!(capture.actions.len(), 1);
+    let close = Action::CloseMic {
+        listen_id: Some(id),
+    };
+    assert_eq!(capture.actions.get(0), Some(&close));
+    assert_eq!(slot.snapshot().mic, MicState::Open);
+    assert!(
+        slot.answer(id, RequestAttempt::Initial, Answer::Stop)
+            .is_none()
+    );
+    assert_eq!(
+        slot.remove(|_, action| {
+            assert_eq!(action, close);
+            Err(Error::Shutdown)
+        }),
+        Err(Error::Shutdown)
+    );
+    assert!(slot.active().is_some());
+    let mut actions = Vec::new();
+    slot.remove(|_, action| {
+        actions.push(action);
+        Ok(())
+    })?;
+    assert_eq!(actions.first(), Some(&close));
+    assert!(actions.contains(&Action::ClearExchange {
+        listen_id: Some(id)
+    }));
+    assert_eq!(slot.snapshot().mic, MicState::Off);
+    assert!(slot.active().is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_launch_cleanup_blocks_use_until_the_candidate_stops() -> Result {
+    for first_install in [true, false] {
+        let mut slot = slot()?;
+        if !first_install {
+            slot.install(signed(1, 1, 800)?, |_, _| Ok(()))?;
+        }
+        let result = slot.install(signed(2, 1, 800)?, |_, action| match action {
+            Action::SetIndicator { .. } if first_install => Err(Error::Launch),
+            Action::Speak { .. } => Err(Error::Launch),
+            Action::StopSpeech => Err(Error::Shutdown),
+            _ => Ok(()),
+        });
+        assert_eq!(result, Err(Error::Shutdown));
+        assert_eq!(slot.active().is_none(), first_install);
+        assert!(slot.handle(Event::WakeGesture).is_none());
+        let mut stopped = false;
+        slot.stop(|package, action| {
+            assert_eq!(package.manifest().version, 2);
+            assert_eq!(action, Action::StopSpeech);
+            stopped = true;
+            Ok(())
+        })?;
+        assert!(stopped);
+        if !first_install {
+            listen(&mut slot)?;
+        }
+    }
     Ok(())
 }
 
@@ -167,16 +241,25 @@ fn first_playback_failure_rolls_back_and_stale_events_cannot_reopen_the_mic() ->
     let b = signed(2, 1, 800)?;
     let mut slot = slot()?;
     slot.install(&a, |_, _| Ok(()))?;
+    let completed = listen(&mut slot)?;
+    let finish = slot
+        .answer(completed, RequestAttempt::Initial, Answer::Word(0))
+        .ok_or(Error::Launch)?;
+    settle(&mut slot, finish)?;
+    let resting = slot.snapshot();
+    assert_eq!(resting.games_completed, 1);
     let first = listen(&mut slot)?;
     let mut closed = false;
     let mut cleared = false;
+    let mut failed_speech = None;
     let result = slot.install(&b, |package, action| {
         match action {
             Action::CloseMic { listen_id } => closed = listen_id == Some(first),
             Action::ClearExchange { listen_id } => cleared = listen_id == Some(first),
-            Action::Speak { .. } => {
+            Action::Speak { action_id, .. } => {
                 assert!(closed && cleared);
                 assert_eq!(package.manifest().version, 2);
+                failed_speech = Some(action_id);
                 return Err(Error::Launch);
             }
             _ => {}
@@ -185,10 +268,17 @@ fn first_playback_failure_rolls_back_and_stale_events_cannot_reopen_the_mic() ->
     });
     assert_eq!(result, Err(Error::Launch));
     assert_eq!(slot.active().ok_or(Error::Launch)?.bytes(), a);
-    assert_eq!(slot.snapshot().mic, MicState::Off);
-    let second = listen(&mut slot)?;
+    assert_eq!(slot.snapshot(), resting);
+    let wake = slot.handle(Event::WakeGesture).ok_or(Error::Launch)?;
+    let Some(&Action::Speak { action_id, .. }) = wake.actions.get(0) else {
+        return Err(Error::Launch.into());
+    };
+    assert!(action_id > failed_speech.ok_or(Error::Launch)?);
+    settle(&mut slot, wake)?;
+    let second = slot.snapshot().active_listen_id.ok_or(Error::Launch)?;
     assert_ne!(first, second);
     slot.install(&b, |_, _| Ok(()))?;
+    assert_eq!(slot.snapshot().games_completed, 0);
     let third = listen(&mut slot)?;
     let stale = slot
         .handle(Event::SpeechCaptured { listen_id: second })
@@ -197,7 +287,7 @@ fn first_playback_failure_rolls_back_and_stale_events_cannot_reopen_the_mic() ->
     assert_eq!(slot.snapshot().active_listen_id, Some(third));
     let mut stopped = false;
     slot.remove(|_, action| {
-        stopped |= matches!(action, Action::CloseMic{listen_id: Some(id)} if id==third);
+        stopped |= matches!(action, Action::CloseMic { listen_id: Some(id) } if id == third);
         Ok(())
     })?;
     assert!(stopped);

@@ -65,6 +65,11 @@ impl SimulatedTarget {
             self.remove_pending(action_id);
         }
         let output = self.core.handle(event);
+        self.observe(output);
+        output
+    }
+
+    fn observe(&mut self, output: StepOutput) {
         let snapshot = self.core.snapshot();
         self.assert_invariants(&snapshot, &output);
         if let Some(notice) = output.notice {
@@ -74,7 +79,10 @@ impl SimulatedTarget {
             match *action {
                 Action::Speak { action_id, prompt } => {
                     if let SpokenPrompt::Reply(reply) = prompt {
-                        assert!(reply_text(reply).is_some(), "missing text for {reply:?}");
+                        assert!(
+                            snapshot.phase == PhaseKind::Dialogue || reply_text(reply).is_some(),
+                            "missing text for {reply:?}"
+                        );
                     }
                     self.spoken.push(prompt);
                     self.pending_speech = Some(action_id);
@@ -115,7 +123,6 @@ impl SimulatedTarget {
             }
         }
         self.trace.push((snapshot, output));
-        output
     }
 
     pub fn step(&mut self, event: Event) {
@@ -201,7 +208,10 @@ impl SimulatedTarget {
                     PhaseKind::Paused => {
                         assert_eq!(snapshot.indicator, ListeningIndicator::PausedListening);
                     }
-                    PhaseKind::OfferPlay | PhaseKind::InQuestion | PhaseKind::OfferReplay => {
+                    PhaseKind::OfferPlay
+                    | PhaseKind::InQuestion
+                    | PhaseKind::Dialogue
+                    | PhaseKind::OfferReplay => {
                         assert_eq!(snapshot.indicator, ListeningIndicator::Attentive);
                     }
                     _ => panic!("listening in unexpected phase: {:?}", snapshot.phase),
@@ -223,6 +233,7 @@ impl SimulatedTarget {
                 match snapshot.phase {
                     PhaseKind::OfferPlay => assert_eq!(mode, ListenMode::OfferPlay),
                     PhaseKind::InQuestion => assert_eq!(mode, ListenMode::QuizAnswer),
+                    PhaseKind::Dialogue => assert_eq!(mode, ListenMode::Dialogue),
                     PhaseKind::Paused => assert_eq!(mode, ListenMode::PauseCommandsOnly),
                     PhaseKind::OfferReplay => assert_eq!(mode, ListenMode::OfferReplay),
                     other => panic!("OpenMic emitted in invalid phase {other:?}"),

@@ -1,10 +1,22 @@
 use mayoli_core::{
     Action, ActionFailure, Command, Core, DrawStrategy, Effect, Event, ListeningIndicator,
-    MicState, PhaseKind, QUESTION_CAT, QuizConfig, RequestAttempt, STOP_ACK, SpokenPrompt,
+    MicState, PhaseKind, QUESTION_CAT, QuizConfig, ReplyId, RequestAttempt, STOP_ACK, SpokenPrompt,
     StepNotice, TRY_AGAIN_AFTER_FAILURE, TargetCapabilities, TurnStageKind, Verdict,
 };
 
 use crate::{SimulatedTarget, ask, confirm, proposal};
+
+#[test]
+fn dialogue_arms_listening_after_its_prompt() {
+    let mut target = SimulatedTarget::v1_robot();
+    let output = target.core.start_dialogue(ReplyId(16));
+    target.observe(output);
+    assert_eq!(target.snapshot().mic, MicState::Off);
+    target.settle_adapter();
+    assert_eq!(target.spoken, [SpokenPrompt::Reply(ReplyId(16))]);
+    assert_eq!(target.snapshot().phase, PhaseKind::Dialogue);
+    assert_eq!(target.snapshot().stage, TurnStageKind::Listening);
+}
 
 #[test]
 fn mic_opens_only_after_speech_and_listening_indicator_both_complete() {

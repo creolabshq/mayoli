@@ -18,7 +18,8 @@ Single Rust workspace (`edition = "2024"`, `resolver = "3"`, `rust-toolchain.tom
 - The [author guide](crates/modules/README.md) describes contract 1. A `.mayoli` file starts with an Ed25519 signature over all following bytes, then `MAYOLI01`, a 32-byte author key, UTF-8 JSON and one mono 8 kHz unsigned PCM clip per reply in manifest order. Each JSON or PCM block starts with a little-endian u32 length. Git must preserve the exact bytes.
 - For #52 use `Package::fingerprint()` (SHA-256 of the whole file) for recalls. Check policy on install and launch, including bundled files. Contract 1 accepts no executable code. Keep Wasm isolated from drivers and the host verdict.
 - For #54 use `Slot::handle` and `Package::playback` with `Gesture::Character`. The host receives the signed rules and data plus the current turn. It alone judges words. For dialogues it returns a word index, uncertainty or stop via `Slot::answer`. Keep raw audio and transcripts out of the core.
-- For #55 use one `Slot` per game ID. Inspect with `Package::verify` and `Slot::prepare`. Recheck adult rights, target and exact file at execution. Stage separately, then call `install` or `remove` after consent. Acknowledge each action only after it finishes. Retry failed shutdown actions with `stop`. Keep the active file and author binding in target storage. Commit the persistent selection only after successful activation. Supply measured limits in bytes. The simulated limits are not K151 measurements.
+- When `handle` or `answer` returns `CloseMic`, complete or cancel any pending open for that listen ID and close the microphone. Only then call `Slot::mic_closed(listen_id)` and process the returned actions. Closing the same listen ID again must be safe. A pending close blocks further turns. Use `stop` to abort the turn or retry a failed shutdown, including cleanup of a failed first launch.
+- For #55 use one `Slot` per game ID. Inspect with `Package::verify` and `Slot::prepare`. Recheck adult rights, target and exact file at execution. Stage separately, then call `install` or `remove` after consent. Acknowledge each action only after it finishes. Keep the active file and author binding in target storage. Commit the persistent selection only after successful activation. Supply measured limits in bytes. The simulated limits are not K151 measurements.
 
 ## Verification commands
 
@@ -30,6 +31,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo check-nostd
 cargo lint-nostd
 cargo test --workspace
+cargo test -p mayoli-modules --no-default-features
 cargo run -p mayoli-modules -- verify modules/bebes-animaux/quiz.mayoli
 ```
 

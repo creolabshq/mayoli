@@ -92,9 +92,17 @@ fn wake(slot: &mut Slot<'_>) -> std::result::Result<Option<u16>, Error> {
 
 fn say(slot: &mut Slot<'_>, word: &str) -> std::result::Result<Option<u16>, Error> {
     let listen_id = slot.snapshot().active_listen_id.ok_or(Error::Launch)?;
-    let captured = slot
+    let closing = slot
         .handle(Event::SpeechCaptured { listen_id })
         .ok_or(Error::Launch)?;
+    assert_eq!(
+        closing.actions.get(0),
+        Some(&Action::CloseMic {
+            listen_id: Some(listen_id)
+        })
+    );
+    let captured = slot.mic_closed(listen_id).ok_or(Error::Shutdown)?;
+    assert!(slot.mic_closed(listen_id).is_none());
     let request = captured
         .actions
         .iter()
