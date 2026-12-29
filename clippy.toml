@@ -1,0 +1,9 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+disallowed-methods = [
+  { path = "std::env::var", reason = "pass configuration explicitly from the platform boundary" },
+  { path = "std::time::SystemTime::now", reason = "use an injected clock so transitions stay deterministic" },
+  { path = "std::time::Instant::now", reason = "use an injected monotonic clock so transitions stay deterministic" },
+]

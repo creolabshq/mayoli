@@ -1,0 +1,487 @@
+use mayoli_core::{
+    BatchRejection, Command, Difficulty, DrawStrategy, Effect, Event, HintPolicy,
+    ListeningIndicator, MicState, OFFER_GAME, OFFER_SKIP, PAUSED_PROMPT, PhaseKind, QUESTION_CAT,
+    QUESTION_COW, QUESTION_DOG, QUESTION_HORSE, QuizConfig, RESUME_ACK, RequestAttempt,
+    SILENCE_REPROMPT, STOP_ACK, SpokenPrompt, StepNotice, TargetCapabilities, TurnStageKind,
+    Verdict, WAKE_INVITATION, ask_question, confirm_correct, give_hint, reveal_skipped,
+};
+
+use crate::{SimulatedTarget, proposal};
+
+#[test]
+fn repeat_command_replays_question_without_losing_attempt() {
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+
+    target.submit_turn(
+        Verdict::WrongAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::ConsumeHint { count: 1 },
+            Effect::Speak {
+                reply: give_hint(QUESTION_CAT),
+            },
+        ],
+    );
+    assert_eq!(target.snapshot().attempts_used, 1);
+    assert_eq!(target.snapshot().hints_used, 1);
+
+    target.submit_turn(
+        Verdict::Command(Command::Repeat),
+        &[Effect::Speak {
+            reply: ask_question(QUESTION_CAT),
+        }],
+    );
+
+    assert_eq!(target.snapshot().current_question, Some(QUESTION_CAT));
+    assert_eq!(target.snapshot().attempts_used, 1);
+    assert_eq!(target.snapshot().attempts_remaining, 1);
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert_eq!(target.snapshot().score, 0);
+    assert_eq!(
+        target.spoken.last(),
+        Some(&SpokenPrompt::Reply(ask_question(QUESTION_CAT)))
+    );
+}
+
+#[test]
+fn skip_command_reveals_answer_awards_zero_points_and_advances() {
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+
+    target.submit_turn(
+        Verdict::CorrectAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::AwardPoints { points: 1 },
+            Effect::Speak {
+                reply: confirm_correct(QUESTION_CAT),
+            },
+            Effect::AdvanceQuestion,
+        ],
+    );
+    target.submit_turn(
+        Verdict::CorrectAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::AwardPoints { points: 1 },
+            Effect::Speak {
+                reply: confirm_correct(QUESTION_DOG),
+            },
+            Effect::AdvanceQuestion,
+        ],
+    );
+    assert_eq!(target.snapshot().current_question, Some(QUESTION_COW));
+    assert_eq!(target.snapshot().score, 2);
+
+    target.submit_turn(
+        Verdict::Command(Command::Skip),
+        &[
+            Effect::Speak {
+                reply: reveal_skipped(QUESTION_COW),
+            },
+            Effect::AdvanceQuestion,
+        ],
+    );
+
+    assert!(
+        target
+            .spoken
+            .contains(&SpokenPrompt::Reply(reveal_skipped(QUESTION_COW)))
+    );
+    assert_eq!(target.snapshot().score, 2);
+    assert_eq!(target.snapshot().current_question, Some(QUESTION_HORSE));
+    assert_eq!(target.snapshot().question_index, 3);
+}
+
+#[test]
+fn pause_preserves_question_attempts_hints_and_score_across_voice_and_gesture_resume() {
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+
+    target.submit_turn(
+        Verdict::CorrectAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::AwardPoints { points: 1 },
+            Effect::Speak {
+                reply: confirm_correct(QUESTION_CAT),
+            },
+            Effect::AdvanceQuestion,
+        ],
+    );
+    target.submit_turn(
+        Verdict::WrongAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::ConsumeHint { count: 1 },
+            Effect::Speak {
+                reply: give_hint(QUESTION_DOG),
+            },
+        ],
+    );
+
+    target.submit_turn(
+        Verdict::Command(Command::Pause),
+        &[
+            Effect::EnterPause,
+            Effect::Speak {
+                reply: PAUSED_PROMPT,
+            },
+        ],
+    );
+
+    assert_eq!(target.snapshot().phase, PhaseKind::Paused);
+    assert_eq!(target.snapshot().stage, TurnStageKind::Listening);
+    assert_eq!(
+        target.snapshot().indicator,
+        ListeningIndicator::PausedListening
+    );
+    assert_eq!(target.snapshot().current_question, Some(QUESTION_DOG));
+    assert_eq!(target.snapshot().attempts_used, 1);
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert_eq!(target.snapshot().score, 1);
+
+    let pause_listen = target.active_listen_id();
+    target.step(Event::SpeechCaptured {
+        listen_id: pause_listen,
+    });
+    let rejected = target.dispatch(Event::HostProposal(proposal(
+        pause_listen,
+        RequestAttempt::Initial,
+        Verdict::CorrectAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::AwardPoints { points: 1 },
+            Effect::Speak {
+                reply: confirm_correct(QUESTION_DOG),
+            },
+            Effect::AdvanceQuestion,
+        ],
+    )));
+    assert_eq!(
+        rejected.notice,
+        Some(StepNotice::BatchRejected {
+            listen_id: pause_listen,
+            attempt: RequestAttempt::Initial,
+            reason: BatchRejection::InvalidForPhase,
+        })
+    );
+
+    target.step(Event::HostProposal(proposal(
+        pause_listen,
+        RequestAttempt::Retry,
+        Verdict::Command(Command::Resume),
+        &[Effect::ResumeFromPause, Effect::Speak { reply: RESUME_ACK }],
+    )));
+    target.settle_adapter();
+
+    assert_eq!(target.snapshot().phase, PhaseKind::InQuestion);
+    assert_eq!(target.snapshot().current_question, Some(QUESTION_DOG));
+    assert_eq!(target.snapshot().attempts_used, 1);
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert_eq!(target.snapshot().score, 1);
+    assert_eq!(
+        target.spoken.last(),
+        Some(&SpokenPrompt::Reply(ask_question(QUESTION_DOG)))
+    );
+
+    target.submit_turn(
+        Verdict::Command(Command::Pause),
+        &[
+            Effect::EnterPause,
+            Effect::Speak {
+                reply: PAUSED_PROMPT,
+            },
+        ],
+    );
+    let pause_listen_2 = target.active_listen_id();
+    target.step(Event::PauseListenElapsed {
+        listen_id: pause_listen_2,
+    });
+
+    assert_eq!(target.snapshot().phase, PhaseKind::Paused);
+    assert_eq!(target.snapshot().stage, TurnStageKind::PausedMicOff);
+    assert_eq!(target.snapshot().mic, MicState::Off);
+    assert_eq!(target.snapshot().indicator, ListeningIndicator::MicOff);
+    assert_eq!(target.snapshot().current_question, Some(QUESTION_DOG));
+    assert_eq!(target.snapshot().attempts_used, 1);
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert_eq!(target.snapshot().score, 1);
+
+    target.step(Event::WakeGesture);
+    target.settle_adapter();
+    assert_eq!(target.snapshot().phase, PhaseKind::InQuestion);
+    assert_eq!(target.snapshot().stage, TurnStageKind::Listening);
+    assert_eq!(target.snapshot().current_question, Some(QUESTION_DOG));
+    assert_eq!(target.snapshot().attempts_used, 1);
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert_eq!(target.snapshot().score, 1);
+}
+
+#[test]
+fn stop_returns_to_rest_without_recap_during_question_and_during_pause() {
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+
+    target.submit_turn(
+        Verdict::CorrectAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::AwardPoints { points: 1 },
+            Effect::Speak {
+                reply: confirm_correct(QUESTION_CAT),
+            },
+            Effect::AdvanceQuestion,
+        ],
+    );
+
+    let spoken_before_stop = target.spoken.len();
+    target.submit_turn(
+        Verdict::Command(Command::Stop),
+        &[Effect::Speak { reply: STOP_ACK }, Effect::FinishToRest],
+    );
+
+    assert_eq!(target.snapshot().phase, PhaseKind::Resting);
+    assert_eq!(target.snapshot().mic, MicState::Off);
+    assert_eq!(target.snapshot().indicator, ListeningIndicator::MicOff);
+    assert_eq!(target.snapshot().score, 0);
+    assert!(
+        target.spoken[spoken_before_stop..]
+            .iter()
+            .all(|prompt| !matches!(prompt, SpokenPrompt::ScoreAndOfferReplay { .. }))
+    );
+
+    target.step(Event::WakeGesture);
+    target.settle_adapter();
+    assert_eq!(target.spoken.last(), Some(&SpokenPrompt::Reply(OFFER_GAME)));
+    assert_eq!(
+        target
+            .spoken
+            .iter()
+            .filter(|prompt| **prompt == SpokenPrompt::Reply(WAKE_INVITATION))
+            .count(),
+        1
+    );
+
+    target.submit_turn(Verdict::AcceptPlay, &[Effect::StartGame]);
+    target.submit_turn(
+        Verdict::Command(Command::Pause),
+        &[
+            Effect::EnterPause,
+            Effect::Speak {
+                reply: PAUSED_PROMPT,
+            },
+        ],
+    );
+
+    let spoken_before_pause_stop = target.spoken.len();
+    target.submit_turn(
+        Verdict::Command(Command::Stop),
+        &[Effect::Speak { reply: STOP_ACK }, Effect::FinishToRest],
+    );
+    assert_eq!(target.snapshot().phase, PhaseKind::Resting);
+    assert_eq!(target.snapshot().mic, MicState::Off);
+    assert!(
+        target.spoken[spoken_before_pause_stop..]
+            .iter()
+            .all(|prompt| !matches!(prompt, SpokenPrompt::ScoreAndOfferReplay { .. }))
+    );
+
+    target.step(Event::WakeGesture);
+    target.settle_adapter();
+    target.submit_turn(Verdict::AcceptPlay, &[Effect::StartGame]);
+    target.submit_turn(
+        Verdict::Command(Command::Pause),
+        &[
+            Effect::EnterPause,
+            Effect::Speak {
+                reply: PAUSED_PROMPT,
+            },
+        ],
+    );
+    let pause_listen = target.active_listen_id();
+    target.step(Event::PauseListenElapsed {
+        listen_id: pause_listen,
+    });
+
+    target.step(Event::StopGesture);
+    assert_eq!(target.snapshot().phase, PhaseKind::Resting);
+    assert_eq!(target.snapshot().mic, MicState::Off);
+    assert_eq!(target.snapshot().indicator, ListeningIndicator::MicOff);
+}
+
+#[test]
+fn dont_know_uses_available_hint_or_offers_skip_without_consuming_attempt() {
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+
+    target.submit_turn(
+        Verdict::Command(Command::DontKnow),
+        &[
+            Effect::ConsumeHint { count: 1 },
+            Effect::Speak {
+                reply: give_hint(QUESTION_CAT),
+            },
+        ],
+    );
+
+    assert_eq!(target.snapshot().attempts_used, 0);
+    assert_eq!(target.snapshot().attempts_remaining, 2);
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert_eq!(target.snapshot().hints_remaining, 0);
+    assert_eq!(
+        target.spoken.last(),
+        Some(&SpokenPrompt::Reply(give_hint(QUESTION_CAT)))
+    );
+
+    let listen_id = target.active_listen_id();
+    target.step(Event::SpeechCaptured { listen_id });
+    let rejected = target.dispatch(Event::HostProposal(proposal(
+        listen_id,
+        RequestAttempt::Initial,
+        Verdict::Command(Command::DontKnow),
+        &[
+            Effect::ConsumeHint { count: 1 },
+            Effect::Speak {
+                reply: give_hint(QUESTION_CAT),
+            },
+        ],
+    )));
+    assert_eq!(
+        rejected.notice,
+        Some(StepNotice::BatchRejected {
+            listen_id,
+            attempt: RequestAttempt::Initial,
+            reason: BatchRejection::NoHintsRemaining,
+        })
+    );
+
+    target.step(Event::HostProposal(proposal(
+        listen_id,
+        RequestAttempt::Retry,
+        Verdict::Command(Command::DontKnow),
+        &[Effect::Speak { reply: OFFER_SKIP }],
+    )));
+    target.settle_adapter();
+
+    assert_eq!(target.snapshot().attempts_used, 0);
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert_eq!(target.spoken.last(), Some(&SpokenPrompt::Reply(OFFER_SKIP)));
+
+    let no_hints_config = QuizConfig::new(2, Difficulty::Easy, 2, 1, HintPolicy::Disabled)
+        .expect("valid no-hints config");
+    let mut no_hints = SimulatedTarget::new(
+        no_hints_config,
+        TargetCapabilities::desktop(),
+        DrawStrategy::CatalogOrder,
+    );
+    no_hints.boot_and_start_quiz();
+    no_hints.submit_turn(
+        Verdict::Command(Command::DontKnow),
+        &[Effect::Speak { reply: OFFER_SKIP }],
+    );
+    assert_eq!(no_hints.snapshot().attempts_used, 0);
+    assert_eq!(no_hints.snapshot().hints_used, 0);
+    assert_eq!(
+        no_hints.spoken.last(),
+        Some(&SpokenPrompt::Reply(OFFER_SKIP))
+    );
+}
+
+#[test]
+fn silence_reprompts_once_then_enters_pause_preserving_progress() {
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+
+    target.submit_turn(
+        Verdict::WrongAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::ConsumeHint { count: 1 },
+            Effect::Speak {
+                reply: give_hint(QUESTION_CAT),
+            },
+        ],
+    );
+
+    let first_listen = target.active_listen_id();
+    target.step(Event::SilenceTimeout {
+        listen_id: first_listen,
+    });
+    target.settle_adapter();
+
+    assert_eq!(target.snapshot().phase, PhaseKind::InQuestion);
+    assert_eq!(target.snapshot().attempts_used, 1);
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert!(
+        target
+            .spoken
+            .contains(&SpokenPrompt::Reply(SILENCE_REPROMPT))
+    );
+    assert_eq!(
+        target.spoken.last(),
+        Some(&SpokenPrompt::Reply(ask_question(QUESTION_CAT)))
+    );
+
+    let second_listen = target.active_listen_id();
+    target.step(Event::SilenceTimeout {
+        listen_id: second_listen,
+    });
+    target.settle_adapter();
+
+    assert_eq!(target.snapshot().phase, PhaseKind::Paused);
+    assert_eq!(
+        target.snapshot().indicator,
+        ListeningIndicator::PausedListening
+    );
+    assert_eq!(target.snapshot().current_question, Some(QUESTION_CAT));
+    assert_eq!(target.snapshot().attempts_used, 1);
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert_eq!(
+        target.spoken.last(),
+        Some(&SpokenPrompt::Reply(PAUSED_PROMPT))
+    );
+}
+
+#[test]
+fn repeat_in_offer_replay_repeats_score_without_starting_new_round() {
+    let config = QuizConfig::new(1, Difficulty::Easy, 2, 1, HintPolicy::Disabled)
+        .expect("valid single-question config");
+    let mut target = SimulatedTarget::new(
+        config,
+        TargetCapabilities::desktop(),
+        DrawStrategy::CatalogOrder,
+    );
+    target.boot_and_start_quiz();
+
+    target.submit_turn(
+        Verdict::CorrectAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::AwardPoints { points: 1 },
+            Effect::Speak {
+                reply: confirm_correct(QUESTION_CAT),
+            },
+            Effect::AdvanceQuestion,
+        ],
+    );
+    assert_eq!(target.snapshot().phase, PhaseKind::OfferReplay);
+
+    let count_before = target
+        .spoken
+        .iter()
+        .filter(|prompt| **prompt == SpokenPrompt::ScoreAndOfferReplay { score: 1, total: 1 })
+        .count();
+    assert_eq!(count_before, 1);
+
+    target.submit_turn(Verdict::Command(Command::Repeat), &[Effect::RepeatPrompt]);
+    assert_eq!(target.snapshot().phase, PhaseKind::OfferReplay);
+    assert_eq!(target.snapshot().score, 1);
+    let count_after = target
+        .spoken
+        .iter()
+        .filter(|prompt| **prompt == SpokenPrompt::ScoreAndOfferReplay { score: 1, total: 1 })
+        .count();
+    assert_eq!(count_after, 2);
+}
