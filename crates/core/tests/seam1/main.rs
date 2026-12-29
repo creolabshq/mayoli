@@ -11,17 +11,21 @@ use std::collections::VecDeque;
 
 use mayoli_core::{
     AccessEvent, Action, ActionId, CodeId, Configuration, Core, CoreSnapshot, DeviceId,
-    DrawStrategy, Effect, EffectBatch, Event, HostProposal, HostTurnRequest, ListenId, ListenMode,
-    ListeningIndicator, MicState, PhaseKind, QuestionId, QuizConfig, Reauthenticated, ReplyId,
-    RequestAttempt, Route, SpokenPrompt, StepNotice, StepOutput, TargetCapabilities, TurnStageKind,
-    Verdict, VoiceLink, ask_question, confirm_correct, give_hint, reply_text, reveal_after_errors,
-    reveal_skipped,
+    DrawStrategy, Effect, EffectBatch, Event, GameVisibility, HostProposal, HostTurnRequest,
+    ListenId, ListenMode, ListeningIndicator, MicState, PhaseKind, QuestionId, QuizConfig,
+    Reauthenticated, ReplyId, RequestAttempt, Route, SpokenPrompt, StepNotice, StepOutput,
+    TargetCapabilities, TurnStageKind, Verdict, VoiceLink, ask_question, confirm_correct,
+    give_hint, reply_text, reveal_after_errors, reveal_skipped,
 };
 
 const CONTROLLER: DeviceId = DeviceId(1);
 const LAN: VoiceLink = VoiceLink {
     host: CONTROLLER,
     route: Route::Lan,
+};
+const TAILSCALE: VoiceLink = VoiceLink {
+    route: Route::Tailscale,
+    ..LAN
 };
 
 fn configure(by: DeviceId, change: Configuration) -> Event {
@@ -54,14 +58,17 @@ impl SimulatedTarget {
         let core = Core::new(config, capabilities, draw_strategy).expect("valid core setup");
         let mut target = Self::from_core(core);
         target.connect(LAN);
+        if capabilities.requires_visible_window {
+            target.step(Event::GameVisibility(GameVisibility::Visible));
+        }
         target
     }
 
-    fn unpaired() -> Self {
+    fn unpaired(capabilities: TargetCapabilities) -> Self {
         Self::from_core(
             Core::new(
                 QuizConfig::v1_preset(),
-                TargetCapabilities::full_robot(),
+                capabilities,
                 DrawStrategy::CatalogOrder,
             )
             .expect("valid core setup"),

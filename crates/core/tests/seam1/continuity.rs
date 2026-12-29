@@ -1,16 +1,11 @@
 use mayoli_core::{
-    Action, Command, Effect, Event, GameVisibility, HOST_DISCONNECTED, HostProposal, LinkFailure,
-    ListenId, ListeningIndicator, MicState, PAUSED_PROMPT, PhaseKind, QUESTION_CAT, QUESTION_DOG,
-    RESUME_ACK, RESUME_GESTURE, RequestAttempt, Route, SpokenPrompt, StepNotice, TurnStageKind,
-    Verdict, VoiceLink, reply_text,
+    ASK_WHICH_NAME, Action, Command, Effect, Event, GameVisibility, HOST_DISCONNECTED,
+    HostProposal, LinkFailure, ListenId, ListeningIndicator, MicState, PAUSED_PROMPT, PhaseKind,
+    QUESTION_CAT, QUESTION_DOG, RESUME_ACK, RESUME_GESTURE, RequestAttempt, SpokenPrompt,
+    StepNotice, TargetCapabilities, TurnStageKind, Verdict, VoiceLink, WRONG_TRY_AGAIN, reply_text,
 };
 
-use crate::{CONTROLLER, LAN, SimulatedTarget, ask, confirm, hint, proposal};
-
-const TAILSCALE: VoiceLink = VoiceLink {
-    route: Route::Tailscale,
-    ..LAN
-};
+use crate::{CONTROLLER, LAN, SimulatedTarget, TAILSCALE, ask, confirm, hint, proposal};
 
 fn chaton(source: VoiceLink, listen_id: ListenId) -> Event {
     Event::HostProposal(HostProposal {
@@ -43,7 +38,7 @@ fn the_same_host_and_route_resume_before_or_after_the_chaton_point_exactly_once(
     for (link, other) in [(LAN, TAILSCALE), (TAILSCALE, LAN)] {
         for awarded in [false, true] {
             for seconds in [59, 60] {
-                let mut target = SimulatedTarget::unpaired();
+                let mut target = SimulatedTarget::unpaired(TargetCapabilities::full_robot());
                 target.connect(link);
                 target.step(target.grant(CONTROLLER, other));
                 target.boot_and_start_quiz();
@@ -143,7 +138,7 @@ fn silent_loss_counts_from_last_confirmed_presence_not_detection() {
     assert_eq!(reply_text(RESUME_ACK), Some("On reprend !"));
     for link in [LAN, TAILSCALE] {
         for seconds in [59, 60] {
-            let mut target = SimulatedTarget::unpaired();
+            let mut target = SimulatedTarget::unpaired(TargetCapabilities::full_robot());
             target.connect(link);
             target.boot_and_start_quiz();
             target.step(Event::TimeAdvanced { now_ms: 42_000 });
@@ -210,6 +205,22 @@ fn an_outage_never_restarts_a_pause_timer_and_stop_wins_offline() {
 }
 
 #[test]
+fn desktop_requires_a_fresh_wake_after_the_first_visible_report() {
+    let mut target = SimulatedTarget::unpaired(TargetCapabilities::desktop());
+    target.connect(LAN);
+    target.step(Event::Ready);
+    target.step(Event::WakeGesture);
+    target.settle_adapter();
+    assert_eq!(target.snapshot().mic, MicState::Off);
+    target.step(Event::GameVisibility(GameVisibility::Visible));
+    target.settle_adapter();
+    assert_eq!(target.snapshot().mic, MicState::Off);
+    target.step(Event::WakeGesture);
+    target.settle_adapter();
+    assert_eq!(target.snapshot().mic, MicState::Open);
+}
+
+#[test]
 fn hiding_minimizing_or_locking_the_game_requires_a_gesture_even_after_reconnection() {
     for visibility in [
         GameVisibility::Hidden,
@@ -245,6 +256,34 @@ fn hiding_minimizing_or_locking_the_game_requires_a_gesture_even_after_reconnect
         assert_eq!(target.snapshot().mic, MicState::Off);
         assert_eq!(target.snapshot().current_question, None);
         assert_eq!(target.snapshot().score, 0);
+    }
+}
+
+#[test]
+fn ending_a_disconnected_game_frees_the_route_for_the_next_game() {
+    for end in [
+        Event::StopGesture,
+        Event::GameVisibility(GameVisibility::Closed),
+    ] {
+        let mut target = SimulatedTarget::v1_desktop();
+        target.step(target.grant(CONTROLLER, TAILSCALE));
+        target.boot_and_start_quiz();
+        target.step(disconnect(LAN));
+        assert_eq!(
+            target.dispatch(Event::HostReady(TAILSCALE)).notice,
+            Some(StepNotice::AccessDenied)
+        );
+        target.step(end);
+        target.step(Event::HostReady(TAILSCALE));
+        target.step(Event::GameVisibility(GameVisibility::Visible));
+        target.settle_adapter();
+        assert_eq!(target.snapshot().mic, MicState::Off);
+        target.step(Event::WakeGesture);
+        target.settle_adapter();
+        assert_eq!(target.snapshot().connected, Some(TAILSCALE));
+        assert_eq!(target.snapshot().phase, PhaseKind::OfferPlay);
+        assert_eq!(target.snapshot().mic, MicState::Open);
+        assert!(target.core.access().allows(LAN));
     }
 }
 
@@ -299,30 +338,47 @@ fn a_confirmed_answer_updates_presence_and_a_second_interruption_cancels_the_res
 }
 
 #[test]
-fn a_cut_during_a_hint_replays_it_without_charging_a_second_attempt() {
+fn interrupted_feedback_replays_without_reapplying_the_verdict() {
     let mut target = SimulatedTarget::v1_robot();
     target.boot_and_start_quiz();
-    let reply = hint(QUESTION_CAT);
-    target.step(Event::HostProposal(proposal(
-        target.active_listen_id(),
-        RequestAttempt::Initial,
-        Verdict::WrongAnswer,
-        &[
-            Effect::ConsumeAttempt { count: 1 },
+    for (verdict, effect, reply) in [
+        (
+            Verdict::Command(Command::DontKnow),
             Effect::ConsumeHint { count: 1 },
-            Effect::Speak { reply },
-        ],
-    )));
-    target.step(disconnect(LAN));
-    target.step(Event::HostReady(LAN));
-    target.settle_adapter();
-    assert!(target.spoken.ends_with(&[
-        SpokenPrompt::Reply(RESUME_ACK),
-        SpokenPrompt::Reply(reply),
-        SpokenPrompt::Reply(ask(QUESTION_CAT)),
-    ]));
+            hint(QUESTION_CAT),
+        ),
+        (
+            Verdict::WrongAnswer,
+            Effect::ConsumeAttempt { count: 1 },
+            WRONG_TRY_AGAIN,
+        ),
+        (
+            Verdict::AskClarification,
+            Effect::SetAwaitingConfirmation(true),
+            ASK_WHICH_NAME,
+        ),
+    ] {
+        target.step(Event::HostProposal(proposal(
+            target.active_listen_id(),
+            RequestAttempt::Initial,
+            verdict,
+            &[effect, Effect::Speak { reply }],
+        )));
+        target.step(disconnect(LAN));
+        target.step(Event::HostReady(LAN));
+        target.settle_adapter();
+        assert!(
+            target.spoken.ends_with(&[
+                SpokenPrompt::Reply(RESUME_ACK),
+                SpokenPrompt::Reply(reply),
+                SpokenPrompt::Reply(ask(QUESTION_CAT)),
+            ]),
+            "{verdict:?}"
+        );
+    }
     assert_eq!(target.snapshot().hints_used, 1);
     assert_eq!(target.snapshot().attempts_used, 1);
+    assert!(target.snapshot().awaiting_confirmation);
 }
 
 #[test]

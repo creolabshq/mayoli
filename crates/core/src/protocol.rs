@@ -25,6 +25,7 @@ pub struct TargetCapabilities {
     pub voice_input: bool,
     pub listening_indicator: bool,
     pub head_motion: bool,
+    pub requires_visible_window: bool,
 }
 
 impl TargetCapabilities {
@@ -35,6 +36,7 @@ impl TargetCapabilities {
             voice_input: true,
             listening_indicator: true,
             head_motion: true,
+            requires_visible_window: false,
         }
     }
 
@@ -45,6 +47,7 @@ impl TargetCapabilities {
             voice_input: true,
             listening_indicator: true,
             head_motion: false,
+            requires_visible_window: true,
         }
     }
 

@@ -225,7 +225,7 @@ impl Core {
             access: Access::default(),
             connection: Connection::default(),
             now_ms: 0,
-            game_visible: true,
+            game_visible: !capabilities.requires_visible_window,
             config,
             capabilities,
             draw_strategy,
@@ -419,6 +419,9 @@ impl Core {
 
     fn on_stop_gesture(&mut self) -> StepOutput {
         let mut output = StepOutput::empty();
+        if matches!(self.connection, Connection::Lost { .. }) {
+            self.connection = Connection::Offline;
+        }
         self.pending_head_motion = None;
         match self.state {
             State::Booting | State::Resting => return output,
@@ -926,9 +929,7 @@ impl Core {
                     if mic_was_open {
                         self.emit_indicator(output, ListeningIndicator::MicOff);
                     }
-                    let reply = batch.speak.unwrap_or(OFFER_GAME);
-                    let stage = self.speak_turn(SpokenPrompt::Reply(reply), None, output);
-                    self.state = State::OfferPlay { stage };
+                    self.start_offer_play(batch.speak, output);
                 }
                 State::OfferReplay {
                     last_score,
@@ -984,9 +985,9 @@ impl Core {
         self.state = State::ExplainingRules { progress, stage };
     }
 
-    fn start_offer_play(&mut self, output: &mut StepOutput) {
-        self.emit_indicator(output, ListeningIndicator::MicOff);
-        let stage = self.speak_turn(SpokenPrompt::Reply(OFFER_GAME), None, output);
+    fn start_offer_play(&mut self, reply: Option<ReplyId>, output: &mut StepOutput) {
+        let prompt = SpokenPrompt::Reply(reply.unwrap_or(OFFER_GAME));
+        let stage = self.speak_turn(prompt, None, output);
         self.state = State::OfferPlay { stage };
     }
 

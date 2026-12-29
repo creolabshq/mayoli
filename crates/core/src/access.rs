@@ -67,7 +67,7 @@ struct Challenge {
 
 impl Challenge {
     fn issue(&mut self, code: CodeId, purpose: Purpose, now_ms: u64) -> Result<(), StepNotice> {
-        if code.0 <= self.last_code {
+        if code.0 <= self.last_code || code.0 == u32::MAX {
             return Err(StepNotice::AccessDenied);
         }
         self.last_code = code.0;
@@ -166,7 +166,11 @@ impl Access {
                 Ok(())
             }
             Configuration::Authorize { link, revision } => {
-                if self.incident.is_some() || revision != self.revision || revision == u64::MAX {
+                if self.incident.is_some()
+                    || revision != self.revision
+                    || revision == u64::MAX
+                    || self.allows(link)
+                {
                     return Err(StepNotice::AccessDenied);
                 }
                 self.set_grant(link, true)

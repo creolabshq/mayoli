@@ -1,13 +1,14 @@
 use mayoli_core::{
     AccessEvent, Action, CodeId, Configuration, DeviceId, Event, HOST_NOT_READY, MicState,
-    OFFER_GAME, PhaseKind, Reauthenticated, Route, SpokenPrompt, StepNotice, VoiceLink,
+    OFFER_GAME, PhaseKind, Reauthenticated, Route, SpokenPrompt, StepNotice, TargetCapabilities,
+    VoiceLink,
 };
 
-use crate::{CONTROLLER, LAN, SimulatedTarget, configure};
+use crate::{CONTROLLER, LAN, SimulatedTarget, TAILSCALE, configure};
 
 #[test]
 fn waking_before_the_host_is_ready_keeps_the_microphone_off() {
-    let mut target = SimulatedTarget::unpaired();
+    let mut target = SimulatedTarget::unpaired(TargetCapabilities::full_robot());
     target.step(Event::Ready);
     target.settle_adapter();
     target.step(Event::WakeGesture);
@@ -46,7 +47,7 @@ fn refused(target: &mut SimulatedTarget, event: Event) {
 
 #[test]
 fn pairing_requires_a_gesture_a_live_single_use_code_and_an_existing_controller_after_the_first() {
-    let mut target = SimulatedTarget::unpaired();
+    let mut target = SimulatedTarget::unpaired(TargetCapabilities::full_robot());
     let first = pair(CONTROLLER, CodeId(1), None);
     refused(&mut target, first);
     target.step(Event::Access(AccessEvent::PairingGesture(CodeId(1))));
@@ -61,6 +62,10 @@ fn pairing_requires_a_gesture_a_live_single_use_code_and_an_existing_controller_
         pair(SECOND, CodeId(2), Some(Reauthenticated(CONTROLLER))),
     );
     target.step(Event::Access(AccessEvent::PairingGesture(CodeId(3))));
+    refused(
+        &mut target,
+        Event::Access(AccessEvent::PairingGesture(CodeId(u32::MAX))),
+    );
     refused(&mut target, pair(SECOND, CodeId(3), None));
     refused(
         &mut target,
@@ -140,18 +145,15 @@ fn a_distinct_host_needs_its_own_invitation_and_voice_grants_and_cannot_configur
 fn a_route_can_be_revoked_independently_and_local_withdrawal_works_offline() {
     let mut target = SimulatedTarget::v1_robot();
     target.boot_and_start_quiz();
-    let tailscale = VoiceLink {
-        route: Route::Tailscale,
-        ..LAN
-    };
-    let grant = target.grant(CONTROLLER, tailscale);
+    let grant = target.grant(CONTROLLER, TAILSCALE);
     target.step(grant);
-    target.step(configure(CONTROLLER, Configuration::Revoke(tailscale)));
+    refused(&mut target, grant);
+    target.step(configure(CONTROLLER, Configuration::Revoke(TAILSCALE)));
     assert!(target.core.access().allows(LAN));
-    assert!(!target.core.access().allows(tailscale));
+    assert!(!target.core.access().allows(TAILSCALE));
     assert_eq!(target.snapshot().mic, MicState::Open);
     refused(&mut target, grant);
-    let renewed = target.grant(CONTROLLER, tailscale);
+    let renewed = target.grant(CONTROLLER, TAILSCALE);
     target.step(renewed);
     target.step(Event::LinkLost {
         link: LAN,
@@ -163,7 +165,7 @@ fn a_route_can_be_revoked_independently_and_local_withdrawal_works_offline() {
     assert_eq!(target.snapshot().mic, MicState::Off);
     assert!(target.core.access().controllers().contains(&CONTROLLER));
     refused(&mut target, renewed);
-    for link in [LAN, tailscale] {
+    for link in [LAN, TAILSCALE] {
         assert!(!target.core.access().allows(link));
         refused(&mut target, Event::HostReady(link));
     }
@@ -199,10 +201,12 @@ fn critical_incidents_stop_voice_until_correction_and_new_consent() {
     for incident in [
         CriticalIncident::ListeningIndicator,
         CriticalIncident::HostIdentity(LAN),
+        CriticalIncident::HostIdentity(TAILSCALE),
         CriticalIncident::UnexpectedCopy,
     ] {
         let mut target = SimulatedTarget::v1_robot();
         target.boot_and_start_quiz();
+        target.step(target.grant(CONTROLLER, TAILSCALE));
         let old = target.active_listen_id();
         let old_grant = target.grant(CONTROLLER, LAN);
         let out = target.dispatch(Event::CriticalIncident(incident));
@@ -219,6 +223,8 @@ fn critical_incidents_stop_voice_until_correction_and_new_consent() {
         assert_eq!(target.snapshot().mic, MicState::Off);
         assert_eq!(target.snapshot().phase, PhaseKind::Resting);
         assert_eq!(target.snapshot().connected, None);
+        assert!(!target.core.access().allows(LAN));
+        assert!(!target.core.access().allows(TAILSCALE));
         let premature = target.grant(CONTROLLER, LAN);
         refused(&mut target, premature);
         target.step(Event::WakeGesture);
@@ -241,10 +247,11 @@ fn critical_incidents_stop_voice_until_correction_and_new_consent() {
 fn a_doubtful_identity_during_the_first_connection_blocks_only_the_chosen_host() {
     use mayoli_core::CriticalIncident;
 
-    let mut target = SimulatedTarget::unpaired();
+    let mut target = SimulatedTarget::unpaired(TargetCapabilities::full_robot());
     target.configure_voice(LAN);
     target.step(Event::WakeGesture);
     let doubt = |link| Event::CriticalIncident(CriticalIncident::HostIdentity(link));
+    refused(&mut target, doubt(TAILSCALE));
     refused(
         &mut target,
         doubt(VoiceLink {

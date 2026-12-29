@@ -115,7 +115,7 @@ impl Core {
 
     pub(super) fn on_critical_incident(&mut self, incident: CriticalIncident) -> StepOutput {
         if let CriticalIncident::HostIdentity(link) = incident {
-            if !self.accepts_link(link) {
+            if !self.access.allows(link) {
                 return StepOutput::with_notice(StepNotice::AccessDenied);
             }
         }
@@ -155,10 +155,10 @@ impl Core {
                 output.push_action(Action::StopSpeech);
             }
             self.wake_invitation_spoken = true;
+            self.emit_indicator(&mut output, ListeningIndicator::MicOff);
             if self.connection.ready().is_some() {
-                self.start_offer_play(&mut output);
+                self.start_offer_play(None, &mut output);
             } else {
-                self.emit_indicator(&mut output, ListeningIndicator::MicOff);
                 let speech_action =
                     self.emit_speak(&mut output, SpokenPrompt::Reply(HOST_NOT_READY));
                 self.state = State::OfferPlay {
@@ -218,6 +218,10 @@ impl Core {
         if active != link {
             return StepOutput::with_notice(StepNotice::AccessDenied);
         }
+        let Some((stage, _)) = self.state.turn_stage_and_mode() else {
+            self.connection = Connection::Offline;
+            return StepOutput::empty();
+        };
         let since_ms = match cause {
             LinkFailure::PresenceExpired => last_seen_ms,
             LinkFailure::Disconnected | LinkFailure::HostOutOfMemory => self.now_ms,
@@ -226,9 +230,6 @@ impl Core {
         if !self.game_visible {
             return StepOutput::empty();
         }
-        let Some((stage, _)) = self.state.turn_stage_and_mode() else {
-            return StepOutput::empty();
-        };
         let needs_gesture = matches!(
             stage,
             TurnStage::PausedMicOff
@@ -291,7 +292,7 @@ impl Core {
                 pending_reply,
             });
         } else {
-            self.start_offer_play(&mut output);
+            self.start_offer_play(None, &mut output);
         }
         output
     }
@@ -323,14 +324,9 @@ impl Core {
             TurnStage::Speaking {
                 prompt: SpokenPrompt::Reply(reply),
                 ..
-            } if matches!(
+            } if !matches!(
                 reply_kind(reply),
-                Some(
-                    ReplyKind::ConfirmCorrect(_)
-                        | ReplyKind::GiveHint(_)
-                        | ReplyKind::RevealAfterErrors(_)
-                        | ReplyKind::RevealSkipped(_)
-                )
+                Some(ReplyKind::AskQuestion(_) | ReplyKind::ResumeAck)
             ) =>
             {
                 Some(reply)
@@ -372,7 +368,7 @@ impl Core {
 
     fn resume_turn(&mut self, pending_reply: Option<ReplyId>, output: &mut StepOutput) {
         match self.state {
-            State::OfferPlay { .. } => self.start_offer_play(output),
+            State::OfferPlay { .. } => self.start_offer_play(pending_reply, output),
             State::ExplainingRules { progress, .. } => self.explain_rules(progress, output),
             State::InQuestion { progress, .. } => {
                 self.ask_current_question(progress, pending_reply, false, output)
