@@ -677,22 +677,27 @@ fn validate_in_question(
                 if parsed.transition.is_some() {
                     return Err(BatchRejection::ForbiddenEffectForVerdict);
                 }
-                let consume_hint = match parsed.consume_hint {
-                    None => 0,
+                let must_give_hint = attempts_used == 0 && hints_used < max_hints;
+                let (consume_hint, reply) = match parsed.consume_hint {
+                    None => {
+                        let reply = require_reply_kind(parsed.speak, |kind| {
+                            kind == ReplyKind::WrongTryAgain
+                        })?;
+                        if must_give_hint {
+                            return Err(BatchRejection::MissingRequiredEffect);
+                        }
+                        (0, reply)
+                    }
                     Some(1) => {
                         if hints_used >= max_hints {
                             return Err(BatchRejection::NoHintsRemaining);
                         }
-                        1
+                        let reply = require_reply_kind(parsed.speak, |kind| {
+                            kind == ReplyKind::GiveHint(current_question)
+                        })?;
+                        (1, reply)
                     }
                     Some(_) => return Err(BatchRejection::InvalidCounterDelta),
-                };
-                let reply = if consume_hint == 1 {
-                    require_reply_kind(parsed.speak, |kind| {
-                        kind == ReplyKind::GiveHint(current_question)
-                    })?
-                } else {
-                    require_reply_kind(parsed.speak, |kind| kind == ReplyKind::WrongTryAgain)?
                 };
                 Ok(ValidatedBatch {
                     consume_attempt: 1,

@@ -637,6 +637,17 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
             BatchRejection::ReplyNotAllowedForVerdict(WRONG_TRY_AGAIN),
         ),
         (
+            "wrong answer omitting first-error hint when available",
+            Verdict::WrongAnswer,
+            &[
+                Effect::ConsumeAttempt { count: 1 },
+                Effect::Speak {
+                    reply: WRONG_TRY_AGAIN,
+                },
+            ],
+            BatchRejection::MissingRequiredEffect,
+        ),
+        (
             "speak combined with repeat prompt",
             Verdict::Command(Command::Repeat),
             &[
@@ -701,6 +712,7 @@ fn counter_and_conflicting_effect_violations_are_rejected_atomically() {
             0,
             "attempts mutated in {label}"
         );
+        assert_eq!(target.snapshot().hints_used, 0, "hints mutated in {label}");
         assert_eq!(
             target.snapshot().current_question,
             Some(QUESTION_CAT),

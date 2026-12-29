@@ -3,7 +3,7 @@ use mayoli_core::{
     ListeningIndicator, MicState, OFFER_GAME, OFFER_SKIP, PAUSED_PROMPT, PhaseKind, QUESTION_CAT,
     QUESTION_COW, QUESTION_DOG, QUESTION_HORSE, QuizConfig, RESUME_ACK, RequestAttempt,
     SILENCE_REPROMPT, STOP_ACK, SpokenPrompt, StepNotice, TargetCapabilities, TurnStageKind,
-    Verdict, WAKE_INVITATION,
+    Verdict, WAKE_INVITATION, WRONG_TRY_AGAIN,
 };
 
 use crate::{SimulatedTarget, ask, confirm, hint, proposal, reveal_skip};
@@ -369,6 +369,22 @@ fn dont_know_uses_available_hint_or_offers_skip_without_consuming_attempt() {
     assert_eq!(target.snapshot().hints_used, 1);
     assert_eq!(target.spoken.last(), Some(&SpokenPrompt::Reply(OFFER_SKIP)));
 
+    target.submit_turn(
+        Verdict::WrongAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::Speak {
+                reply: WRONG_TRY_AGAIN,
+            },
+        ],
+    );
+    assert_eq!(target.snapshot().attempts_used, 1);
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert_eq!(
+        target.spoken.last(),
+        Some(&SpokenPrompt::Reply(WRONG_TRY_AGAIN))
+    );
+
     let no_hints_config = QuizConfig::new(2, Difficulty::Easy, 2, 1, HintPolicy::Disabled)
         .expect("valid no-hints config");
     let mut no_hints = SimulatedTarget::new(
@@ -386,6 +402,22 @@ fn dont_know_uses_available_hint_or_offers_skip_without_consuming_attempt() {
     assert_eq!(
         no_hints.spoken.last(),
         Some(&SpokenPrompt::Reply(OFFER_SKIP))
+    );
+
+    no_hints.submit_turn(
+        Verdict::WrongAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::Speak {
+                reply: WRONG_TRY_AGAIN,
+            },
+        ],
+    );
+    assert_eq!(no_hints.snapshot().attempts_used, 1);
+    assert_eq!(no_hints.snapshot().hints_used, 0);
+    assert_eq!(
+        no_hints.spoken.last(),
+        Some(&SpokenPrompt::Reply(WRONG_TRY_AGAIN))
     );
 }
 
