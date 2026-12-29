@@ -1,4 +1,5 @@
 #include "drivers.h"
+#include <stdatomic.h>
 #include <string.h>
 #include "bsp/m5stack_core_s3.h"
 #include "esp_lcd_panel_ops.h"
@@ -8,6 +9,7 @@
 static i2c_master_dev_handle_t py32, si12t, touch;
 static esp_lcd_panel_handle_t panel;
 static esp_lcd_panel_io_handle_t lcd;
+static atomic_bool delivered;
 static DMA_ATTR uint16_t strip[20][BSP_LCD_H_RES];
 
 static esp_err_t attach(uint8_t address, i2c_master_dev_handle_t *device) {
@@ -44,11 +46,18 @@ static esp_err_t power_init(void) {
         if (read_reg(py32, 0x02, &version) == ESP_OK && version && version != 0xff) {
             CHECK(k151_motor_power(false));
             CHECK(vm_bit(0x03, true));
+            CHECK(vm_bit(0x0b, false));
+            CHECK(vm_bit(0x09, true));
             CHECK(i2c_master_probe(bsp_i2c_get_handle(), 0x34, 20));
             return bsp_io_expander_init() ? ESP_OK : ESP_FAIL;
         }
     }
     return ESP_ERR_TIMEOUT;
+}
+
+static bool color_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *event, void *ctx) {
+    atomic_store(&delivered, true);
+    return false;
 }
 
 static esp_err_t screen_init(void) {
@@ -62,6 +71,8 @@ static esp_err_t screen_init(void) {
     ESP_LOGI("k151", "FT6336U=%02x ILI9342%c", id, id == 0x10 ? 'C' : 'E');
     const bsp_display_config_t config = {.max_transfer_sz = sizeof strip};
     CHECK(bsp_display_new(&config, &panel, &lcd));
+    const esp_lcd_panel_io_callbacks_t callbacks = {.on_color_trans_done = color_done};
+    CHECK(esp_lcd_panel_io_register_event_callbacks(lcd, &callbacks, NULL));
     CHECK(esp_lcd_panel_disp_on_off(panel, true));
     return bsp_display_backlight_on();
 }
@@ -70,8 +81,10 @@ esp_err_t k151_show_row(int y, const uint16_t *row) {
     if (y < 0 || y >= BSP_LCD_V_RES) return ESP_ERR_INVALID_ARG;
     memcpy(strip[y % 20], row, sizeof strip[0]);
     if (y % 20 != 19) return ESP_OK;
+    atomic_store(&delivered, false);
     CHECK(esp_lcd_panel_draw_bitmap(panel, 0, y - 19, BSP_LCD_H_RES, y + 1, strip));
-    return esp_lcd_panel_io_tx_param(lcd, -1, NULL, 0);
+    CHECK(esp_lcd_panel_io_tx_param(lcd, -1, NULL, 0));
+    return atomic_load(&delivered) ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }
 
 esp_err_t k151_controls(bool *head, bool *withdraw) {

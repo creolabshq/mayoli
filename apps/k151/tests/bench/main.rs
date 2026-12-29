@@ -9,6 +9,7 @@ struct Rig {
     playing: bool,
     fail_audio: bool,
     fail_display: bool,
+    head_contact: bool,
     shown: Option<ListeningIndicator>,
     motion: Vec<HeadMotion>,
     routes: u8,
@@ -65,6 +66,9 @@ impl Board for Rig {
 
     fn move_head(&mut self, motion: HeadMotion) -> Result<(), Fault> {
         assert!(!self.mic);
+        if self.head_contact {
+            return Err(Fault::HeadContact);
+        }
         self.motion.push(motion);
         Ok(())
     }
@@ -169,6 +173,24 @@ fn holding_the_head_interrupts_speech_and_release_does_not_restart() {
     bench.tick(&mut rig, 1250, false, false).unwrap();
     assert!(!rig.playing && !rig.mic);
     assert_eq!(bench.snapshot().phase, PhaseKind::Resting);
+}
+
+#[test]
+fn head_contact_during_motor_start_cancels_the_turn_without_revoking_voice() {
+    let mut rig = Rig {
+        head_contact: true,
+        routes: 3,
+        ..Rig::default()
+    };
+    let mut bench = Bench::start(&mut rig, true).unwrap();
+    wake(&mut bench, &mut rig).unwrap();
+    rig.playing = false;
+    bench.tick(&mut rig, 200, false, false).unwrap();
+    bench.tick(&mut rig, 2400, true, false).unwrap();
+    bench.tick(&mut rig, 3200, true, false).unwrap();
+    assert_eq!(bench.snapshot().phase, PhaseKind::Resting);
+    assert!(!rig.playing && !rig.mic && rig.motion.is_empty());
+    assert_eq!(rig.routes, 3);
 }
 
 #[test]

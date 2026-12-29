@@ -59,7 +59,7 @@ Ne pas installer le chargeur ou la table générés par ESP-IDF.
 Avec eSpeak NG 1.52.0 en français à 150 mots/minute et FFmpeg 8.0.1,
 `build.rs` produit du PCM mono signé 16 bits, 16 kHz, à partir de `reply_text`.
 Les clips restent dans la partition applicative. Leurs tailles varient avec
-les synthétiseurs. Cette sélection couvre le banc, pas un jeu entier.
+les synthétiseurs. Cette sélection couvre le scénario du banc.
 
 | Réplique du cœur | Octets |
 | --- | ---: |
@@ -69,7 +69,7 @@ les synthétiseurs. Cette sélection couvre le banc, pas un jeu entier.
 | 5 · pause | 95 962 |
 | 1001 · question sur le chat | 66 212 |
 | **PCM embarqué** | **511 044** |
-| **Image applicative de référence, PCM inclus** | **1 696 752** |
+| **Image applicative de référence, PCM inclus** | **1 689 088** |
 
 ## Essais sur carte à effectuer après autorisation
 
@@ -90,17 +90,24 @@ minuscules, traités entre les essais. Aucun essai ne démarre seul.
 3. Envoyer `s` pour l’essai immobile. Dans les 30 s, toucher brièvement la tête
    (Si12T, 40 ms à moins de 1 s) et relâcher. Écouter l’invitation, les consignes,
    la question et la pause. La capture suit la fin de lecture **et** le transfert
-   complet du repère à l’écran. Le banc simule « oui » puis « pause » après
-   deux fenêtres de 3 s. Il ferme l’écoute de pause à 29,9 s, délai compté
+   complet du repère à l’écran, confirmé par le pilote SPI pour chaque bande.
+   Le banc simule « oui » puis « pause » après deux fenêtres de 3 s.
+   Il ferme l’écoute de pause à 29,9 s, délai compté
    dès le début du changement de repère. Vérifier encore l’écoute à 29 s
    et le micro coupé à 30 s. La cadence réelle reste à chronométrer.
 4. Si l’essai est complet, le son audible sans perte et la calibration vérifiée,
    dégager les deux axes. Envoyer `f` puis `m`. Refaire le même geste.
    Le banc exige un essai immobile valide depuis le démarrage. Il lit les deux
-   zéros NVS sans valeur de secours. Au premier mouvement, il alimente les
-   servos et demande deux petits allers-retours successifs de 5° sur UART1,
+   zéros NVS sans valeur de secours. Il exige 410 à 590 pour la rotation et
+   1 à 728 pour l’inclinaison afin de garder les limites du banc entre 0 et
+   1 000. Ne jamais modifier les zéros pour passer ce contrôle.
+   Au premier mouvement, il alimente les servos et demande deux petits
+   allers-retours successifs de 5° sur UART1,
    d’abord en inclinaison puis en rotation. Vérifier le retour à la position
-   de départ. Le banc contrôle les limites, la charge et la position.
+   de départ. Le banc contrôle les limites de l’aller et du retour avant
+   de partir, puis la charge et la position. Pendant la mise sous tension
+   et les mouvements, tout contact sur la tête interrompt immédiatement
+   l’essai sans retirer les accords.
    Il refuse le mode roue libre à limites nulles. Il ne modifie ni les limites
    en EEPROM ni les zéros. Couper l’alimentation au premier signe de blocage.
    Revenir à `r` après les essais.
@@ -110,7 +117,8 @@ minuscules, traités entre les essais. Aucun essai ne démarre seul.
    le banc, coupe les moteurs et le son, puis écrit et relit le masque nul
    `mayoli/voice_routes` (réseau local et Tailscale). Une panne de repère
    pendant le scénario impose aussi l’arrêt. Recontrôler le masque après
-   redémarrage. Le banc ne délivre aucun accord et n’envoie aucun enregistrement.
+   redémarrage sur une nouvelle copie privée de la NVS avec `nvs_tool.py`.
+   Le banc ne délivre aucun accord et n’envoie aucun enregistrement.
    La gestion partagée des accords relève de [#50](https://github.com/creolabshq/mayoli/issues/50).
 6. À la distance réelle de jeu, dans plusieurs éclairages, faire identifier
    dans le désordre **micro barré** (coupé), **yeux et sourire** (écoute)
@@ -138,7 +146,8 @@ identifiant de carte, audio, SSID ou image mémoire.
   Ne pas additionner ces mémoires qui se recouvrent. `stack` indique la marge
   minimale de la tâche principale depuis son démarrage.
 - L’écran utilise une bande DMA de 20 lignes. Le Wi-Fi effectue des balayages
-  passifs en boucle, sans association. `scans` compte les succès. Refaire les
+  passifs en boucle, sans association. `scans` compte les succès depuis le
+  réveil par geste. Un échec de relance invalide la série. Refaire les
   mesures avec un hôte connecté et des reconnexions pour [#57](https://github.com/creolabshq/mayoli/issues/57).
 - Le bus I²S utilise six blocs stéréo de 10 ms par sens. TX fournit l’horloge
   par du silence pendant RX. Le micro ES7210 est coupé pendant la lecture
@@ -150,8 +159,10 @@ identifiant de carte, audio, SSID ou image mémoire.
 
 ## Plafonds initiaux à confronter aux mesures
 
-- `assets_free` vaut le total SPIFFS moins l’occupation de `assets`. En cas
-  d’échec, zéro et aucun formatage. Pour la partition de référence de 4 Mio,
+- `assets_free` vaut le total SPIFFS moins l’occupation de `assets`. Le pilote
+  lit la partition avec les routines SPIFFS d’ESP-IDF 6.1.1. Il refuse toute
+  écriture et tout effacement, y compris les réparations automatiques au
+  montage. Toute erreur donne zéro. Pour la partition de référence de 4 Mio,
   réserver 1 Mio pour la [marge SPIFFS](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32s3/api-reference/storage/spiffs.html)
   et 256 Kio pour les métadonnées et les mises à jour. Diviser le reste positif
   par deux, plafonné à **1 Mio par version**, ressources et signature comprises.

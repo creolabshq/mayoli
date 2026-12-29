@@ -12,7 +12,7 @@ esp_err_t k151_revoke(void);
 esp_err_t k151_calibration(int32_t *yaw, int32_t *pitch);
 esp_err_t k151_motor_power(bool enabled);
 esp_err_t k151_wifi(void);
-uint32_t k151_scans(void);
+esp_err_t k151_scans(uint32_t *count);
 uint32_t k151_flash_free(void);
 
 #define K151_I2S_FRAMES 160
@@ -25,4 +25,4 @@ esp_err_t k151_audio_read(uint16_t *peak);
 uint32_t k151_rx_overruns(void);
 uint32_t k151_tx_underruns(void);
 esp_err_t k151_positions(uint16_t *yaw, uint16_t *pitch);
-esp_err_t k151_move(uint8_t id, uint16_t target);
+esp_err_t k151_move(uint8_t id, uint16_t target, uint16_t origin);

@@ -17,7 +17,9 @@ use mayoli_core::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     Withdrawn,
+    HeadContact,
     Action(ActionFailure),
+    Driver(i32),
     Hardware,
     Protocol,
 }
@@ -122,6 +124,11 @@ impl Bench {
             self.dispatch(board, now_ms, event)
         } else {
             self.poll_audio(board, now_ms)
+        };
+        let result = if result == Err(Fault::HeadContact) {
+            self.dispatch(board, now_ms, Event::StopGesture)
+        } else {
+            result
         };
         if let Err(fault) = result {
             self.fault = Some(fault);
@@ -229,14 +236,16 @@ impl Bench {
                 }
                 Action::RequestHostTurn(_) if failure.is_some() => continue,
                 Action::RequestHostTurn(request) => synthetic_turn(request)?,
-                Action::HeadMotion { action_id, motion } => feedback(
-                    action_id,
-                    match failure {
+                Action::HeadMotion { action_id, motion } => {
+                    let result = match failure {
                         None => board.move_head(motion),
                         Some(fault) => Err(fault),
-                    },
-                    ActionFailure::HeadActuator,
-                ),
+                    };
+                    if let Err(fault @ (Fault::HeadContact | Fault::Withdrawn)) = result {
+                        failure.get_or_insert(fault);
+                    }
+                    feedback(action_id, result, ActionFailure::HeadActuator)
+                }
                 Action::ClearExchange { .. } | Action::Express(_) => continue,
             };
             if let Event::ActionFailed { reason, .. } = feedback {

@@ -7,10 +7,7 @@ use mayoli_k151::{Board, Calibration, Fault, Heap, Sample, display};
 pub static CLIPS: &[(ReplyId, &[u8])] = include!(concat!(env!("OUT_DIR"), "/clips.rs"));
 
 pub fn check(result: sys::esp_err_t) -> Result<(), Fault> {
-    sys::esp!(result).map_err(|error| {
-        eprintln!("K151 {error}");
-        Fault::Hardware
-    })
+    sys::esp!(result).map_err(|error| Fault::Driver(error.code()))
 }
 
 pub fn now_ms() -> u64 {
@@ -21,6 +18,14 @@ pub fn controls() -> Result<(bool, bool), Fault> {
     let (mut head, mut withdraw) = (false, false);
     check(unsafe { sys::k151_controls(&mut head, &mut withdraw) })?;
     Ok((head, withdraw))
+}
+
+fn require_clear_head() -> Result<(), Fault> {
+    match controls()? {
+        (_, true) => Err(Fault::Withdrawn),
+        (true, _) => Err(Fault::HeadContact),
+        _ => Ok(()),
+    }
 }
 
 pub fn memory() -> Sample {
@@ -55,12 +60,11 @@ impl Robot {
         let (mut yaw, mut pitch) = (0, 0);
         check(unsafe { sys::k151_calibration(&mut yaw, &mut pitch) })?;
         let calibration = Calibration::new(yaw, pitch).ok_or(Fault::Hardware)?;
+        require_clear_head()?;
         check(unsafe { sys::k151_motor_power(true) })?;
         for _ in 0..10 {
             thread::sleep(Duration::from_millis(20));
-            if controls()?.1 {
-                return Err(Fault::Withdrawn);
-            }
+            require_clear_head()?;
         }
         self.motors = Some(calibration);
         Ok(())
@@ -164,16 +168,12 @@ impl Robot {
         };
         let target = target.ok_or(Fault::Hardware)?;
         for goal in [target, start] {
-            if controls()?.1 {
-                return Err(Fault::Withdrawn);
-            }
-            check(unsafe { sys::k151_move(axis, goal) })?;
+            require_clear_head()?;
+            check(unsafe { sys::k151_move(axis, goal, start) })?;
             let deadline = now_ms() + 300;
             loop {
                 thread::sleep(Duration::from_millis(15));
-                if controls()?.1 {
-                    return Err(Fault::Withdrawn);
-                }
+                require_clear_head()?;
                 let (yaw, pitch) = positions()?;
                 let actual = if axis == 1 { yaw } else { pitch };
                 if !calibration.within_limits(yaw, pitch)

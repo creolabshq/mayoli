@@ -43,12 +43,14 @@ esp_err_t k151_positions(uint16_t *yaw, uint16_t *pitch) {
     return position(2, pitch);
 }
 
-esp_err_t k151_move(uint8_t id, uint16_t target) {
-    if ((id != 1 && id != 2) || target > 1000) return ESP_ERR_INVALID_ARG;
+esp_err_t k151_move(uint8_t id, uint16_t target, uint16_t origin) {
+    if ((id != 1 && id != 2) || target > 1000 || origin > 1000) return ESP_ERR_INVALID_ARG;
     uint8_t limits[] = {0xff, 0xff, id, 4, 2, 9, 4, 0};
     uint8_t reply[10];
     CHECK(exchange(limits, sizeof limits, reply, sizeof reply));
-    if (target <= word(reply + 5) || target >= word(reply + 7)) return ESP_ERR_INVALID_STATE;
+    uint16_t low = word(reply + 5), high = word(reply + 7);
+    if (target <= low || target >= high || origin <= low || origin >= high)
+        return ESP_ERR_INVALID_STATE;
     uint8_t move[] = {0xff, 0xff, id, 9, 3, 42, target >> 8, target, 0, 180, 0, 0, 0};
     return exchange(move, sizeof move, reply, 6);
 }

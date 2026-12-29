@@ -73,7 +73,6 @@ esp_err_t k151_audio_init(void) {
     CHECK(speaker->set_fs(speaker, &format));
     CHECK(speaker->set_vol(speaker, -24));
     CHECK(mic->set_fs(mic, &format));
-    CHECK(mic->set_mic_gain(mic, 18));
     return mic->mute_mic(mic, true);
 }
 
@@ -116,6 +115,7 @@ esp_err_t k151_audio_start(bool capture) {
     CHECK(k151_controls(&head, &withdraw));
     if (withdraw) return ESP_ERR_INVALID_STATE;
     CHECK(mic->enable(mic, true));
+    CHECK(mic->set_mic_gain(mic, 18));
     return mic->mute_mic(mic, false);
 }
 
