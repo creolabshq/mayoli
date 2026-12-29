@@ -1,12 +1,31 @@
+use ed25519_dalek::SigningKey;
 use mayoli_core::{
     DrawStrategy, Effect, EffectBatch, Event, HeadMotion, HostProposal, QUESTION_CAT, QUESTION_DOG,
-    QuizConfig, RequestAttempt, SpokenPrompt, TargetCapabilities, Verdict, WAKE_INVITATION,
-    confirm_correct, reply_text,
+    QUESTION_HORSE, QuizConfig, RequestAttempt, SpokenPrompt, TargetCapabilities, Verdict,
+    WAKE_INVITATION, confirm_correct, reply_text,
 };
-use mayoli_modules::{Error, Game, Gesture, Limits, Package, Slot};
+use mayoli_modules::{Error, Game, Gesture, Limits, Package, Slot, pack};
+use serde_json::Value;
 use std::fs;
 
 use super::{Result, dispatch};
+
+#[test]
+fn quiz_accepts_any_catalog_order_but_requires_each_id_once() -> Result {
+    let quiz = Package::verify(fs::read("../../modules/bebes-animaux/quiz.mayoli")?)?;
+    let mut input: Value = serde_json::from_slice(quiz.manifest_json())?;
+    let animals = &mut input["game"]["quiz"]["animals"];
+    animals.as_array_mut().ok_or(Error::Manifest)?.reverse();
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let sign = |manifest: &Value| pack(&key, &manifest.to_string(), |_| Ok(vec![1]));
+    Package::verify(sign(&input)?)?;
+    let animals = &mut input["game"]["quiz"]["animals"];
+    animals[0]["id"] = animals[1]["id"].clone();
+    assert_eq!(sign(&input), Err(Error::Manifest));
+    input["game"]["quiz"]["animals"][0]["id"] = Value::from(u16::MAX);
+    assert_eq!(sign(&input), Err(Error::Manifest));
+    Ok(())
+}
 
 #[test]
 fn supplied_quiz_plays_on_a_target_without_servos() -> Result {
@@ -16,8 +35,14 @@ fn supplied_quiz_plays_on_a_target_without_servos() -> Result {
         return Err(Error::Manifest.into());
     };
     assert_eq!(*settings, QuizConfig::v1_preset());
-    assert_eq!(animals[0].answer, "chaton");
-    assert_eq!(animals[3].synonyms, ["pouliche"]);
+    let animal = |id| {
+        animals
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or(Error::Manifest)
+    };
+    assert_eq!(animal(QUESTION_CAT.raw())?.answer, "chaton");
+    assert_eq!(animal(QUESTION_HORSE.raw())?.synonyms, ["pouliche"]);
     for reply in &quiz.manifest().replies {
         if let Some(text) = reply_text(mayoli_core::ReplyId(reply.id)) {
             assert_eq!(text, reply.text);

@@ -51,18 +51,18 @@ pub(crate) fn settings<'de, D: Deserializer<'de>>(input: D) -> Result<QuizConfig
 }
 
 pub(crate) fn check_animals(animals: &[Animal]) -> Result<(), Error> {
-    if animals.len() != BABY_ANIMALS_CATALOG.len()
-        || animals
-            .iter()
-            .zip(&BABY_ANIMALS_CATALOG)
-            .any(|(animal, entry)| {
-                animal.id != entry.id.raw()
-                    || !text(&animal.name)
-                    || !text(&animal.answer)
-                    || !animal.synonyms.iter().all(|s| text(s))
-            })
-    {
+    if animals.len() != BABY_ANIMALS_CATALOG.len() {
         return Err(Error::Manifest);
+    }
+    for entry in &BABY_ANIMALS_CATALOG {
+        let animal = animals
+            .iter()
+            .find(|animal| animal.id == entry.id.raw())
+            .ok_or(Error::Manifest)?;
+        if !text(&animal.name) || !text(&animal.answer) || !animal.synonyms.iter().all(|s| text(s))
+        {
+            return Err(Error::Manifest);
+        }
     }
     Ok(())
 }

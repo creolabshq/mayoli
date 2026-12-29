@@ -4,19 +4,22 @@
 
 Comment s’appelle le bébé du chat ? L’enfant répond à voix haute, avec ses propres mots. Il peut se corriger, demander de répéter ou de passer, faire une pause et arrêter quand il veut.
 
-[Télécharger le jeu signé pour un import hors ligne](./quiz.mayoli?raw=true) (2,83 Mo)
+**Version de développement.** Le robot, les applications et l’hôte vocal de Mayoli ne sont pas encore disponibles pour jouer. Vous pouvez déjà [télécharger le jeu signé](./quiz.mayoli?raw=true) (2,83 Mo) et [vérifier et extraire son contenu hors ligne](../../crates/modules/README.md#importer-et-examiner).
 
-## Préparer la partie
+## Déroulement prévu
 
-- Utilisez un StackChan K151 ou la mini-app de bureau avec un micro, un haut-parleur et un repère d’écoute visible. Sans servomoteurs, Mayoli confirme la réponse à voix haute.
-- Préparez l’hôte vocal local sur un ordinateur ou un téléphone compatible. L’ordinateur de jeu peut aussi servir d’hôte. L’hôte doit rester disponible pendant la partie. Il traite la voix et les réponses localement.
-- Par défaut, la partie compte cinq questions faciles, deux essais par question et un indice après la première erreur. Une bonne réponse vaut un point, même après l’indice. En fin de partie, Mayoli propose de rejouer.
+Par défaut, la partie compte cinq questions faciles, deux essais par question et un indice après la première erreur. Une bonne réponse vaut un point, même après l’indice. En fin de partie, Mayoli propose de rejouer.
+
+## Matériel prévu pour jouer
+
+- Un StackChan K151 ou un ordinateur avec un micro, un haut-parleur et un repère d’écoute visible. Sans servomoteurs, Mayoli confirmera la réponse à voix haute.
+- Un hôte vocal local sur ordinateur ou téléphone, disponible pendant toute la partie. L’ordinateur de jeu pourra aussi traiter la voix et les réponses sur place.
 
 ## Version 1 par Mayoli
 
 Première édition du quiz. Elle propose 22 animaux répartis sur trois niveaux. Le fichier contient les règles, les noms et synonymes, les indices et 149 extraits de voix synthétique en français, dont les indications propres au robot et à l’ordinateur.
 
-Cette version de développement est signée pour les essais d’import. Les essais sur le robot et dans les applications restent à faire avant la diffusion aux familles.
+Les essais sur le robot et dans les applications restent à faire avant la diffusion aux familles.
 
 | Référence | Valeur |
 | --- | --- |

@@ -30,7 +30,9 @@ target/debug/mayoli-module pack target/mon-jeu target/mon-jeu.mayoli < "$HOME/.k
 target/debug/mayoli-module verify target/mon-jeu.mayoli
 ```
 
-Le fichier de sortie doit être nouveau. Pour une mise à jour, gardez l’identifiant et la clé et augmentez la version entière. Ne transmettez que le fichier signé.
+`pack` et `unpack` préparent la sortie dans un dossier temporaire à côté de la destination. Ils publient le résultat une fois toutes les écritures terminées, sans remplacer un fichier ou un dossier existant. Après une erreur d’écriture, relancez la commande avec le même chemin.
+
+Pour une mise à jour, gardez l’identifiant et la clé et augmentez la version entière. Ne transmettez que le fichier signé.
 
 ## Contrat 1
 
@@ -47,12 +49,16 @@ Les longueurs comptent les octets du contenu. Le fichier se termine après le de
 - Le manifeste déclare `contract` (1), `id` (1 à 64 lettres minuscules ASCII ou chiffres, groupes séparés par un tiret), `version` (u32 positif), `title`, `author`, `changes`, `minimum_age`, `language`, `reading_required`, `hardware` et éventuellement `report_url` en HTTPS. La cible n’ouvre aucun lien.
 - `rules` contient les règles destinées à l’hôte. `capabilities` exige `voice_input`, `voice_output` et `listening_indicator` à `required`. Pour `head_motion`, choisissez `required` ou `voice` pour accepter la confirmation parlée. Chaque entrée de `replies` contient un `id` u16 positif unique et un `text`. Les répliques 1 (réveil) et 4 (nouvel essai) sont obligatoires.
 - Dans `game.dialogue`, l’hôte identifie un des 1 à 16 `words`. Le cœur commence au tour 0. Chaque élément de `turns` donne la réplique `prompt` et une destination `next` par mot, dans le même ordre. Un indice désigne le prochain tour, `null` termine la partie. Le dialogue contient au plus 64 tours. Un doute fait répéter le tour courant. Aucune transcription ne revient à la cible.
-- Dans `game.quiz`, `animals` associe à chaque identifiant du cœur un nom, une réponse et des synonymes. `settings` fixe questions, difficulté, essais, indices et points après indice. Pour générer un manifeste neuf à partir du catalogue et des répliques du cœur, lancez `cargo run -p mayoli-modules --example quiz -- target/game.json`. Les extraits fournis ont été synthétisés localement avec eSpeak NG en français. Réutilisez les fichiers extraits pour les répliques inchangées.
+- Dans `game.quiz`, `animals` associe à chaque identifiant du cœur un nom, une réponse et des synonymes. Chaque identifiant doit figurer une seule fois, dans l’ordre de votre choix. `settings` fixe questions, difficulté, essais, indices et points après indice. Pour générer un manifeste neuf à partir du catalogue et des répliques du cœur, lancez `cargo run -p mayoli-modules --example quiz -- target/game.json`. Les extraits fournis ont été synthétisés localement avec eSpeak NG en français. Réutilisez les fichiers extraits pour les répliques inchangées.
 
 ## Activation sur la cible
 
 Le stockage fournit au `Slot` un fichier complet immuable ou un tampon dont il cède la propriété. Le slot vérifie le candidat avant de toucher à la partie. Sa limite de stockage inclut le fichier actif et le candidat. La première activation réussie lie la clé à l’identifiant pendant la vie du slot, même après retrait.
 
-L’adaptateur exécute chaque action de `install`, `remove` et `stop` de façon synchrone. Il renvoie le résultat réel. En cas d’arrêt incomplet, le slot suspend les événements jusqu’à la réussite des actions restantes. L’indicateur micro coupé et la première réplique doivent réussir avant la bascule. L’ancien fichier reste actif en cas d’échec. L’adaptateur gère la persistance sur le support physique.
+Pendant le jeu, si `handle` ou `answer` renvoie `CloseMic`, l’adaptateur termine ou annule toute ouverture en cours pour cette écoute et ferme le micro. Il appelle ensuite `Slot::mic_closed(listen_id)` et exécute les actions renvoyées. Le slot attend cette confirmation avant de signaler la coupure ou de solliciter l’hôte. Une confirmation en retard ou en double reste sans effet.
+
+L’adaptateur exécute chaque action de `install`, `remove` et `stop` de façon synchrone. Il renvoie le résultat réel. Il doit pouvoir fermer deux fois la même écoute sans erreur. Si un arrêt échoue, rappelez `stop` pour reprendre à l’action en échec, y compris après un premier lancement sans jeu actif. Le slot suspend les événements et conserve le dernier état connu jusqu’à la fin de l’arrêt.
+
+L’indicateur micro coupé et la première réplique doivent réussir avant la bascule. L’ancien fichier et son historique de parties restent disponibles en cas d’échec. L’adaptateur gère la persistance sur le support physique.
 
 La preuve `cargo test -p mayoli-modules --test seam1 same_binaries -- --nocapture` charge les deux fichiers externes dans le même moteur avec un hôte simulé. Elle compare les sons et les empreintes des deux exécutables, puis contrôle les huit suites de trois mots de B.
