@@ -78,15 +78,16 @@ fn failed_shutdown_must_finish_before_switching() -> Result {
     let mut slot = slot()?;
     slot.install(&a, |_, _| Ok(()))?;
     let id = listen(&mut slot)?;
-    assert!(
+    assert_eq!(
         slot.install(&b, |_, action| {
+            assert!(!matches!(action, Action::SetIndicator { .. }));
             if matches!(action, Action::CloseMic { .. }) {
-                Err(Error::Launch)
+                Err(Error::Shutdown)
             } else {
                 Ok(())
             }
-        })
-        .is_err()
+        }),
+        Err(Error::Shutdown)
     );
     assert!(slot.handle(Event::WakeGesture).is_none());
     let mut closed = false;
@@ -94,7 +95,7 @@ fn failed_shutdown_must_finish_before_switching() -> Result {
         if let Action::CloseMic { listen_id } = action {
             closed = listen_id == Some(id);
         }
-        if matches!(action, Action::Speak { .. }) {
+        if matches!(action, Action::Speak { .. } | Action::SetIndicator { .. }) {
             assert!(closed);
         }
         Ok(())

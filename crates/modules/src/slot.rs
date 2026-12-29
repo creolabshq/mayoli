@@ -1,7 +1,8 @@
-use alloc::{borrow::Cow, string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String};
 use mayoli_core::{
-    Action, ActionFailure, Core, CoreSnapshot, DialogueStep, DrawStrategy, Event, ListenId,
-    PhaseKind, QuizConfig, ReplyId, RequestAttempt, StartError, StepOutput, TargetCapabilities,
+    Action, ActionFailure, Core, CoreSnapshot, DialogueStep, DrawStrategy, Event, FixedList,
+    ListenId, MAX_STEP_ACTIONS, PhaseKind, QuizConfig, ReplyId, RequestAttempt, StartError,
+    StepOutput, TargetCapabilities,
 };
 
 use crate::{Error, Game, Package, quiz};
@@ -22,7 +23,7 @@ pub struct Slot<'a> {
     author: Option<[u8; 32]>,
     limits: Limits,
     active: Option<Package<'a>>,
-    pending_shutdown: Vec<Action>,
+    pending_shutdown: FixedList<Action, MAX_STEP_ACTIONS>,
     core: Core,
 }
 
@@ -43,7 +44,7 @@ impl<'a> Slot<'a> {
             author: None,
             limits,
             active: None,
-            pending_shutdown: Vec::new(),
+            pending_shutdown: FixedList::new(),
             core,
         })
     }
@@ -143,24 +144,19 @@ impl<'a> Slot<'a> {
             return Ok(());
         };
         if self.pending_shutdown.is_empty() {
-            let output = self.core.handle(Event::StopGesture);
-            self.pending_shutdown.extend(output.actions.iter().copied());
+            self.pending_shutdown = self.core.handle(Event::StopGesture).actions;
         }
-        self.pending_shutdown.retain(|&action| {
-            if perform(active, action).is_err() {
-                return true;
-            }
+        while let Some(&action) = self.pending_shutdown.get(0) {
+            perform(active, action).map_err(|_| Error::Shutdown)?;
+            self.pending_shutdown.pop_front().ok_or(Error::Shutdown)?;
             if let Action::SetIndicator { action_id, .. } = action {
                 let feedback = self.core.handle(Event::ActionCompleted { action_id });
-                debug_assert!(feedback.actions.is_empty());
+                if feedback.notice.is_some() {
+                    return Err(Error::Shutdown);
+                }
             }
-            false
-        });
-        if self.pending_shutdown.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::Shutdown)
         }
+        Ok(())
     }
 
     pub fn handle(&mut self, event: Event) -> Option<StepOutput> {
