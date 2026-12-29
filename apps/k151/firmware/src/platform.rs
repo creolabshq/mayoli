@@ -1,5 +1,3 @@
-use std::{thread, time::Duration};
-
 use esp_idf_sys as sys;
 use mayoli_core::{HeadMotion, ListeningIndicator, ReplyId, SpokenPrompt};
 use mayoli_k151::{Board, Calibration, Fault, Heap, Sample, display};
@@ -47,38 +45,58 @@ struct Playback {
     drain: u32,
 }
 
+enum Motion {
+    Starting {
+        motion: HeadMotion,
+        ready: u64,
+    },
+    Moving {
+        axis: u8,
+        origin: u16,
+        goal: u16,
+        poll_at: u64,
+        deadline: u64,
+    },
+}
+
 #[derive(Default)]
 pub struct Robot {
     playback: Option<Playback>,
     motors: Option<Calibration>,
+    motion: Option<Motion>,
     pub frames: u32,
     pub peak: u16,
 }
 
 impl Robot {
-    fn enable_motors(&mut self) -> Result<(), Fault> {
-        let (mut yaw, mut pitch) = (0, 0);
-        check(unsafe { sys::k151_calibration(&mut yaw, &mut pitch) })?;
-        let calibration = Calibration::new(yaw, pitch).ok_or(Fault::Hardware)?;
-        require_clear_head()?;
-        check(unsafe { sys::k151_motor_power(true) })?;
-        for _ in 0..10 {
-            thread::sleep(Duration::from_millis(20));
-            require_clear_head()?;
-        }
-        self.motors = Some(calibration);
-        Ok(())
+    pub fn moving_during_playback(&self) -> bool {
+        matches!(self.motion, Some(Motion::Moving { .. }))
+            && self
+                .playback
+                .as_ref()
+                .is_some_and(|clip| !clip.remaining.is_empty())
     }
 
-    pub fn disarm(&mut self) -> Result<(), Fault> {
-        self.motors = None;
-        let audio = self.stop_audio();
-        check(unsafe { sys::k151_motor_power(false) })?;
-        audio
+    fn move_to(&mut self, axis: u8, goal: u16, origin: u16) -> Result<(), Fault> {
+        require_clear_head()?;
+        check(unsafe { sys::k151_move(axis, goal, origin) })?;
+        let now = now_ms();
+        self.motion = Some(Motion::Moving {
+            axis,
+            origin,
+            goal,
+            poll_at: now + 15,
+            deadline: now + 300,
+        });
+        Ok(())
     }
 }
 
 impl Board for Robot {
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+
     fn show(&mut self, indicator: ListeningIndicator) -> Result<(), Fault> {
         let mut row = [0; display::WIDTH];
         for y in 0..display::HEIGHT {
@@ -140,54 +158,74 @@ impl Board for Robot {
     }
 
     fn revoke(&mut self) -> Result<(), Fault> {
-        let disarm = self.disarm();
-        check(unsafe { sys::k151_revoke() })?;
-        disarm
+        check(unsafe { sys::k151_revoke() })
     }
 
-    fn move_head(&mut self, motion: HeadMotion) -> Result<(), Fault> {
-        let result = self.move_and_return(motion);
-        if result.is_err() {
-            self.disarm()?;
-        }
-        result
+    fn disarm(&mut self) -> Result<(), Fault> {
+        self.motion = None;
+        self.motors = None;
+        let power = check(unsafe { sys::k151_motor_power(false) });
+        self.stop_audio().and(power)
     }
-}
 
-impl Robot {
-    fn move_and_return(&mut self, motion: HeadMotion) -> Result<(), Fault> {
-        if self.motors.is_none() {
-            self.enable_motors()?;
-        }
-        let calibration = self.motors.as_ref().ok_or(Fault::Hardware)?;
-        let (yaw, pitch) = positions()?;
-        let (axis, start, target) = match motion {
-            HeadMotion::Nod => (2, pitch, calibration.nod(yaw, pitch)),
-            HeadMotion::Tilt => (1, yaw, calibration.turn(yaw, pitch)),
-            HeadMotion::Center => return Err(Fault::Protocol),
-        };
-        let target = target.ok_or(Fault::Hardware)?;
-        for goal in [target, start] {
+    fn start_motion(&mut self, motion: HeadMotion) -> Result<(), Fault> {
+        require_clear_head()?;
+        let ready = if self.motors.is_none() {
+            let (mut yaw, mut pitch) = (0, 0);
+            check(unsafe { sys::k151_calibration(&mut yaw, &mut pitch) })?;
+            let calibration = Calibration::new(yaw, pitch).ok_or(Fault::Hardware)?;
             require_clear_head()?;
-            check(unsafe { sys::k151_move(axis, goal, start) })?;
-            let deadline = now_ms() + 300;
-            loop {
-                thread::sleep(Duration::from_millis(15));
-                require_clear_head()?;
+            check(unsafe { sys::k151_motor_power(true) })?;
+            self.motors = Some(calibration);
+            now_ms() + 200
+        } else {
+            now_ms()
+        };
+        self.motion = Some(Motion::Starting { motion, ready });
+        Ok(())
+    }
+
+    fn motion_finished(&mut self) -> Result<bool, Fault> {
+        let calibration = self.motors.as_ref().ok_or(Fault::Hardware)?;
+        let now = now_ms();
+        match self.motion.as_mut().ok_or(Fault::Protocol)? {
+            &mut Motion::Starting { motion, ready } if now >= ready => {
                 let (yaw, pitch) = positions()?;
-                let actual = if axis == 1 { yaw } else { pitch };
+                let (axis, origin, target) = match motion {
+                    HeadMotion::Nod => (2, pitch, calibration.nod(yaw, pitch)),
+                    HeadMotion::Tilt => (1, yaw, calibration.turn(yaw, pitch)),
+                    HeadMotion::Center => return Err(Fault::Protocol),
+                };
+                self.move_to(axis, target.ok_or(Fault::Hardware)?, origin)?;
+            }
+            Motion::Moving {
+                axis,
+                origin,
+                goal,
+                poll_at,
+                deadline,
+            } if now >= *poll_at => {
+                let (yaw, pitch) = positions()?;
+                let actual = if *axis == 1 { yaw } else { pitch };
                 if !calibration.within_limits(yaw, pitch)
-                    || actual.abs_diff(start) > 20
-                    || now_ms() > deadline
+                    || actual.abs_diff(*origin) > 20
+                    || now_ms() > *deadline
                 {
                     return Err(Fault::Hardware);
                 }
-                if actual.abs_diff(goal) <= 2 {
-                    break;
+                if actual.abs_diff(*goal) > 2 {
+                    *poll_at = now + 15;
+                } else if goal == origin {
+                    self.motion = None;
+                    return Ok(true);
+                } else {
+                    let (axis, origin) = (*axis, *origin);
+                    self.move_to(axis, origin, origin)?;
                 }
             }
+            _ => {}
         }
-        Ok(())
+        Ok(false)
     }
 }
 

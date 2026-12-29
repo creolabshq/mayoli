@@ -7,7 +7,7 @@
 
 enum { FRAMES = K151_I2S_FRAMES, DESCRIPTORS = K151_I2S_DESCRIPTORS, BLOCK = FRAMES * 2 * sizeof(int16_t) };
 static i2s_chan_handle_t tx, rx;
-static bool clock_on, recording;
+static bool clock_on, rx_on, mic_pending, speaker_pending;
 static atomic_bool playing;
 static const audio_codec_if_t *speaker, *mic;
 static atomic_uint rx_lost, tx_lost;
@@ -94,8 +94,14 @@ esp_err_t k151_audio_read(uint16_t *peak) {
     return ESP_OK;
 }
 
+static esp_err_t check_withdrawal(void) {
+    bool head, withdraw;
+    CHECK(k151_controls(&head, &withdraw));
+    return withdraw ? ESP_ERR_INVALID_STATE : ESP_OK;
+}
+
 esp_err_t k151_audio_start(bool capture) {
-    if (clock_on || recording) return ESP_ERR_INVALID_STATE;
+    if (clock_on || rx_on || mic_pending || speaker_pending) return ESP_ERR_INVALID_STATE;
     static const uint8_t silence[BLOCK * DESCRIPTORS];
     size_t loaded;
     CHECK(i2s_channel_preload_data(tx, silence, sizeof silence, &loaded));
@@ -103,19 +109,23 @@ esp_err_t k151_audio_start(bool capture) {
     CHECK(i2s_channel_enable(tx));
     clock_on = true;
     atomic_store(&playing, !capture);
-    if (!capture) return speaker->enable(speaker, true);
+    if (!capture) {
+        speaker_pending = true;
+        return speaker->enable(speaker, true);
+    }
 
     CHECK(i2s_channel_enable(rx));
-    recording = true;
+    rx_on = true;
     for (unsigned i = 0; i < DESCRIPTORS && atomic_load(&seen) < DESCRIPTORS; ++i) {
+        CHECK(check_withdrawal());
         CHECK(k151_audio_read(NULL));
     }
     if (atomic_load(&seen) != DESCRIPTORS) return ESP_FAIL;
-    bool head, withdraw;
-    CHECK(k151_controls(&head, &withdraw));
-    if (withdraw) return ESP_ERR_INVALID_STATE;
+    CHECK(check_withdrawal());
+    mic_pending = true;
     CHECK(mic->enable(mic, true));
     CHECK(mic->set_mic_gain(mic, 18));
+    CHECK(check_withdrawal());
     return mic->mute_mic(mic, false);
 }
 
@@ -137,21 +147,30 @@ esp_err_t k151_audio_write(const uint8_t *pcm, size_t bytes) {
 
 esp_err_t k151_audio_stop(void) {
     esp_err_t status = ESP_OK;
-    if (recording) {
+    if (rx_on) {
         esp_err_t stopped = i2s_channel_disable(rx);
         status |= stopped;
-        status |= mic->mute_mic(mic, true);
-        status |= mic->enable(mic, false);
         if (stopped == ESP_OK) {
-            recording = false;
+            rx_on = false;
             for (unsigned i = 0; i < atomic_load(&seen); ++i) mbedtls_platform_zeroize(buffers[i], BLOCK);
         }
     }
+    if (mic_pending) {
+        esp_err_t stopped = mic->mute_mic(mic, true);
+        stopped |= mic->enable(mic, false);
+        status |= stopped;
+        mic_pending = stopped != ESP_OK;
+    }
+    atomic_store(&playing, false);
     if (clock_on) {
         esp_err_t stopped = i2s_channel_disable(tx);
         status |= stopped;
         if (stopped == ESP_OK) clock_on = false;
-        if (atomic_exchange(&playing, false)) status |= speaker->enable(speaker, false);
+    }
+    if (speaker_pending) {
+        esp_err_t stopped = speaker->enable(speaker, false);
+        status |= stopped;
+        speaker_pending = stopped != ESP_OK;
     }
     return status;
 }

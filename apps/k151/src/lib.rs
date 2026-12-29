@@ -25,6 +25,7 @@ pub enum Fault {
 }
 
 pub trait Board {
+    fn now_ms(&self) -> u64;
     fn show(&mut self, indicator: ListeningIndicator) -> Result<(), Fault>;
     fn play(&mut self, prompt: SpokenPrompt) -> Result<(), Fault>;
     fn playback_finished(&mut self) -> Result<bool, Fault>;
@@ -32,7 +33,9 @@ pub trait Board {
     fn sample(&mut self) -> Result<(), Fault>;
     fn stop_audio(&mut self) -> Result<(), Fault>;
     fn revoke(&mut self) -> Result<(), Fault>;
-    fn move_head(&mut self, motion: HeadMotion) -> Result<(), Fault>;
+    fn start_motion(&mut self, motion: HeadMotion) -> Result<(), Fault>;
+    fn motion_finished(&mut self) -> Result<bool, Fault>;
+    fn disarm(&mut self) -> Result<(), Fault>;
 }
 
 #[derive(Default)]
@@ -76,8 +79,9 @@ enum Audio {
 pub struct Bench {
     core: Core,
     audio: Audio,
+    motion: Option<ActionId>,
     touch: Touch,
-    fault: Option<Fault>,
+    outcome: Option<Result<(), Fault>>,
 }
 
 impl Bench {
@@ -94,12 +98,12 @@ impl Bench {
             )
             .map_err(|_| Fault::Protocol)?,
             audio: Audio::Idle,
+            motion: None,
             touch: Touch::Up,
-            fault: None,
+            outcome: None,
         };
-        if let Err(fault) = bench.dispatch(board, 0, Event::Ready) {
-            board.revoke()?;
-            return Err(fault);
+        if let Err(fault) = bench.dispatch(board, Event::Ready) {
+            bench.stop(board, fault)?;
         }
         Ok(bench)
     }
@@ -108,44 +112,69 @@ impl Bench {
         self.core.snapshot()
     }
 
+    pub fn stopped(&self) -> bool {
+        self.outcome.is_some()
+    }
+
     pub fn tick(
         &mut self,
         board: &mut impl Board,
-        now_ms: u64,
         head: bool,
         withdraw: bool,
     ) -> Result<(), Fault> {
-        if let Some(fault) = self.fault {
-            return Err(fault);
+        if let Some(result) = self.outcome {
+            return result;
         }
         let result = if withdraw {
             Err(Fault::Withdrawn)
-        } else if let Some(event) = self.touch.update(now_ms, head) {
-            self.dispatch(board, now_ms, event)
+        } else if head && self.motion.is_some() {
+            Err(Fault::HeadContact)
         } else {
-            self.poll_audio(board, now_ms)
-        };
-        let result = if result == Err(Fault::HeadContact) {
-            self.dispatch(board, now_ms, Event::StopGesture)
-        } else {
-            result
+            match self.touch.update(board.now_ms(), head) {
+                Some(Event::StopGesture) => Err(Fault::HeadContact),
+                Some(event) => self.dispatch(board, event),
+                None => self.poll(board),
+            }
         };
         if let Err(fault) = result {
-            self.fault = Some(fault);
-            let stop = self.dispatch(board, now_ms, Event::StopGesture);
-            let silence = board.stop_audio();
-            board.revoke()?;
-            silence?;
-            stop?;
+            let outcome = self.stop(board, fault);
+            self.outcome = Some(outcome);
+            return outcome;
         }
-        result
+        Ok(())
     }
 
-    fn poll_audio(&mut self, board: &mut impl Board, now: u64) -> Result<(), Fault> {
+    fn stop(&mut self, board: &mut impl Board, cause: Fault) -> Result<(), Fault> {
+        let disarmed = board.disarm();
+        let outcome = if cause == Fault::HeadContact {
+            Ok(())
+        } else {
+            board.revoke().and(Err(cause))
+        };
+        if let Some(action_id) = self.motion.take() {
+            let _cancelled = self.core.handle(Event::ActionFailed {
+                action_id,
+                reason: ActionFailure::HeadActuator,
+            });
+        }
+        let stop = self.dispatch(board, Event::StopGesture);
+        disarmed?;
+        stop?;
+        outcome
+    }
+
+    fn poll(&mut self, board: &mut impl Board) -> Result<(), Fault> {
+        if let Some(action_id) = self.motion {
+            if board.motion_finished()? {
+                self.motion = None;
+                self.dispatch(board, Event::ActionCompleted { action_id })?;
+            }
+        }
         let event = match self.audio {
             Audio::Idle => return Ok(()),
             Audio::Playing(action_id) => match board.playback_finished() {
                 Ok(false) => return Ok(()),
+                Ok(true) if self.motion.is_some() => return Err(Fault::Hardware),
                 Ok(true) => {
                     self.audio = Audio::Idle;
                     Event::ActionCompleted { action_id }
@@ -163,7 +192,7 @@ impl Bench {
                 deadline,
                 pause,
             } => {
-                if now < deadline {
+                if board.now_ms() < deadline {
                     return board.sample();
                 }
                 if pause {
@@ -173,11 +202,12 @@ impl Bench {
                 }
             }
         };
-        self.dispatch(board, now, event)
+        self.dispatch(board, event)
     }
 
-    fn dispatch(&mut self, board: &mut impl Board, now: u64, event: Event) -> Result<(), Fault> {
+    fn dispatch(&mut self, board: &mut impl Board, event: Event) -> Result<(), Fault> {
         let mut actions = self.core.handle(event).actions;
+        let transition_at = board.now_ms();
         let mut failure = match event {
             Event::ActionFailed { reason, .. } => Some(Fault::Action(reason)),
             _ => None,
@@ -187,11 +217,14 @@ impl Bench {
                 Action::SetIndicator {
                     action_id,
                     indicator,
-                } => feedback(
-                    action_id,
-                    board.show(indicator),
-                    ActionFailure::IndicatorDisplay,
-                ),
+                } => {
+                    let result = if indicator == ListeningIndicator::MicOff {
+                        board.stop_audio().and_then(|()| board.show(indicator))
+                    } else {
+                        board.show(indicator)
+                    };
+                    feedback(action_id, result, ActionFailure::IndicatorDisplay)
+                }
                 Action::Speak { action_id, prompt } => {
                     if failure.is_none() && board.play(prompt).is_ok() {
                         self.audio = Audio::Playing(action_id);
@@ -213,11 +246,20 @@ impl Bench {
                         Some(fault) => Err(fault),
                     };
                     if result.is_ok() {
+                        let deadline = if pause {
+                            transition_at.saturating_add(29_900)
+                        } else {
+                            board.now_ms().saturating_add(3_000)
+                        };
                         self.audio = Audio::Capturing {
                             listen_id,
                             pause,
-                            deadline: now.saturating_add(if pause { 29_900 } else { 3_000 }),
+                            deadline,
                         };
+                    } else if let Err(fault) = board.stop_audio() {
+                        failure.get_or_insert(fault);
+                    } else if result == Err(Fault::Withdrawn) {
+                        failure.get_or_insert(Fault::Withdrawn);
                     }
                     feedback(action_id, result, ActionFailure::MicrophoneCapture)
                 }
@@ -238,9 +280,13 @@ impl Bench {
                 Action::RequestHostTurn(request) => synthetic_turn(request)?,
                 Action::HeadMotion { action_id, motion } => {
                     let result = match failure {
-                        None => board.move_head(motion),
+                        None => board.start_motion(motion),
                         Some(fault) => Err(fault),
                     };
+                    if result.is_ok() {
+                        self.motion = Some(action_id);
+                        continue;
+                    }
                     if let Err(fault @ (Fault::HeadContact | Fault::Withdrawn)) = result {
                         failure.get_or_insert(fault);
                     }

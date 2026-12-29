@@ -54,7 +54,7 @@ cat table.csv
 Comparer **la table lue** à la [table M5Stack de référence](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/partitions.csv).
 La suite suppose exactement cette disposition, notamment `nvs` à 0x9000 sur
 0x4000 octets, `otadata` à 0xd000, deux applications de 0x4f0000 à 0x20000
-et 0x510000 et `assets` SPIFFS de 4 Mio à 0xa00000. Vérifier le journal de
+et 0x510000 et `assets` de 4 Mio à 0xa00000, de sous-type `spiffs`. Vérifier le journal de
 démarrage officiel et l’adresse chargée pour identifier le slot actif. Ne pas
 supposer `ota_0` actif ni compter sur un rollback automatique.
 
@@ -86,6 +86,33 @@ même si le programme renvoie zéro. Comparer les deux valeurs signées à celle
 du robot d’origine. Les [clés du constructeur](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/main/hal/hal_servo.cpp#L331-L353)
 sont propres au robot. Une valeur par défaut ne prouve aucune calibration.
 Vérifier une deuxième copie sur un autre support avec `sha256sum -c SHA256SUMS`.
+
+## Identifier les ressources d’usine sur la copie
+
+Le [build M5Stack](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/main/CMakeLists.txt)
+peut écrire directement `generated_assets.bin` dans cette partition.
+Le sous-type seul ne prouve donc pas la présence d’un système de fichiers.
+Sur la copie **en lecture seule**, vérifier l’en-tête et la somme du
+[conteneur de référence](https://github.com/78/xiaozhi-esp32/blob/v2.5.2/scripts/build_default_assets.py).
+
+```bash
+python - <<'PY'
+import struct
+with open("original.bin", "rb") as image:
+    image.seek(0xA00000)
+    count, checksum, length = struct.unpack("<III", image.read(12))
+    if not 0 < count <= length // 46 or length > 0x400000 - 12:
+        raise SystemExit("Format assets à identifier avant tout essai")
+    data = image.read(length)
+    if len(data) != length or sum(data) & 0xFFFF != checksum:
+        raise SystemExit("Image assets incomplète ou corrompue")
+    print("used", length + 12, "outside", 0x400000 - length - 12)
+PY
+```
+
+Consigner les deux nombres pour les comparer ensuite au banc. En cas d’écart
+ou de format différent, arrêter et identifier la version constructeur.
+Les octets hors du conteneur restent réservés au constructeur.
 
 ## Décider et contrôler le retour
 

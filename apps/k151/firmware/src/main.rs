@@ -25,27 +25,32 @@ fn run() -> Result<(), Fault> {
     let mut robot = Robot::default();
     let mut reduced = true;
     check(unsafe { sys::k151_init(&mut reduced) })?;
-    if let Err(fault) = robot.show(ListeningIndicator::MicOff) {
+    if let Err(fault) = check(unsafe { sys::k151_screen_init() })
+        .and_then(|()| robot.show(ListeningIndicator::MicOff))
+    {
         robot.revoke()?;
         return Err(fault);
     }
     check(unsafe { sys::k151_audio_init() })?;
     check(unsafe { sys::k151_wifi() })?;
-    let free = unsafe { sys::k151_flash_free() };
+    let (mut packed, mut free) = (0, 0);
+    match check(unsafe { sys::k151_flash_space(&mut packed, &mut free) }) {
+        Ok(()) if packed > 0 => report!(
+            "assets=packed used={packed} outside={} package_space=0",
+            sys::K151_ASSETS_BYTES - packed
+        ),
+        Ok(()) => report!("assets=spiffs package_space={free}"),
+        Err(fault) => report!("assets=unsupported_or_unreadable error={fault:?} package_space=0"),
+    }
     let mut bytes = 0;
     for (id, clip) in CLIPS {
         report!("reply={} bytes={}", id.raw(), clip.len());
         bytes += clip.len();
     }
-    report!(
-        "pcm_bytes={bytes} assets_free={free} reduced={reduced} {:?}",
-        memory()
-    );
+    report!("pcm_bytes={bytes} reduced={reduced} {:?}", memory());
     let result = console(&mut robot, &mut reduced, free);
-    let stopped = robot.disarm();
-    let off = robot.show(ListeningIndicator::MicOff);
-    stopped?;
-    off?;
+    robot.disarm()?;
+    robot.show(ListeningIndicator::MicOff)?;
     result
 }
 
@@ -99,13 +104,15 @@ fn measure(robot: &mut Robot, motion: bool, free: u32) -> Result<bool, Fault> {
         )
     };
     report!(
-        "motion={motion} scans={result:?} rx_lost={rx} tx_lost={tx} frames={} peak={} stack={stack} {:?}",
+        "motion={motion} scans={result:?} rx_lost={rx} tx_lost={tx} frames={} peak={} stack={stack} overlap={} {:?}",
         robot.frames,
         robot.peak,
+        trial.overlap,
         trial.low
     );
     stopped?;
-    let valid = result? > 0 && rx == 0 && tx == 0 && robot.peak > 0;
+    let valid =
+        result? > 0 && rx == 0 && tx == 0 && robot.peak > 0 && (!motion || trial.overlap > 0);
     if valid {
         report!("provisional {:?}", trial.budget(free));
     }
@@ -124,7 +131,13 @@ fn exercise(robot: &mut Robot, motion: bool, trial: &mut Trial) -> Result<u32, F
     let start = now_ms();
     loop {
         let (head, withdraw) = controls()?;
-        bench.tick(robot, now_ms(), head, withdraw)?;
+        bench.tick(robot, head, withdraw)?;
+        if bench.stopped() {
+            return Ok(0);
+        }
+        if robot.moving_during_playback() {
+            trial.overlap += 1;
+        }
         trial.record(memory());
         let state = bench.snapshot();
         if state.phase == PhaseKind::Resting {

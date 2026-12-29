@@ -49,6 +49,13 @@ fichiers de verrouillage du firmware. `esp-idf-sys` 0.39.0 utilise encore
 `libc::flock` sur ESP-IDF. Le verrouillage retient `libc` 0.2.191 et
 `rustix` 1.1.6. Réessayer la compilation Xtensa à chaque mise à jour.
 
+Garder `CONFIG_BSP_ERROR_CHECK=n` pour que les erreurs d’alimentation LCD
+remontent au banc. Le BSP 4.1.0 inverse les types de retour dans
+[`bsp_io_expander.c`](https://github.com/espressif/esp-bsp/blob/299f29dc50455c5d696f576ff69d82d09c5c0e33/bsp/m5stack_core_s3/src/bsp_io_expander.c)
+et [`bsp_feature_en.c`](https://github.com/espressif/esp-bsp/blob/299f29dc50455c5d696f576ff69d82d09c5c0e33/bsp/m5stack_core_s3/src/bsp_feature_en.c).
+CMake limite les deux en-têtes correctifs de `board/` à ces fichiers.
+Réexaminer ces corrections à la prochaine mise à jour du BSP.
+
 `mayoli.bin` contient uniquement l’application. Le contrôle de taille utilise
 un slot M5Stack de référence de 5 056 Kio. Vérifier la table **lue sur le robot**
 et les paramètres du chargeur avant de décider si l’image est compatible.
@@ -69,7 +76,7 @@ les synthétiseurs. Cette sélection couvre le scénario du banc.
 | 5 · pause | 95 962 |
 | 1001 · question sur le chat | 66 212 |
 | **PCM embarqué** | **511 044** |
-| **Image applicative de référence, PCM inclus** | **1 689 088** |
+| **Image applicative de référence, PCM inclus** | **1 690 000** |
 
 ## Essais sur carte à effectuer après autorisation
 
@@ -92,7 +99,8 @@ minuscules, traités entre les essais. Aucun essai ne démarre seul.
    la question et la pause. La capture suit la fin de lecture **et** le transfert
    complet du repère à l’écran, confirmé par le pilote SPI pour chaque bande.
    Le banc simule « oui » puis « pause » après deux fenêtres de 3 s.
-   Il ferme l’écoute de pause à 29,9 s, délai compté
+   Chacune commence une fois le DMA amorcé et le micro prêt.
+   Le banc ferme l’écoute de pause à 29,9 s, délai compté
    dès le début du changement de repère. Vérifier encore l’écoute à 29 s
    et le micro coupé à 30 s. La cadence réelle reste à chronométrer.
 4. Si l’essai est complet, le son audible sans perte et la calibration vérifiée,
@@ -102,22 +110,26 @@ minuscules, traités entre les essais. Aucun essai ne démarre seul.
    1 à 728 pour l’inclinaison afin de garder les limites du banc entre 0 et
    1 000. Ne jamais modifier les zéros pour passer ce contrôle.
    Au premier mouvement, il alimente les servos et demande deux petits
-   allers-retours successifs de 5° sur UART1,
-   d’abord en inclinaison puis en rotation. Vérifier le retour à la position
-   de départ. Le banc contrôle les limites de l’aller et du retour avant
+   allers-retours successifs de 5° sur UART1, en inclinaison pendant les
+   consignes puis en rotation pendant la réplique de pause. Vérifier le retour
+   à la position de départ. Le banc contrôle les limites de l’aller et du retour avant
    de partir, puis la charge et la position. Pendant la mise sous tension
    et les mouvements, tout contact sur la tête interrompt immédiatement
    l’essai sans retirer les accords.
    Il refuse le mode roue libre à limites nulles. Il ne modifie ni les limites
    en EEPROM ni les zéros. Couper l’alimentation au premier signe de blocage.
    Revenir à `r` après les essais.
-5. Dans des essais séparés, maintenir la tête 1 s pendant la lecture puis
-   pendant l’écoute. Vérifier l’arrêt sans reprise au relâchement. Toucher
-   **l’écran** pendant l’écoute, sans réseau. Cette commande distincte arrête
+5. Dans des essais séparés, maintenir la tête 1 s dès l’invitation initiale,
+   pendant les consignes puis pendant l’écoute. Vérifier qu’un nouveau
+   toucher ne relance rien avant une nouvelle commande. Toucher
+   **l’écran** sans réseau, pendant l’amorçage du micro puis pendant
+   l’écoute. Cette commande distincte arrête
    le banc, coupe les moteurs et le son, puis écrit et relit le masque nul
    `mayoli/voice_routes` (réseau local et Tailscale). Une panne de repère
-   pendant le scénario impose aussi l’arrêt. Recontrôler le masque après
-   redémarrage sur une nouvelle copie privée de la NVS avec `nvs_tool.py`.
+   impose aussi l’arrêt. Si le pilote ne confirme pas la coupure du micro,
+   le banc réessaie et n’affiche le micro barré qu’après confirmation.
+   Recontrôler le masque après redémarrage sur une nouvelle copie privée
+   de la NVS avec `nvs_tool.py`.
    Le banc ne délivre aucun accord et n’envoie aucun enregistrement.
    La gestion partagée des accords relève de [#50](https://github.com/creolabshq/mayoli/issues/50).
 6. À la distance réelle de jeu, dans plusieurs éclairages, faire identifier
@@ -138,13 +150,19 @@ identifiant de carte, audio, SSID ou image mémoire.
 | Interne DMA, minimum libre / plus grand bloc | non mesuré | non mesuré |
 | PSRAM 8 bits, minimum libre / plus grand bloc | non mesuré | non mesuré |
 | Marge de pile, trames reçues, crête, pertes RX / TX, scans Wi-Fi | non mesuré | non mesuré |
-| SPIFFS libre, deux versions installables, budget Wasm validé | non mesuré | non mesuré |
+| Échantillons pendant un mouvement avec lecture audio (`overlap`) | sans objet | non mesuré |
+| Format et occupation de `assets`, espace pour deux versions, budget Wasm validé | non mesuré | non mesuré |
 
 - Le banc ouvre une [fenêtre de mesure du tas](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32s3/api-reference/system/heap_debug.html)
   par essai. `min_free` vient du minimum ESP-IDF par capacité. `largest` est
   le minimum des plus grands blocs contigus échantillonnés à chaque tour.
   Ne pas additionner ces mémoires qui se recouvrent. `stack` indique la marge
   minimale de la tâche principale depuis son démarrage.
+- `overlap` compte les relevés pendant les déplacements commandés, avec
+  lecture PCM en cours. L’essai moteur exige un compteur positif et le
+  retour confirmé des deux axes. Vérifier le mouvement et le son ensemble.
+  Le repère reste fixe sur l’écran allumé. Ce relevé ne qualifie ni un
+  rafraîchissement SPI pendant le mouvement ni une capture en mouvement.
 - L’écran utilise une bande DMA de 20 lignes. Le Wi-Fi effectue des balayages
   passifs en boucle, sans association. `scans` compte les succès depuis le
   réveil par geste. Un échec de relance invalide la série. Refaire les
@@ -159,10 +177,16 @@ identifiant de carte, audio, SSID ou image mémoire.
 
 ## Plafonds initiaux à confronter aux mesures
 
-- `assets_free` vaut le total SPIFFS moins l’occupation de `assets`. Le pilote
-  lit la partition avec les routines SPIFFS d’ESP-IDF 6.1.1. Il refuse toute
-  écriture et tout effacement, y compris les réparations automatiques au
-  montage. Toute erreur donne zéro. Pour la partition de référence de 4 Mio,
+- `assets=packed` désigne le conteneur du [firmware M5Stack](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/repos.json).
+  Le pilote vérifie longueur, somme, table et préfixes des fichiers.
+  Comparer `used` (en-tête inclus) et `outside` aux mesures de la
+  [copie en lecture seule](RECOVERY.md#identifier-les-ressources-dusine-sur-la-copie).
+  Les deux zones restent réservées. `package_space=0` tant qu’aucun espace
+  indépendant n’a été qualifié. `unsupported_or_unreadable` signale un
+  format inconnu ou une erreur de lecture et interdit aussi tout budget de paquet.
+- Uniquement sur un vrai volume `assets=spiffs`, `package_space` vaut le
+  total SPIFFS moins l’occupation. Le pilote refuse toute écriture et
+  tout effacement, y compris les réparations au montage. Sur 4 Mio,
   réserver 1 Mio pour la [marge SPIFFS](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32s3/api-reference/storage/spiffs.html)
   et 256 Kio pour les métadonnées et les mises à jour. Diviser le reste positif
   par deux, plafonné à **1 Mio par version**, ressources et signature comprises.

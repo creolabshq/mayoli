@@ -21,6 +21,7 @@ pub struct Sample {
 #[derive(Debug, Default)]
 pub struct Trial {
     pub low: Sample,
+    pub overlap: u32,
     samples: u32,
 }
 

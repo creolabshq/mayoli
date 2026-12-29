@@ -5,6 +5,7 @@
 #include "esp_err.h"
 
 esp_err_t k151_init(bool *reduced);
+esp_err_t k151_screen_init(void);
 esp_err_t k151_controls(bool *head, bool *withdraw);
 esp_err_t k151_show_row(int y, const uint16_t *row);
 esp_err_t k151_set_reduced(bool reduced);
@@ -13,7 +14,8 @@ esp_err_t k151_calibration(int32_t *yaw, int32_t *pitch);
 esp_err_t k151_motor_power(bool enabled);
 esp_err_t k151_wifi(void);
 esp_err_t k151_scans(uint32_t *count);
-uint32_t k151_flash_free(void);
+#define K151_ASSETS_BYTES (4 * 1024 * 1024)
+esp_err_t k151_flash_space(uint32_t *packed_used, uint32_t *spiffs_free);
 
 #define K151_I2S_FRAMES 160
 #define K151_I2S_DESCRIPTORS 6

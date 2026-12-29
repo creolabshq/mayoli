@@ -6,6 +6,10 @@
 #include "esp_lcd_panel_io.h"
 #include "nvs_flash.h"
 
+#if CONFIG_BSP_ERROR_CHECK
+#error "K151 requires BSP errors to be returned to the caller"
+#endif
+
 static i2c_master_dev_handle_t py32, si12t, touch;
 static esp_lcd_panel_handle_t panel;
 static esp_lcd_panel_io_handle_t lcd;
@@ -60,7 +64,7 @@ static bool color_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data
     return false;
 }
 
-static esp_err_t screen_init(void) {
+esp_err_t k151_screen_init(void) {
     CHECK(bsp_feature_enable(BSP_FEATURE_TOUCH, true));
     CHECK(attach(0x38, &touch));
     vTaskDelay(pdMS_TO_TICKS(300));
@@ -70,7 +74,10 @@ static esp_err_t screen_init(void) {
     if (id != 0x10 && id != 0x12) return ESP_ERR_NOT_SUPPORTED;
     ESP_LOGI("k151", "FT6336U=%02x ILI9342%c", id, id == 0x10 ? 'C' : 'E');
     const bsp_display_config_t config = {.max_transfer_sz = sizeof strip};
-    CHECK(bsp_display_new(&config, &panel, &lcd));
+    bsp_lcd_handles_t handles = {0};
+    CHECK(bsp_display_new_with_handles(&config, &handles));
+    panel = handles.panel;
+    lcd = handles.io;
     const esp_lcd_panel_io_callbacks_t callbacks = {.on_color_trans_done = color_done};
     CHECK(esp_lcd_panel_io_register_event_callbacks(lcd, &callbacks, NULL));
     CHECK(esp_lcd_panel_disp_on_off(panel, true));
@@ -102,7 +109,6 @@ esp_err_t k151_controls(bool *head, bool *withdraw) {
 
 esp_err_t k151_init(bool *reduced) {
     CHECK(power_init());
-    CHECK(screen_init());
     CHECK(attach(0x68, &si12t));
     for (int reg = 0x0a; reg <= 0x0f; ++reg) CHECK(write_reg(si12t, reg, 0));
     CHECK(write_reg(si12t, 0x09, 0x0f));
