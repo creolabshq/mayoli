@@ -1,8 +1,8 @@
 use super::{Core, State, TurnStage};
 use crate::{
     AccessEvent, Action, CriticalIncident, GameVisibility, HOST_DISCONNECTED, HOST_NOT_READY,
-    LinkFailure, ListeningIndicator, PAUSED_PROMPT, RESUME_ACK, RESUME_GESTURE, ReplyId,
-    SpokenPrompt, StepNotice, StepOutput, VoiceLink,
+    LinkFailure, ListeningIndicator, PAUSED_PROMPT, RESUME_ACK, RESUME_GESTURE, ReplyId, ReplyKind,
+    SpokenPrompt, StepNotice, StepOutput, VoiceLink, reply_kind,
 };
 
 const PAUSE_LIMIT_MS: u64 = 30_000;
@@ -51,7 +51,7 @@ impl Connection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Interruption {
     AwaitingHost,
-    Disconnected,
+    Disconnected { needs_gesture: bool },
     Gesture,
     Resuming,
 }
@@ -73,7 +73,7 @@ impl Core {
                 stage,
                 TurnStage::PausedMicOff
                     | TurnStage::Interrupted {
-                        reason: Interruption::Disconnected | Interruption::Gesture,
+                        reason: Interruption::Disconnected { .. } | Interruption::Gesture,
                         ..
                     }
             )
@@ -105,9 +105,17 @@ impl Core {
         StepOutput::empty()
     }
 
+    fn accepts_link(&self, link: VoiceLink) -> bool {
+        self.access.allows(link)
+            && self
+                .connection
+                .selected()
+                .is_none_or(|active| active == link)
+    }
+
     pub(super) fn on_critical_incident(&mut self, incident: CriticalIncident) -> StepOutput {
         if let CriticalIncident::HostIdentity(link) = incident {
-            if self.connection.selected() != Some(link) {
+            if !self.accepts_link(link) {
                 return StepOutput::with_notice(StepNotice::AccessDenied);
             }
         }
@@ -123,7 +131,9 @@ impl Core {
         self.rounds_started = 0;
         self.previous_round_mask = 0;
         let mut output = self.on_stop_gesture();
-        output.push_action(Action::StopSending);
+        if !output.actions.contains(&Action::StopSending) {
+            output.push_action(Action::StopSending);
+        }
         output
     }
 
@@ -216,16 +226,23 @@ impl Core {
         if !self.game_visible {
             return StepOutput::empty();
         }
-        self.interrupt(Interruption::Disconnected, Some(HOST_DISCONNECTED))
+        let Some((stage, _)) = self.state.turn_stage_and_mode() else {
+            return StepOutput::empty();
+        };
+        let needs_gesture = matches!(
+            stage,
+            TurnStage::PausedMicOff
+                | TurnStage::WaitingForRetryGesture { .. }
+                | TurnStage::Interrupted {
+                    reason: Interruption::Gesture,
+                    ..
+                }
+        );
+        self.interrupt(stage, Interruption::Disconnected { needs_gesture })
     }
 
     pub(super) fn on_host_ready(&mut self, link: VoiceLink) -> StepOutput {
-        if !self.access.allows(link)
-            || self
-                .connection
-                .selected()
-                .is_some_and(|active| active != link)
-        {
+        if !self.accepts_link(link) {
             return StepOutput::with_notice(StepNotice::AccessDenied);
         }
         let previous = self.connection;
@@ -248,7 +265,7 @@ impl Core {
         if !self.game_visible
             || !matches!(
                 reason,
-                Interruption::AwaitingHost | Interruption::Disconnected
+                Interruption::AwaitingHost | Interruption::Disconnected { .. }
             )
         {
             return output;
@@ -256,9 +273,11 @@ impl Core {
         if speech_action.is_some() {
             output.push_action(Action::StopSpeech);
         }
-        if let (Interruption::Disconnected, Connection::Lost { since_ms, .. }) = (reason, previous)
+        if let (Interruption::Disconnected { needs_gesture }, Connection::Lost { since_ms, .. }) =
+            (reason, previous)
         {
-            let (reason, reply) = if !self.pause_expired()
+            let (reason, reply) = if !needs_gesture
+                && !self.pause_expired()
                 && self.now_ms.saturating_sub(since_ms) < AUTOMATIC_RESUME_LIMIT_MS
             {
                 (Interruption::Resuming, RESUME_ACK)
@@ -285,8 +304,8 @@ impl Core {
             GameVisibility::Hidden | GameVisibility::Minimized | GameVisibility::Locked
                 if was_visible =>
             {
-                if self.state.turn_stage_and_mode().is_some() {
-                    self.interrupt(Interruption::Gesture, None)
+                if let Some((stage, _)) = self.state.turn_stage_and_mode() {
+                    self.interrupt(stage, Interruption::Gesture)
                 } else {
                     self.on_stop_gesture()
                 }
@@ -295,34 +314,32 @@ impl Core {
         }
     }
 
-    fn interrupt(&mut self, reason: Interruption, warning: Option<ReplyId>) -> StepOutput {
+    fn interrupt(&mut self, stage: TurnStage, reason: Interruption) -> StepOutput {
         let mut output = StepOutput::empty();
-        let Some((stage, _)) = self.state.turn_stage_and_mode() else {
-            return output;
-        };
         self.pending_head_motion = None;
         self.teardown_turn_stage(stage, &mut output);
-        output.push_action(Action::StopSending);
         self.emit_indicator(&mut output, ListeningIndicator::MicOff);
         let pending_reply = match stage {
             TurnStage::Speaking {
-                queued_prompt: Some((reply, _)),
+                prompt: SpokenPrompt::Reply(reply),
                 ..
-            } => Some(reply),
+            } if matches!(
+                reply_kind(reply),
+                Some(
+                    ReplyKind::ConfirmCorrect(_)
+                        | ReplyKind::GiveHint(_)
+                        | ReplyKind::RevealAfterErrors(_)
+                        | ReplyKind::RevealSkipped(_)
+                )
+            ) =>
+            {
+                Some(reply)
+            }
             TurnStage::Interrupted { pending_reply, .. } => pending_reply,
             _ => None,
         };
-        let reason = match stage {
-            TurnStage::PausedMicOff
-            | TurnStage::WaitingForRetryGesture { .. }
-            | TurnStage::Interrupted {
-                reason: Interruption::Gesture,
-                ..
-            } => Interruption::Gesture,
-            _ => reason,
-        };
-        let speech_action =
-            warning.map(|reply| self.emit_speak(&mut output, SpokenPrompt::Reply(reply)));
+        let speech_action = matches!(reason, Interruption::Disconnected { .. })
+            .then(|| self.emit_speak(&mut output, SpokenPrompt::Reply(HOST_DISCONNECTED)));
         self.state.set_turn_stage(TurnStage::Interrupted {
             reason,
             speech_action,

@@ -79,6 +79,11 @@ impl SimulatedTarget {
     }
 
     fn connect(&mut self, link: VoiceLink) {
+        self.configure_voice(link);
+        self.step(Event::HostReady(link));
+    }
+
+    fn configure_voice(&mut self, link: VoiceLink) {
         let code = CodeId(2);
         self.step(Event::Access(AccessEvent::PairingGesture(code)));
         self.step(Event::Access(AccessEvent::PairController {
@@ -88,7 +93,6 @@ impl SimulatedTarget {
         }));
         self.step(configure(CONTROLLER, Configuration::SelectHost(link.host)));
         self.step(self.grant(CONTROLLER, link));
-        self.step(Event::HostReady(link));
     }
 
     fn from_core(core: Core) -> Self {

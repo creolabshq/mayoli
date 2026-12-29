@@ -577,10 +577,20 @@ fn a_pending_pause_command_cannot_extend_the_deadline_or_restart_listening() {
     let listen_id = target.active_listen_id();
     target.step(Event::TimeAdvanced { now_ms: 29_999 });
     let requests = target.host_requests.len();
-    target.step(Event::SpeechCaptured { listen_id });
+    let capture = target.dispatch(Event::SpeechCaptured { listen_id });
+    assert!(
+        capture
+            .actions
+            .contains(&mayoli_core::Action::RequestPauseCommand {
+                destination: crate::LAN,
+                listen_id,
+                attempt: RequestAttempt::Initial,
+            })
+    );
     target.settle_adapter();
     assert_eq!(target.host_requests.len(), requests);
-    target.step(Event::TimeAdvanced { now_ms: 30_000 });
+    let expired = target.dispatch(Event::TimeAdvanced { now_ms: 30_000 });
+    assert!(expired.actions.contains(&mayoli_core::Action::StopSending));
     let late = target.dispatch(Event::HostProposal(proposal(
         listen_id,
         RequestAttempt::Initial,

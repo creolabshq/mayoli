@@ -297,3 +297,57 @@ fn a_confirmed_answer_updates_presence_and_a_second_interruption_cancels_the_res
     assert_eq!(target.snapshot().mic, MicState::Off);
     assert_eq!(target.snapshot().score, 1);
 }
+
+#[test]
+fn a_cut_during_a_hint_replays_it_without_charging_a_second_attempt() {
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+    let reply = hint(QUESTION_CAT);
+    target.step(Event::HostProposal(proposal(
+        target.active_listen_id(),
+        RequestAttempt::Initial,
+        Verdict::WrongAnswer,
+        &[
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::ConsumeHint { count: 1 },
+            Effect::Speak { reply },
+        ],
+    )));
+    target.step(disconnect(LAN));
+    target.step(Event::HostReady(LAN));
+    target.settle_adapter();
+    assert!(target.spoken.ends_with(&[
+        SpokenPrompt::Reply(RESUME_ACK),
+        SpokenPrompt::Reply(reply),
+        SpokenPrompt::Reply(ask(QUESTION_CAT)),
+    ]));
+    assert_eq!(target.snapshot().hints_used, 1);
+    assert_eq!(target.snapshot().attempts_used, 1);
+}
+
+#[test]
+fn a_long_outage_after_the_pause_deadline_announces_the_required_gesture() {
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+    target.submit_turn(
+        Verdict::Command(Command::Pause),
+        &[
+            Effect::EnterPause,
+            Effect::Speak {
+                reply: PAUSED_PROMPT,
+            },
+        ],
+    );
+    target.step(Event::TimeAdvanced { now_ms: 30_000 });
+    target.step(disconnect(LAN));
+    target.settle_adapter();
+    target.step(Event::TimeAdvanced { now_ms: 90_000 });
+    target.step(Event::HostReady(LAN));
+    target.settle_adapter();
+    assert_eq!(
+        target.spoken.last(),
+        Some(&SpokenPrompt::Reply(RESUME_GESTURE))
+    );
+    assert_eq!(target.snapshot().phase, PhaseKind::Paused);
+    assert_eq!(target.snapshot().mic, MicState::Off);
+}

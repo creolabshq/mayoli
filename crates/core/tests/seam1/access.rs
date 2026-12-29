@@ -236,3 +236,28 @@ fn critical_incidents_stop_voice_until_correction_and_new_consent() {
         assert_ne!(target.active_listen_id(), old);
     }
 }
+
+#[test]
+fn a_doubtful_identity_during_the_first_connection_blocks_only_the_chosen_host() {
+    use mayoli_core::CriticalIncident;
+
+    let mut target = SimulatedTarget::unpaired();
+    target.configure_voice(LAN);
+    target.step(Event::WakeGesture);
+    let doubt = |link| Event::CriticalIncident(CriticalIncident::HostIdentity(link));
+    refused(
+        &mut target,
+        doubt(VoiceLink {
+            host: REMOTE,
+            ..LAN
+        }),
+    );
+    let alert = target.dispatch(doubt(LAN));
+    assert!(
+        alert
+            .actions
+            .contains(&Action::AlertAdult(CriticalIncident::HostIdentity(LAN)))
+    );
+    refused(&mut target, Event::HostReady(LAN));
+    assert_eq!(target.snapshot().mic, MicState::Off);
+}
