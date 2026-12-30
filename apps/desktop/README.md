@@ -4,7 +4,8 @@ Cette mini-app joue au quiz [Les bébés animaux](../../modules/bebes-animaux/RE
 
 ## Jouer
 
-- **Commencer, mettre en pause ou reprendre** : clic, toucher ou Entrée sur le personnage.
+- **Commencer ou reprendre** : clic, toucher ou Entrée sur le personnage.
+- **Faire une pause** : dire « attends » à Mayoli.
 - **Arrêter** : bouton « Arrêter » ou Échap, à tout moment, même sans hôte.
 - **Repères** : un micro barré (micro coupé), un visage souriant (Mayoli écoute), un visage avec deux barres (en pause, Mayoli écoute). Ils sont fixes et se distinguent sans lire et sans couleur.
 

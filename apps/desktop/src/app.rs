@@ -3,7 +3,9 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use mayoli_core::{ActionId, CoreSnapshot, GameVisibility, ListeningIndicator, PhaseKind};
+use mayoli_core::{
+    ActionId, CoreSnapshot, GameVisibility, ListeningIndicator, PhaseKind, TurnStageKind,
+};
 use rune::credentials::Credentials;
 use rune::{
     App, AppHandle, AppSpec, Cx, El, Family, Icon, Key, KeyEvent, LiveRegion, PowerEvent,
@@ -70,6 +72,12 @@ struct Window {
     asleep: bool,
 }
 
+impl Window {
+    fn away(&self) -> bool {
+        self.locked || self.asleep || !self.shown
+    }
+}
+
 pub struct Mayoli {
     app: AppHandle<Self>,
     outside: Outside,
@@ -77,9 +85,11 @@ pub struct Mayoli {
     reported: GameVisibility,
     state: Option<CoreSnapshot>,
     sign: ListeningIndicator,
+    unconfirmed: Option<ActionId>,
     trouble: Option<Trouble>,
     notice: Option<String>,
     mic_refused: bool,
+    speaker_missing: bool,
     panel: Option<Panel>,
     discarded: TextEdit,
     lent: Option<OpenDoor>,
@@ -101,9 +111,11 @@ pub fn app(outside: Outside) -> App<Mayoli> {
         reported: GameVisibility::Hidden,
         state: None,
         sign: ListeningIndicator::MicOff,
+        unconfirmed: None,
         trouble: None,
         notice: None,
         mic_refused: false,
+        speaker_missing: false,
         panel: None,
         discarded: TextEdit::default(),
         lent: None,
@@ -182,7 +194,7 @@ impl Mayoli {
     }
 
     fn report_visibility(&mut self) {
-        let away = self.window.locked || self.window.asleep || !self.window.shown;
+        let away = self.window.away();
         if away {
             self.panel = None;
         }
@@ -196,6 +208,22 @@ impl Mayoli {
         if visibility != self.reported {
             self.reported = visibility;
             self.send(Input::Visibility(visibility));
+        }
+        if away && let Some(action_id) = self.unconfirmed {
+            self.confirm(action_id);
+        }
+    }
+
+    fn confirm(&mut self, action_id: ActionId) {
+        if self
+            .unconfirmed
+            .take_if(|unconfirmed| *unconfirmed == action_id)
+            .is_some()
+        {
+            self.send(Input::Done {
+                action_id,
+                failure: None,
+            });
         }
     }
 
@@ -213,19 +241,16 @@ impl Mayoli {
 
     pub fn show(&mut self, action_id: ActionId, indicator: ListeningIndicator, tx: &mut Tx) {
         self.sign = indicator;
-        if !self.window.shown {
-            self.send(Input::Done {
-                action_id,
-                failure: None,
-            });
-            return;
+        self.unconfirmed = Some(action_id);
+        if self.window.away() {
+            return self.confirm(action_id);
         }
         tx.after_presented(move |s: &mut Self, outcome, tx| match outcome {
-            PresentedOutcome::Presented(_) => s.send(Input::Done {
-                action_id,
-                failure: None,
-            }),
-            PresentedOutcome::Discarded => s.show(action_id, indicator, tx),
+            PresentedOutcome::Presented(_) => s.confirm(action_id),
+            PresentedOutcome::Discarded if s.unconfirmed == Some(action_id) => {
+                s.show(action_id, indicator, tx);
+            }
+            PresentedOutcome::Discarded => {}
         });
     }
 
@@ -242,6 +267,10 @@ impl Mayoli {
         std::mem::replace(&mut self.mic_refused, !open) == open
     }
 
+    pub fn speaker_opened(&mut self, open: bool) -> bool {
+        std::mem::replace(&mut self.speaker_missing, !open) == open
+    }
+
     fn warning(&self) -> Option<String> {
         if self.state.is_some_and(|state| state.incident.is_some()) {
             return Some("La voix est coupée. Un adulte doit vérifier l’hôte.".to_owned());
@@ -250,6 +279,9 @@ impl Mayoli {
             return Some(
                 "Le micro est indisponible. Un adulte doit vérifier les réglages.".to_owned(),
             );
+        }
+        if self.speaker_missing {
+            return Some("Le haut-parleur est indisponible.".to_owned());
         }
         self.notice
             .clone()
@@ -262,10 +294,13 @@ impl Mayoli {
             ListeningIndicator::Attentive => (&ATTENTIVE, "Mayoli écoute"),
             ListeningIndicator::PausedListening => (&PAUSED, "En pause, Mayoli écoute"),
         };
-        let gesture = match self.state.map(|state| state.phase) {
-            None | Some(PhaseKind::Resting) => "Réveiller Mayoli",
-            Some(PhaseKind::Paused) => "Reprendre le jeu",
-            Some(_) => "Mettre Mayoli en pause",
+        let gesture = match self.state.map(|state| (state.phase, state.stage)) {
+            None | Some((PhaseKind::Resting, _)) => "Réveiller Mayoli",
+            Some(
+                (PhaseKind::Paused, _)
+                | (_, TurnStageKind::WaitingForResumeGesture | TurnStageKind::WaitingForRetryGesture),
+            ) => "Reprendre le jeu",
+            Some(_) => "Mayoli",
         };
         let character = el_button("character", gesture, INK)
             .described_by("sign")

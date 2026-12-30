@@ -33,12 +33,22 @@ fn a_quiet_room_counts_as_no_answer() {
 }
 
 #[test]
+fn steady_noise_neither_counts_as_speech_nor_prolongs_an_answer() {
+    let mut ear = Ear::new(RATE);
+    assert_eq!(ear.hear(tone(8_100, 0.015)), Some(Hearing::Silence));
+    assert_eq!(ear.hear(tone(600, 0.3)), None);
+    assert_eq!(ear.hear(tone(800, 0.015)), None);
+    assert_eq!(ear.hear(tone(200, 0.015)), Some(Hearing::Speech));
+}
+
+#[test]
 fn saturated_or_endless_speech_is_flagged_as_incomplete() {
     let mut loud = Ear::new(RATE);
     loud.hear(tone(500, 1.5));
     assert!(loud.into_capture().for_host().unwrap().1);
     let mut endless = Ear::new(RATE);
-    assert_eq!(endless.hear(tone(31_000, 0.3)), Some(Hearing::Speech));
+    let syllable = [tone(150, 0.3), tone(50, 0.005)].concat();
+    assert_eq!(endless.hear(syllable.repeat(155)), Some(Hearing::Speech));
     let (samples, clipped) = endless.into_capture().for_host().unwrap();
     assert!(samples.len() <= 16_000 * 30);
     assert!(clipped);

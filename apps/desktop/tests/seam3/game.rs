@@ -6,15 +6,16 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 use mayoli_core::{
-    Action, ActionFailure, ActionId, Command, CoreSnapshot, DrawStrategy, Effect, Event,
-    GameVisibility, HostProposal, HostTurnRequest, LinkFailure, ListenId, ListeningIndicator,
-    MicState, PAUSED_PROMPT, PhaseKind, QUESTION_CAT, QuizConfig, ReplyId, StepOutput,
-    TargetCapabilities, TurnStageKind, Verdict,
+    Action, ActionFailure, ActionId, Command, CoreSnapshot, CriticalIncident, DrawStrategy, Effect,
+    Event, GameVisibility, HostProposal, HostTurnRequest, LinkFailure, ListenId,
+    ListeningIndicator, MicState, PAUSED_PROMPT, PhaseKind, QUESTION_CAT, QuizConfig, ReplyId,
+    StepOutput, TargetCapabilities, TurnStageKind, Verdict,
 };
 use mayoli_desktop::ear::{Capture, Ear, Hearing};
 use mayoli_desktop::line::{Dial, Line, Place, Trouble};
 use mayoli_desktop::target::{Devices, GAME, INTEGRATED, Input, Target};
-use mayoli_host::link::{PublicKey, Recording, StaticSecret};
+use mayoli_host::Error;
+use mayoli_host::link::{HostLink, PublicKey, Recording, StaticSecret, TargetLink};
 use mayoli_modules::{Package, quiz};
 
 use crate::support::{REFERENCE_QUIZ, SimulatedTarget, ask, confirm, effects};
@@ -30,6 +31,7 @@ pub struct Simulated {
     pub played: Vec<Vec<u8>>,
     pub silenced: usize,
     pub mic: Option<ListenId>,
+    pub mic_broken: bool,
     pub voice: Vec<f32>,
     pub asked: Vec<(Action, Arc<Recording>)>,
     pub hung_up: usize,
@@ -79,8 +81,8 @@ impl Devices for Simulated {
             self.sign,
             Some(ListeningIndicator::Attentive | ListeningIndicator::PausedListening)
         ));
-        self.mic = Some(listen_id);
-        true
+        self.mic = (!self.mic_broken).then_some(listen_id);
+        self.mic.is_some()
     }
 
     fn close_mic(&mut self) -> Option<Capture> {
@@ -90,8 +92,11 @@ impl Devices for Simulated {
         Some(ear.into_capture())
     }
 
-    fn dial(&mut self, dial: Dial) {
+    fn leave_host(&mut self) {
         self.line = None;
+    }
+
+    fn dial(&mut self, dial: Dial) {
         self.line = self.health.clone().map(|health| {
             Line::open(dial, self.inputs.clone(), move |state| {
                 health.send(state).unwrap_or_default();
@@ -140,6 +145,7 @@ impl Game {
             played: Vec::new(),
             silenced: 0,
             mic: None,
+            mic_broken: false,
             voice: vec![0.5; 320],
             asked: Vec::new(),
             hung_up: 0,
@@ -164,13 +170,7 @@ impl Game {
     }
 
     fn connect(&mut self) {
-        self.send(Input::HostChosen(Dial {
-            place: Place::ThisComputer((Ipv4Addr::LOCALHOST, 0).into()),
-            link: INTEGRATED,
-            secret: StaticSecret::random(),
-            host: PublicKey::from(&StaticSecret::random()),
-            game: [0; 32],
-        }));
+        self.send(Input::HostChosen(nowhere()));
         self.send(Input::Authenticated(INTEGRATED));
         self.send(Input::Host(Event::HostReady(INTEGRATED)));
     }
@@ -230,11 +230,21 @@ impl Game {
         })));
     }
 
-    fn start_quiz(&mut self) {
+    pub fn start_quiz(&mut self) {
         self.send(Input::Tap);
         self.answer(Verdict::AcceptPlay, &[Effect::StartGame]);
         assert_eq!(self.state().phase, PhaseKind::InQuestion);
         assert_eq!(self.state().stage, TurnStageKind::Listening);
+    }
+}
+
+pub fn nowhere() -> Dial {
+    Dial {
+        place: Place::ThisComputer((Ipv4Addr::LOCALHOST, 0).into()),
+        link: INTEGRATED,
+        secret: StaticSecret::random(),
+        host: PublicKey::from(&StaticSecret::random()),
+        game: [0; 32],
     }
 }
 
@@ -286,12 +296,21 @@ fn the_mini_app_and_the_core_produce_identical_states_and_actions() {
     assert_eq!(finals, [0, 1, 2, 2, 2, 2, 3, 0]);
 }
 
+fn encrypted_link() -> TargetLink {
+    let (host, target) = (StaticSecret::random(), StaticSecret::random());
+    let (host_key, target_key) = (PublicKey::from(&host), PublicKey::from(&target));
+    let (called, hello) = HostLink::initiate(&host, &target_key, INTEGRATED).unwrap();
+    let (waiting, answer) = TargetLink::accept(&target, &host_key, INTEGRATED, &hello).unwrap();
+    let (_, confirmation) = called.finish(&answer).unwrap();
+    waiting.finish(&confirmation).unwrap()
+}
+
 fn clip(id: ReplyId) -> Vec<u8> {
     Package::verify(GAME).unwrap().clip(id).unwrap().to_vec()
 }
 
 #[test]
-fn a_gesture_on_the_character_wakes_pauses_and_resumes_with_adapted_replies() {
+fn a_gesture_on_the_character_wakes_and_resumes_with_adapted_replies() {
     let mut game = Game::open();
     assert_eq!(game.target.devices().played, [clip(quiz::CHARACTER_WAKE)]);
     assert_eq!(game.state().phase, PhaseKind::Resting);
@@ -384,10 +403,12 @@ fn leaving_while_the_host_decides_erases_the_recording_and_ignores_the_late_answ
     let mut game = Game::open();
     game.start_quiz();
     let request = game.say();
-    let recording = Arc::downgrade(&game.target.devices().asked.pop().unwrap().1);
-    assert!(recording.upgrade().is_some());
+    let (action, recording) = game.target.devices().asked.pop().unwrap();
+    assert_eq!(Arc::strong_count(&recording), 2);
     game.send(Input::Visibility(GameVisibility::Hidden));
-    assert!(recording.upgrade().is_none());
+    assert_eq!(Arc::strong_count(&recording), 1);
+    let sent = encrypted_link().send(action, &recording, Vec::new());
+    assert_eq!(sent, Err(Error::Interrupted));
     assert_eq!(game.target.devices().hung_up, 1);
     game.send(Input::Host(Event::HostProposal(HostProposal {
         source: request.destination,
@@ -405,6 +426,47 @@ fn leaving_while_the_host_decides_erases_the_recording_and_ignores_the_late_answ
     })));
     assert_eq!(game.state().score, 0);
     assert_eq!(game.state().current_question, Some(QUESTION_CAT));
+}
+
+#[test]
+fn a_connected_host_that_never_decides_waits_for_a_gesture() {
+    let mut game = Game::open();
+    game.start_quiz();
+    game.say();
+    game.wait(59_999);
+    assert_eq!(game.state().stage, TurnStageKind::AwaitingHost);
+    game.wait(1);
+    assert_eq!(game.target.devices().hung_up, 1);
+    for _ in 0..3 {
+        game.send(Input::Host(Event::HostReady(INTEGRATED)));
+        assert_eq!(game.state().stage, TurnStageKind::WaitingForRetryGesture);
+        assert_eq!(game.target.devices().mic, None);
+    }
+    assert_eq!(game.state().attempts_used, 0);
+    game.send(Input::Tap);
+    assert_eq!(game.state().stage, TurnStageKind::Listening);
+    assert_eq!(game.state().current_question, Some(QUESTION_CAT));
+}
+
+#[test]
+fn late_news_from_the_previous_host_never_reaches_the_new_one() {
+    let mut game = Game::open();
+    let late = [
+        Input::HostChosen(nowhere()),
+        Input::Authenticated(INTEGRATED),
+        Input::Host(Event::HostReady(INTEGRATED)),
+        Input::Host(Event::CriticalIncident(CriticalIncident::HostIdentity(
+            INTEGRATED,
+        ))),
+    ];
+    for input in late {
+        game.inputs.send(input).unwrap();
+    }
+    game.send(Input::Tap);
+    assert_eq!(game.state().incident, None);
+    assert_eq!(game.state().connected, None);
+    game.connect();
+    assert_eq!(game.state().connected, Some(INTEGRATED));
 }
 
 #[test]
@@ -452,6 +514,12 @@ fn leaving_during_the_first_invitation_starts_it_again_on_return() {
 
 #[test]
 fn a_failed_microphone_or_loudspeaker_never_leaves_the_mic_open() {
+    let mut game = Game::open();
+    game.target.devices().mic_broken = true;
+    game.send(Input::Tap);
+    assert_eq!(game.state().stage, TurnStageKind::WaitingForRetryGesture);
+    assert_eq!(game.state().mic, MicState::Off);
+
     let mut game = Game::open();
     game.target.devices().holds_speech = true;
     game.send(Input::Tap);

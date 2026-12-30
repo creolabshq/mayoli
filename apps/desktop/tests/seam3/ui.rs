@@ -1,4 +1,3 @@
-use std::net::Ipv4Addr;
 use std::num::NonZeroU64;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
@@ -9,11 +8,12 @@ use mayoli_desktop::app::{Answer, Mayoli, Outside, app, palette};
 use mayoli_desktop::line::{Dial, Place};
 use mayoli_desktop::settings::{Address, Identity, Network, Peer, Settings};
 use mayoli_desktop::target::{INTEGRATED, Input, remote};
-use mayoli_host::link::{PublicKey, StaticSecret};
 use rune::credentials::Credentials;
 use rune::{
     AppHandle, Env, Key, KeyEvent, Mods, PowerEvent, PresentedOutcome, Runtime, TouchPhase,
 };
+
+use crate::game::{Game, nowhere};
 
 struct Screen {
     rt: Runtime<Mayoli>,
@@ -35,13 +35,7 @@ impl Screen {
         let (inputs, inbox) = channel();
         let app = app(Outside {
             inputs,
-            integrated: Dial {
-                place: Place::ThisComputer((Ipv4Addr::LOCALHOST, 0).into()),
-                link: INTEGRATED,
-                secret: StaticSecret::random(),
-                host: PublicKey::from(&StaticSecret::random()),
-                game: [0; 32],
-            },
+            integrated: nowhere(),
             open_door: Box::new(|_| Err(std::io::ErrorKind::AddrInUse.into())),
             authenticate,
             store: store.clone(),
@@ -151,6 +145,12 @@ impl Screen {
         action_id
     }
 
+    fn label(&self, key: &str) -> String {
+        let elements = self.rt.elements();
+        let found = elements.iter().find(|e| e.key.as_deref() == Some(key));
+        found.unwrap().label.clone().unwrap_or_default()
+    }
+
     fn words(&self, key: &str) -> String {
         let elements = self.rt.elements();
         let found = elements.iter().find(|e| e.key.as_deref() == Some(key));
@@ -214,6 +214,48 @@ fn a_sign_is_confirmed_once_on_screen_and_never_moves_even_with_reduced_motion()
             ));
         }
     }
+}
+
+#[test]
+fn a_sign_waiting_for_the_screen_never_blocks_the_game_or_replaces_a_newer_one() {
+    let (mut screen, _) = Screen::started();
+    screen.show(ListeningIndicator::Attentive);
+    screen.frame();
+    let overtaken = screen.rt.core_mut().take_after_presented();
+    let current = screen.show(ListeningIndicator::MicOff);
+    screen.frame();
+    for id in overtaken {
+        let core = screen.rt.core_mut();
+        core.answer_after_presented(id, PresentedOutcome::Discarded);
+    }
+    screen.frame();
+    assert_eq!(screen.words("sign"), "Micro coupé");
+    screen.change(|s| s.seen(false));
+    assert!(matches!(
+        screen.next(),
+        Input::Visibility(GameVisibility::Hidden)
+    ));
+    assert!(matches!(screen.next(), Input::Done { action_id, .. } if action_id == current));
+}
+
+#[test]
+fn the_character_announces_only_what_a_gesture_does() {
+    let (mut screen, _) = Screen::started();
+    let mut game = Game::open();
+    let mut announced = |game: &Game| {
+        let state = game.state();
+        screen.change(move |s| {
+            s.follow(state);
+        });
+        screen.label("character")
+    };
+    assert_eq!(announced(&game), "Réveiller Mayoli");
+    game.start_quiz();
+    assert_eq!(announced(&game), "Mayoli");
+    for visibility in [GameVisibility::Hidden, GameVisibility::Visible] {
+        game.send(Input::Visibility(visibility));
+    }
+    assert_eq!(announced(&game), "Reprendre le jeu");
 }
 
 #[test]

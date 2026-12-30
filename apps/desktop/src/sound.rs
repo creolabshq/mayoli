@@ -70,14 +70,16 @@ impl Sound {
         }
     }
 
-    pub fn play(&mut self, action_id: ActionId, clips: &[&[u8]]) {
+    pub fn play(&mut self, action_id: ActionId, clips: &[&[u8]]) -> bool {
         self.speech = self.speak(action_id, clips);
-        if self.speech.is_none() {
+        let open = self.speech.is_some();
+        if !open {
             drop(self.inputs.send(Input::Done {
                 action_id,
                 failure: Some(ActionFailure::SpeechPlayback),
             }));
         }
+        open
     }
 
     fn speak(&self, action_id: ActionId, clips: &[&[u8]]) -> Option<Stream> {

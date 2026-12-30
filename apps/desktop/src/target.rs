@@ -5,9 +5,8 @@ use std::time::Duration;
 
 use mayoli_core::{
     AccessEvent, Action, ActionFailure, ActionId, CodeId, Configuration, CoreSnapshot,
-    CriticalIncident, DeviceId, DrawStrategy, Event, GameVisibility, LinkFailure, ListenId,
-    ListeningIndicator, PhaseKind, Reauthenticated, RequestAttempt, Route, StepOutput,
-    TargetCapabilities, VoiceLink,
+    CriticalIncident, DeviceId, DrawStrategy, Event, GameVisibility, ListenId, ListeningIndicator,
+    PhaseKind, Reauthenticated, RequestAttempt, Route, StepOutput, TargetCapabilities, VoiceLink,
 };
 use mayoli_host::link::Recording;
 use mayoli_modules::{Error, Gesture, Limits, Package, Slot};
@@ -59,10 +58,17 @@ pub trait Devices {
     fn silence(&mut self);
     fn open_mic(&mut self, listen_id: ListenId) -> bool;
     fn close_mic(&mut self) -> Option<Capture>;
+    fn leave_host(&mut self);
     fn dial(&mut self, dial: Dial);
     fn ask(&mut self, action: Action, recording: Arc<Recording>);
     fn hang_up(&mut self);
     fn publish(&mut self, state: CoreSnapshot, step: &StepOutput);
+}
+
+struct Asked {
+    at_ms: u64,
+    listen_id: ListenId,
+    attempt: RequestAttempt,
 }
 
 pub struct Target<D> {
@@ -74,7 +80,7 @@ pub struct Target<D> {
     chosen: Option<VoiceLink>,
     capture: Option<Capture>,
     recording: Option<Arc<Recording>>,
-    asked_ms: Option<u64>,
+    asked: Option<Asked>,
     host_engaged: bool,
 }
 
@@ -89,7 +95,7 @@ impl<D: Devices> Target<D> {
             chosen: None,
             capture: None,
             recording: None,
-            asked_ms: None,
+            asked: None,
             host_engaged: false,
         };
         let code = target.next_code();
@@ -166,6 +172,10 @@ impl<D: Devices> Target<D> {
             Input::HostChosen(dial) => {
                 self.advance(Event::ProtectionRestored);
                 self.access(AccessEvent::RevokeVoiceLocally);
+                self.devices.leave_host();
+                self.waiting.extend(self.inbox.try_iter());
+                self.waiting
+                    .retain(|input| !matches!(input, Input::Authenticated(_) | Input::Host(_)));
                 self.chosen = Some(dial.link);
                 self.devices.dial(dial);
             }
@@ -176,7 +186,7 @@ impl<D: Devices> Target<D> {
             }
             Input::Host(event) => {
                 if !matches!(event, Event::HostReady(_)) {
-                    self.asked_ms = None;
+                    self.asked = None;
                 }
                 self.advance(event);
             }
@@ -242,15 +252,16 @@ impl<D: Devices> Target<D> {
     }
 
     fn check_decision_deadline(&mut self) {
-        let overdue = self
-            .asked_ms
-            .is_some_and(|asked| self.devices.now_ms().saturating_sub(asked) >= DECISION_LIMIT_MS);
-        if let (true, Some(link)) = (overdue, self.slot.snapshot().connected) {
+        let now_ms = self.devices.now_ms();
+        if let Some(&Asked {
+            at_ms,
+            listen_id,
+            attempt,
+        }) = self.asked.as_ref()
+            && now_ms.saturating_sub(at_ms) >= DECISION_LIMIT_MS
+        {
             self.forget_exchange();
-            self.advance(Event::LinkLost {
-                link,
-                cause: LinkFailure::Disconnected,
-            });
+            self.advance(Event::HostTimeout { listen_id, attempt });
         }
     }
 
@@ -352,7 +363,11 @@ impl<D: Devices> Target<D> {
             }));
             return;
         };
-        self.asked_ms = Some(self.devices.now_ms());
+        self.asked = Some(Asked {
+            at_ms: self.devices.now_ms(),
+            listen_id,
+            attempt,
+        });
         self.host_engaged = true;
         self.devices.ask(action, recording.clone());
     }
@@ -360,7 +375,7 @@ impl<D: Devices> Target<D> {
     fn forget_exchange(&mut self) {
         self.capture = None;
         self.recording = None;
-        if self.asked_ms.take().is_some() {
+        if self.asked.take().is_some() {
             self.release_host();
         }
     }

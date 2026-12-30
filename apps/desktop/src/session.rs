@@ -49,7 +49,8 @@ impl Devices for Computer {
     }
 
     fn play(&mut self, action_id: ActionId, clips: &[&[u8]]) {
-        self.sound.play(action_id, clips);
+        let open = self.sound.play(action_id, clips);
+        self.app.update_if(move |s, _| s.speaker_opened(open));
     }
 
     fn silence(&mut self) {
@@ -70,8 +71,11 @@ impl Devices for Computer {
         self.sound.close_mic()
     }
 
-    fn dial(&mut self, dial: Dial) {
+    fn leave_host(&mut self) {
         self.line = None;
+    }
+
+    fn dial(&mut self, dial: Dial) {
         let app = self.app.clone();
         self.line = Some(Line::open(dial, self.inputs.clone(), move |health| {
             app.update_if(move |s, _| s.host_heard(health));

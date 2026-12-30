@@ -134,10 +134,21 @@ struct Current {
     closed: bool,
 }
 
+struct Shared {
+    inputs: Sender<Input>,
+    current: Mutex<Current>,
+}
+
+impl Shared {
+    fn report(&self, input: Input) -> bool {
+        let current = lock(&self.current);
+        !current.closed && self.inputs.send(input).is_ok()
+    }
+}
+
 pub struct Line {
     link: VoiceLink,
-    inputs: Sender<Input>,
-    current: Arc<Mutex<Current>>,
+    shared: Arc<Shared>,
 }
 
 impl Line {
@@ -146,21 +157,23 @@ impl Line {
         inputs: Sender<Input>,
         health: impl Fn(Result<(), Trouble>) + Send + 'static,
     ) -> Self {
-        let current = Arc::new(Mutex::new(Current::default()));
+        let shared = Arc::new(Shared {
+            inputs,
+            current: Mutex::default(),
+        });
         let line = Self {
             link: dial.link,
-            inputs: inputs.clone(),
-            current: current.clone(),
+            shared: shared.clone(),
         };
-        thread::spawn(move || keep_connected(&dial, &inputs, &current, &health));
+        thread::spawn(move || keep_connected(&dial, &shared, &health));
         line
     }
 
     pub fn ask(&self, action: Action, recording: Arc<Recording>) {
-        let (link, inputs, current) = (self.link, self.inputs.clone(), self.current.clone());
+        let (link, shared) = (self.link, self.shared.clone());
         thread::spawn(move || {
-            let Some(connection) = wait_for_connection(&current) else {
-                drop(inputs.send(lost(link, LinkFailure::Disconnected)));
+            let Some(connection) = wait_for_connection(&shared.current) else {
+                shared.report(lost(link, LinkFailure::Disconnected));
                 return;
             };
             let sent = lock(&connection.link).send(action, &recording, &*connection.stream);
@@ -171,7 +184,7 @@ impl Line {
     }
 
     pub fn release(&self) {
-        let mut current = lock(&self.current);
+        let mut current = lock(&self.shared.current);
         if let Some(connection) = current.connection.take() {
             current.released = true;
             hang_up(&connection.stream);
@@ -181,8 +194,8 @@ impl Line {
 
 impl Drop for Line {
     fn drop(&mut self) {
+        lock(&self.shared.current).closed = true;
         self.release();
-        lock(&self.current).closed = true;
     }
 }
 
@@ -202,19 +215,14 @@ fn lost(link: VoiceLink, cause: LinkFailure) -> Input {
     Input::Host(Event::LinkLost { link, cause })
 }
 
-fn keep_connected(
-    dial: &Dial,
-    inputs: &Sender<Input>,
-    current: &Mutex<Current>,
-    health: &impl Fn(Result<(), Trouble>),
-) {
+fn keep_connected(dial: &Dial, shared: &Shared, health: &impl Fn(Result<(), Trouble>)) {
     let mut present = false;
     let mut recognized = false;
     loop {
         let failure = match dial.connect() {
             Ok(connection) => {
                 {
-                    let mut current = lock(current);
+                    let mut current = lock(&shared.current);
                     if current.closed {
                         return hang_up(&connection.stream);
                     }
@@ -222,12 +230,12 @@ fn keep_connected(
                     current.connection = Some(connection.clone());
                 }
                 recognized = true;
-                if inputs.send(Input::Authenticated(dial.link)).is_err() {
-                    return;
+                if !shared.report(Input::Authenticated(dial.link)) {
+                    return hang_up(&connection.stream);
                 }
-                let failure = listen(&connection, dial.link, inputs, &mut present, health);
+                let failure = listen(&connection, dial.link, shared, &mut present, health);
                 hang_up(&connection.stream);
-                let mut current = lock(current);
+                let mut current = lock(&shared.current);
                 current.connection = None;
                 if current.released && !current.closed {
                     continue;
@@ -237,16 +245,16 @@ fn keep_connected(
             Err(trouble) => {
                 if trouble == Trouble::Stranger && recognized {
                     let incident = CriticalIncident::HostIdentity(dial.link);
-                    drop(inputs.send(Input::Host(Event::CriticalIncident(incident))));
+                    shared.report(Input::Host(Event::CriticalIncident(incident)));
+                }
+                if lock(&shared.current).closed {
+                    return;
                 }
                 health(Err(trouble));
                 LinkFailure::Disconnected
             }
         };
-        if lock(current).closed {
-            return;
-        }
-        if std::mem::take(&mut present) && inputs.send(lost(dial.link, failure)).is_err() {
+        if std::mem::take(&mut present) && !shared.report(lost(dial.link, failure)) {
             return;
         }
         thread::sleep(RETRY);
@@ -256,7 +264,7 @@ fn keep_connected(
 fn listen(
     connection: &Connection,
     link: VoiceLink,
-    inputs: &Sender<Input>,
+    shared: &Shared,
     present: &mut bool,
     health: &impl Fn(Result<(), Trouble>),
 ) -> LinkFailure {
@@ -285,7 +293,7 @@ fn listen(
                 lost(link, LinkFailure::Disconnected)
             }
         };
-        if inputs.send(input).is_err() {
+        if !shared.report(input) {
             return LinkFailure::Disconnected;
         }
     }
@@ -386,6 +394,16 @@ impl Door {
     }
 }
 
+fn send(
+    stream: &TcpStream,
+    link: &Mutex<HostLink>,
+    encrypt: impl FnOnce(&mut HostLink) -> Result<[u8; FRAME], Error>,
+) -> Result<(), Error> {
+    let mut link = lock(link);
+    let frame = encrypt(&mut link)?;
+    (&*stream).write_all(&frame).map_err(|_| Error::Link)
+}
+
 struct Turn {
     capture: Capture,
     cancel: Arc<Cancel>,
@@ -411,7 +429,7 @@ fn host<S: Transcriber + Send, J: Judge + Send>(
         while open.load(Ordering::Acquire) {
             let presence = match service.engines.get() {
                 Some(Ok(engines)) if !playing.load(Ordering::Acquire) => {
-                    Some(engines.start().map(drop))
+                    Some(take_over(engines).map(drop))
                 }
                 Some(Ok(_)) => Some(Ok(())),
                 Some(Err(error)) => Some(Err(*error)),
@@ -419,10 +437,7 @@ fn host<S: Transcriber + Send, J: Judge + Send>(
             };
             if let Some(presence) = presence {
                 let fingerprint = presence.map(|()| service.game.fingerprint());
-                let sent = lock(&link)
-                    .presence(fingerprint)
-                    .and_then(|frame| (&*stream).write_all(&frame).map_err(|_| Error::Link));
-                if sent.is_err() {
+                if send(stream, &link, |link| link.presence(fingerprint)).is_err() {
                     break;
                 }
             }
@@ -476,17 +491,20 @@ fn decide_turns<S: Transcriber, J: Judge>(
                 }
                 Err(error) => {
                     deciding.store(false, Ordering::Release);
-                    let frame = lock(link).presence(Err(error))?;
-                    (&*stream).write_all(&frame).map_err(|_| Error::Link)?;
+                    send(stream, link, |link| link.presence(Err(error)))?;
                     continue;
                 }
             }
         }
         let game = game.as_mut().ok_or(Error::Engine)?;
-        let decision = decide(game, &service.game, &mut turn);
+        let decision = decide(game, &service.game, &mut turn).map_err(|error| match error {
+            Error::Engine => Error::Malformed,
+            error => error,
+        });
         deciding.store(false, Ordering::Release);
-        let frame = lock(link).reply(turn.capture.action, decision)?;
-        (&*stream).write_all(&frame).map_err(|_| Error::Link)?;
+        send(stream, link, |link| {
+            link.reply(turn.capture.action, decision)
+        })?;
     }
     Ok(())
 }
