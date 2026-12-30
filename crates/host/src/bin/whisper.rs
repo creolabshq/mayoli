@@ -1,7 +1,6 @@
 mod common;
 
 use mayoli_host::{Error, MAX_SAMPLES, MAX_TEXT, Model};
-use std::io::Write;
 use std::process::ExitCode;
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext,
@@ -75,7 +74,7 @@ fn transcribe() -> Result<(), Error> {
             .segments_from_samples(settings, &pcm)
             .map_err(|_| Error::Engine)?;
         let Some(first) = segments.next() else {
-            return std::io::stdout().write_all(&[1]).map_err(|_| Error::Engine);
+            return common::output(&[1]);
         };
         let last = segments.last().unwrap_or(first);
         let start = (first.start * 160.0) as usize;
@@ -105,18 +104,19 @@ fn transcribe() -> Result<(), Error> {
                 continue;
             }
             let piece = token.to_bytes().map_err(|_| Error::Engine)?;
-            if piece.first().is_some_and(u8::is_ascii_whitespace) {
-                word_probability = 1.0;
+            if let Ok(text) = std::str::from_utf8(piece) {
+                if text.starts_with(char::is_whitespace) {
+                    word_probability = 1.0;
+                }
+                if !text.chars().any(char::is_alphanumeric) {
+                    continue;
+                }
             }
-            if !piece.iter().all(u8::is_ascii_punctuation) {
-                word_probability *= token.token_probability();
-                uncertain |= word_probability < 0.25;
-            }
+            word_probability *= token.token_probability();
+            uncertain |= word_probability < 0.25;
         }
     }
     uncertain |= output.is_empty();
     output.push(u8::from(uncertain));
-    std::io::stdout()
-        .write_all(&output)
-        .map_err(|_| Error::Engine)
+    common::output(&output)
 }

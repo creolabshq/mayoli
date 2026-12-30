@@ -1,5 +1,5 @@
 use super::*;
-use mayoli_core::{Effect, RequestAttempt};
+use mayoli_core::RequestAttempt;
 use mayoli_host::link::{HostLink, PublicKey, Route, StaticSecret, TargetLink};
 
 pub(super) fn connect() -> (HostLink, TargetLink) {

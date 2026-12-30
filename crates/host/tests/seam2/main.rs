@@ -26,7 +26,7 @@ fn a_truncated_or_modified_model_never_reaches_an_engine() {
 #[path = "../../../core/tests/support/mod.rs"]
 pub mod support;
 
-use mayoli_core::{Event, HostTurnRequest, Verdict};
+use mayoli_core::{ASK_REPEAT_UNCLEAR, Effect, Event, HostTurnRequest, Verdict};
 use mayoli_host::{Cancel, Input, Judge, Module, Transcriber, Transcript};
 use support::SimulatedTarget;
 
@@ -84,6 +84,84 @@ fn the_model_alone_decides_and_the_core_alone_scores() {
     assert_eq!(report.effects, 0);
     assert_eq!((report.transcription, report.missing), (0, 0));
     assert_eq!(target.snapshot().score, 1);
+}
+
+#[test]
+fn incomplete_speech_cannot_score_or_request_confirmation() {
+    struct Heard {
+        uncertain: bool,
+    }
+
+    impl Transcriber for Heard {
+        fn french(&mut self, _: &[i16], _: &Cancel) -> Result<Transcript, Error> {
+            Ok(Transcript {
+                words: String::from("chaton").into(),
+                uncertain: self.uncertain,
+            })
+        }
+    }
+
+    for (uncertain, input) in [
+        (
+            false,
+            Input::Audio {
+                samples: &mut [1; 16],
+                clipped: true,
+            },
+        ),
+        (true, Input::audio(&mut [1; 16])),
+        (false, Input::text(&mut "  ".to_owned())),
+    ] {
+        let host = Host::new(Heard { uncertain }, Choose(Ok(0)));
+        let (mut target, request) = question();
+        let proposal = host
+            .start()
+            .unwrap()
+            .turn(
+                request,
+                &Module::quiz(request.context).unwrap(),
+                input,
+                &Cancel::default(),
+            )
+            .unwrap();
+        target.step(Event::HostProposal(proposal));
+        let state = target.snapshot();
+        assert_eq!(
+            (state.score, state.attempts_used, state.hints_used),
+            (0, 0, 0)
+        );
+        assert_eq!(state.current_question, request.context.current_question);
+        assert!(!state.awaiting_confirmation);
+        assert_eq!(proposal.verdict, Verdict::AskRepeatUnclear);
+    }
+}
+
+#[test]
+fn an_unsafe_repeat_is_not_a_fallback_for_empty_speech() {
+    let (_, request) = question();
+    let mut module = Module::new("A = répéter".into(), "test".into());
+    module
+        .add(
+            'A',
+            Verdict::AskRepeatUnclear,
+            &[
+                Effect::Speak {
+                    reply: ASK_REPEAT_UNCLEAR,
+                },
+                Effect::AdvanceQuestion,
+            ],
+        )
+        .unwrap();
+    let host = Host::new(NoSpeech, Choose(Ok(0)));
+    assert_eq!(
+        host.start().unwrap().turn(
+            request,
+            &module,
+            Input::text(&mut String::new()),
+            &Cancel::default()
+        ),
+        Err(Error::InvalidInput)
+    );
 }
 
 #[test]

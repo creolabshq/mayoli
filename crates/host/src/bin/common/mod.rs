@@ -29,15 +29,29 @@ pub fn model(name: &str, expected: Model) -> Result<Verified, Error> {
     Ok(Verified { _file: file, path })
 }
 
+#[cfg(unix)]
+fn pipe(stream: impl std::os::fd::AsFd) -> std::io::Result<File> {
+    stream.as_fd().try_clone_to_owned().map(File::from)
+}
+
+#[cfg(windows)]
+fn pipe(stream: impl std::os::windows::io::AsHandle) -> std::io::Result<File> {
+    stream.as_handle().try_clone_to_owned().map(File::from)
+}
+
+pub fn output(bytes: &[u8]) -> Result<(), Error> {
+    pipe(std::io::stdout())
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|_| Error::Engine)
+}
+
 pub fn input(max: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut data = Zeroizing::new(Vec::new());
     data.try_reserve_exact(max + 1)
         .map_err(|_| Error::OutOfMemory)?;
-    std::io::stdout()
-        .write_all(&[0])
-        .and_then(|_| std::io::stdout().flush())
-        .map_err(|_| Error::Engine)?;
-    std::io::stdin()
+    let input = pipe(std::io::stdin()).map_err(|_| Error::Engine)?;
+    output(&[0])?;
+    input
         .take((max + 1) as u64)
         .read_to_end(&mut data)
         .map_err(|_| Error::Engine)?;
@@ -55,6 +69,8 @@ pub fn finish(result: Result<(), Error>) -> ExitCode {
         Err(Error::InvalidInput) => 3,
         Err(_) => 4,
     };
-    drop(std::io::stdout().write_all(&[code]));
+    if output(&[code]).is_err() {
+        return ExitCode::from(4);
+    }
     ExitCode::from(code)
 }

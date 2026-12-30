@@ -9,6 +9,8 @@ Use one `Host` per service. Load both engines before reporting readiness. Hold t
 3. Call `HostLink::receive` and construct `Module::quiz(capture.request.context)` or supply the active module's written rules, data and ordered choices (#51). Pass the request and `capture.input()` to `Game::turn`. Each choice binds a single letter to a core verdict and an effect batch. The transcriber has no access to the expected answer. Whisper flags likely silence and low confidence across the pieces of a word. The confidence thresholds are provisional pending device measurements.
 4. Send the fixed 80-byte `HostLink::reply` to `TargetLink::result`. Deliver its event to the core for validation. A malformed choice uses the core's retry mechanism. Handle other errors locally and signal loss of service to the target. No transcript or confidence field exists in the reply.
 
+For clipped, uncertain or blank input, the judge can only request a repeat. The module must offer `AskRepeatUnclear` with `Speak { reply: ASK_REPEAT_UNCLEAR }` alone or followed by `SetAwaitingConfirmation(true)`. Otherwise the host returns `Error::InvalidInput`. Only the spoken repeat is sent for incomplete input. A clear candidate such as “château” on the cat question can start a confirmation.
+
 Use a fresh `Cancel` per turn. On interruption, call `interrupt` from the supervising thread, close any blocked transport and discard pending replies. Never log inputs, outputs or engine diagnostics. Mutable inputs and owned exchange buffers are wiped on return, including errors.
 
 ## Desktop engines and tests

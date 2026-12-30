@@ -1,6 +1,5 @@
 mod common;
 
-use std::io::Write;
 use std::num::NonZeroU32;
 use std::process::ExitCode;
 
@@ -113,7 +112,5 @@ fn classify() -> Result<(), Error> {
         best.ok_or(Error::Engine)
     });
     ctx.clear_kv_cache();
-    std::io::stdout()
-        .write_all(&[choice?])
-        .map_err(|_| Error::Engine)
+    common::output(&[choice?])
 }

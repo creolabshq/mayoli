@@ -1,5 +1,5 @@
 use super::*;
-use mayoli_core::{ASK_BABY_NAME, ASK_REPEAT_UNCLEAR, ASK_WHICH_NAME, Effect};
+use mayoli_core::{ASK_BABY_NAME, ASK_WHICH_NAME};
 use mayoli_host::native::{Luth, Whisper};
 use std::cell::Cell;
 use std::path::Path;
@@ -28,6 +28,7 @@ fn quiz_fr() {
         ("Un chaton… non, un chiot", WrongAnswer, None),
         ("Pas un chaton", AskClarification, Some(ASK_WHICH_NAME)),
         ("Pas de chaton.", AskClarification, Some(ASK_WHICH_NAME)),
+        ("Un cha...", AskClarification, Some(ASK_WHICH_NAME)),
         (
             "Un chiot ou un chaton",
             AskClarification,
@@ -354,4 +355,43 @@ fn a_cut_off_answer_is_not_scored_even_if_the_words_match() {
     target.step(Event::HostProposal(proposal));
     assert_eq!(target.snapshot().attempts_used, 0);
     assert_eq!(target.snapshot().score, 0);
+    assert!(!target.snapshot().awaiting_confirmation);
+    target.settle_adapter();
+    let next = capture(&mut target);
+    let first_clear_answer = game
+        .turn(
+            next,
+            &Module::quiz(next.context).unwrap(),
+            Input::text(&mut "Un château".to_owned()),
+            &Cancel::default(),
+        )
+        .unwrap();
+    target.step(Event::HostProposal(first_clear_answer));
+    assert_eq!(first_clear_answer.verdict, Verdict::AskRepeatUnclear);
+    assert!(target.snapshot().awaiting_confirmation);
+    assert_eq!(target.snapshot().attempts_used, 0);
+}
+
+#[test]
+fn a_castle_is_an_unambiguous_wrong_answer_for_cow_and_horse() {
+    let host = Host::new(NoSpeech, judge());
+    let mut game = host.start().unwrap();
+    let (_, mut request) = question();
+    for id in [mayoli_core::QUESTION_COW, mayoli_core::QUESTION_HORSE] {
+        request.context.current_question = Some(id);
+        let proposal = game
+            .turn(
+                request,
+                &Module::quiz(request.context).unwrap(),
+                Input::text(&mut "Un château".to_owned()),
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(proposal.verdict, Verdict::WrongAnswer);
+        assert!(
+            proposal
+                .effects
+                .contains(&Effect::ConsumeAttempt { count: 1 })
+        );
+    }
 }

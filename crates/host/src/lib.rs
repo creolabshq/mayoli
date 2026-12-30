@@ -188,11 +188,7 @@ impl<S: Transcriber, J: Judge> Game<'_, S, J> {
         if words.len() > MAX_TEXT {
             return Err(Error::InvalidInput);
         }
-        let (prompt, choices) =
-            module.instructions(request, uncertain || words.trim().is_empty())?;
-        let index = judge.choose(&prompt, words, choices, cancel)?;
-        cancel.check()?;
-        let (verdict, effects) = module.decide(index)?;
+        let (verdict, effects) = module.decide(request, judge, words, uncertain, cancel)?;
         Ok(HostProposal {
             listen_id: request.listen_id,
             attempt: request.attempt,
