@@ -1,10 +1,26 @@
 # K151 · retour au firmware officiel avant le premier essai
 
-**Aucune écriture autorisée par cette fiche.** La lecture hors carte a été répétée sur
-des données fictives. La sauvegarde et le retour sur robot restent à qualifier.
+**Aucune écriture autorisée par cette fiche.** La sauvegarde a été contrôlée en
+lecture seule sur un K151. Le retour physique au firmware officiel reste à qualifier.
 Consigner chaque preuve sur le banc. Arrêter au premier écart ou champ inconnu.
 Conserver les images, empreintes et identifiants dans un volume privé chiffré hors
 du dépôt et des journaux partagés. Une copie contient potentiellement les accès Wi-Fi.
+
+## Résultats du premier contrôle en lecture seule
+
+Les deux images de 16 Mio étaient identiques octet par octet. La relecture
+indépendante des 16 Kio de NVS a confirmé les deux zéros enregistrés. Leur
+cohérence numérique ne prouve pas le centrage mécanique.
+
+Le chargeur, `ota_0` et le conteneur de ressources correspondaient au paquet
+M5Stack 1.6.0. L’image `ota_1` correspondait à la 1.6.2. Les données OTA
+désignaient `ota_1`. Confirmer dans le journal de démarrage l’image
+effectivement chargée. Réinstaller le paquet 1.6.2 complet changerait aussi
+le chargeur et les ressources. Garder la copie intégrale propre au robot.
+
+Le contrôle du port dans M5Burner et le relevé de révision ont été reportés
+pour cette seule lecture. Ils restent nécessaires avant toute écriture, avec
+la copie sur un second support et les autres contrôles ci-dessous.
 
 ## Préparer le retour sans écrire
 
@@ -19,8 +35,9 @@ du dépôt et des journaux partagés. Une copie contient potentiellement les acc
 2. Suivre la [notice M5Stack](https://docs.m5stack.com/en/StackChan/#restore-factory-firmware).
    Dans M5Burner, rechercher **StackChan**, cocher **Only Official** et télécharger
    l’image adaptée. Consigner version et empreinte. Vérifier sa disponibilité hors
-   ligne et la détection du bon port, puis quitter **avant Burn**. Privilégier
-   le câble USB-C de données de la base. Pour le mode téléchargement, maintenir
+   ligne et la détection du bon port, puis quitter **avant Burn**. Si le système
+   refuse l’application, garder ses protections actives et suspendre le flash.
+   Privilégier le câble USB-C de données de la base. Pour le mode téléchargement, maintenir
    RST trois secondes et relâcher au voyant vert. Ne pas dissocier le compte.
 3. Dans un nouveau répertoire privé vide, avec ESP-IDF **v6.1.1** (`IDF_PATH`)
    et esptool **5**, revérifier le port en mode téléchargement et définir
@@ -34,11 +51,22 @@ du dépôt et des journaux partagés. Une copie contient potentiellement les acc
 ```bash
 set -euo pipefail
 umask 077
-robot=(esptool --chip esp32s3 --port "${PORT:?}" --after no-reset)
-"${robot[@]}" get-security-info
-"${robot[@]}" flash-id
-"${robot[@]}" read-mac
+robot=(esptool --chip esp32s3 --port "${PORT:?}" --before no-reset --after no-reset --no-stub --connect-attempts 1)
+"${robot[@]}" get-security-info > protections.txt 2>&1
 ```
+
+Inspecter le rapport en privé avant de continuer. Les
+[options de connexion](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/esptool/advanced-options.html)
+gardent le chargeur ROM actif sans charger de programme en RAM. La lecture
+prend plusieurs minutes. Si la synchronisation échoue, arrêter.
+
+```bash
+"${robot[@]}" flash-id > flash.txt 2>&1
+"${robot[@]}" read-mac > identite.txt 2>&1
+```
+
+Vérifier localement les 16 Mio et l’identité du robot réservé. Les sorties
+d’esptool peuvent afficher l’adresse MAC même pendant la lecture de la flash.
 
 ## Deux copies indépendantes et les deux zéros
 
@@ -47,8 +75,8 @@ deux fois. Aucun redémarrage du firmware entre les lectures. Ne jamais réutili
 un répertoire de sauvegarde existant.
 
 ```bash
-"${robot[@]}" read-flash 0 0x1000000 original.bin
-"${robot[@]}" read-flash 0 0x1000000 second.bin
+"${robot[@]}" read-flash 0 0x1000000 original.bin > lecture-1.txt 2>&1
+"${robot[@]}" read-flash 0 0x1000000 second.bin > lecture-2.txt 2>&1
 test "$(wc -c < original.bin)" -eq 16777216
 cmp original.bin second.bin
 dd if=original.bin of=table.bin bs=4096 skip=8 count=1
@@ -59,16 +87,25 @@ cat table.csv
 Comparer **la table lue** à la [table M5Stack de référence](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/partitions.csv).
 La suite suppose exactement cette disposition, notamment `nvs` à 0x9000 sur
 0x4000 octets, `otadata` à 0xd000, deux applications de 0x4f0000 à 0x20000
-et 0x510000 et `assets` de 4 Mio à 0xa00000, de sous-type `spiffs`. Vérifier le journal de
-démarrage officiel et l’adresse chargée pour identifier le slot actif. Ne pas
-supposer `ota_0` actif ni compter sur un rollback automatique.
+et 0x510000 et `assets` de 4 Mio à 0xa00000, de sous-type `spiffs`.
+Rester en mode téléchargement jusqu’à la fin de la relecture NVS.
 
 ```bash
 dd if=original.bin of=nvs.bin bs=4096 skip=9 count=4
-"${robot[@]}" read-flash 0x9000 0x4000 nvs-readback.bin
+"${robot[@]}" read-flash 0x9000 0x4000 nvs-readback.bin > lecture-nvs.txt 2>&1
 cmp nvs.bin nvs-readback.bin
 tool="$IDF_PATH/components/nvs_flash/nvs_partition_tool/nvs_tool.py"
-python "$tool" -i -d none nvs.bin
+python "$tool" -i -d none nvs.bin > integrite.txt 2>&1
+```
+
+Inspecter le rapport d’intégrité en privé. Refuser toute anomalie, y compris
+une erreur de CRC, même si le programme renvoie zéro. Sur la première copie,
+trois avertissements `Found unused namespace` désignaient des espaces déclarés
+sans clé active. Leurs identifiants étaient distincts, leurs CRC valides et
+aucun ne concernait `servo`. [ESP-IDF peut créer un espace dès son ouverture](https://github.com/espressif/esp-idf/blob/v6.1.1/components/nvs_flash/src/nvs_storage.cpp#L610-L656).
+Vérifier chaque avertissement sur la copie du robot concerné.
+
+```bash
 python "$tool" -f json -d minimal nvs.bin | python -c '
 import json, sys
 values = {}
@@ -82,15 +119,15 @@ if len(values) != 2:
     sys.exit("Calibration incomplète")
 print(json.dumps(values, sort_keys=True))
 ' > servo.json
-shasum -a 256 original.bin second.bin table.bin table.csv nvs.bin servo.json > SHA256SUMS
+shasum -a 256 original.bin second.bin table.bin table.csv nvs.bin nvs-readback.bin servo.json > SHA256SUMS
 shasum -a 256 -c SHA256SUMS
 ```
 
-Inspecter le rapport d’intégrité, y compris les CRC. Refuser toute anomalie,
-même si le programme renvoie zéro. Comparer les deux valeurs signées à celles
-du robot d’origine. Les [clés du constructeur](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/main/hal/hal_servo.cpp#L331-L353)
+Comparer les deux valeurs signées à celles du robot d’origine.
+Les [clés du constructeur](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/main/hal/hal_servo.cpp#L331-L353)
 sont propres au robot. Une valeur par défaut ne prouve aucune calibration.
-Vérifier une deuxième copie sur un autre support avec `shasum -a 256 -c SHA256SUMS`.
+Vérifier une deuxième copie sur un autre support privé chiffré avec
+`shasum -a 256 -c SHA256SUMS`.
 
 ## Identifier les ressources d’usine sur la copie
 
@@ -121,6 +158,11 @@ Les octets hors du conteneur restent réservés au constructeur.
 
 ## Décider et contrôler le retour
 
+- Identifier le slot actif par l’adresse chargée dans le journal du démarrage
+  officiel. Ne pas supposer `ota_0` actif ni compter sur un rollback automatique.
+  Si un démarrage sous surveillance a été nécessaire après la sauvegarde,
+  revérifier la flash avant tout essai. Conserver la sauvegarde initiale et
+  refaire les lectures dans un nouveau dossier si le contenu a changé.
 - Avant d’autoriser le premier essai, faire relire le dossier de preuves et
   répéter le plan de retour hors ligne. Vérifier le bon port, l’accès au
   chargeur ROM, les deux images lisibles, le slot actif, la calibration et

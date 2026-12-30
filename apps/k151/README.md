@@ -1,8 +1,9 @@
 # Banc StackChan K151
 
 **Avant toute écriture, suivre [la procédure de retour et de sauvegarde](RECOVERY.md).**
-Aucun K151 n’a été flashé pour ce travail. La calibration, le retour constructeur,
-les mesures sur carte et les essais de lisibilité restent à réaliser.
+Sur un premier K151, les deux lectures de la flash et les deux zéros des servos
+ont été vérifiés. Aucun flash de Mayoli, essai mécanique ou retour constructeur
+n’a encore été réalisé. Les mesures en fonctionnement et la lisibilité restent à vérifier.
 
 Le banc de [#56](https://github.com/creolabshq/mayoli/issues/56) fait jouer un
 scénario court au vrai `mayoli-core` sans hôte connecté. Le cœur choisit les
@@ -55,7 +56,7 @@ cd apps/k151/firmware
 cargo +esp build --release --locked
 cargo +esp clippy --release --locked --all-targets -- -D warnings
 dir=target/xtensa-esp32s3-espidf/release
-esptool --chip esp32s3 elf2image --flash-size 16MB --flash-mode qio --flash-freq 80m \
+esptool --chip esp32s3 elf2image --flash-size 16MB --flash-mode dio --flash-freq 80m \
     -o "$dir/mayoli.bin" "$dir/mayoli-k151-firmware"
 esptool --chip esp32s3 image-info "$dir/mayoli.bin"
 test "$(wc -c < "$dir/mayoli.bin")" -le $((0x4f0000))
@@ -76,8 +77,12 @@ CMake limite les deux en-têtes correctifs de `board/` à ces fichiers.
 Réexaminer ces corrections à la prochaine mise à jour du BSP.
 
 `mayoli.bin` contient uniquement l’application. Le contrôle de taille utilise
-un slot M5Stack de référence de 5 056 Kio. Vérifier la table **lue sur le robot**
-et les paramètres du chargeur avant de décider si l’image est compatible.
+un slot M5Stack de référence de 5 056 Kio. Pour ce profil QIO,
+[ESP-IDF génère un en-tête DIO](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esptool_py/Kconfig.projbuild#L76-L89).
+Conserver `CONFIG_ESPTOOLPY_FLASHMODE_QIO=y` dans le SDK. Vérifier avec
+`image-info` que le mode, la capacité et la fréquence de l’en-tête correspondent
+au chargeur et aux applications sauvegardées. Comparer la taille arrondie au
+secteur à celle du slot dans la table **lue sur le robot**. Arrêter en cas d’écart.
 Ne pas installer le chargeur ou la table générés par ESP-IDF.
 
 ## Ce que mesure le build
@@ -184,6 +189,12 @@ invalide la série pour le calcul des budgets et l’autorisation des moteurs.
   avant tout redémarrage et demander un nouvel accord avant un nouvel essai.
 
 ## Relevés à publier
+
+Sur la copie du premier K151, le pilote de stockage exécuté sur hôte reconnaît
+un conteneur constructeur de **2 298 029 octets**. Les **1 896 275 octets**
+hors conteneur restent réservés. La partition `assets` offre donc **0 octet**
+aux jeux dans cette configuration. L’autre slot OTA contient une application
+constructeur. Relever les mêmes compteurs sur carte.
 
 Conserver la révision de carte, le commit, la source d’alimentation et le mode.
 Répéter les essais sur batterie. Publier les pires valeurs en octets, sans
