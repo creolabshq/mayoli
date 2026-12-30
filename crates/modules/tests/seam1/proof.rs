@@ -1,9 +1,12 @@
-use mayoli_core::{Action, Event, MicState, ReplyId, SpokenPrompt, StepOutput};
-use mayoli_modules::{Answer, Error, Game, Limits, Package, Slot};
+use mayoli_core::{Event, MicState, ReplyId, SpokenPrompt, StepOutput};
+use mayoli_modules::{Answer, Error, Game, Package, Slot};
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::Path};
 
-use super::{ADULT, Result, connected_slot, settle, voice::LAN};
+use super::{
+    Result,
+    support::{ADULT, capture, echo_slot, settle},
+};
 
 fn binaries() -> std::io::Result<[[u8; 32]; 2]> {
     let runner = env::current_exe()?;
@@ -19,13 +22,7 @@ fn same_binaries_and_sounds_new_rules() -> Result {
     let before = binaries()?;
     let a = fs::read("tests/echo/a.mayoli")?;
     let b = fs::read("tests/echo/b.mayoli")?;
-    let mut slot = connected_slot(
-        "echo",
-        Limits {
-            file: 400_000,
-            storage: 800_000,
-        },
-    )?;
+    let mut slot = echo_slot()?;
     slot.install(ADULT, &a, |_, _| Ok(()))?;
     let old = slot.active().ok_or(Error::Launch)?;
     let new = Package::verify(&b)?;
@@ -87,29 +84,7 @@ fn wake(slot: &mut Slot<'_>) -> std::result::Result<Option<u16>, Error> {
 }
 
 fn say(slot: &mut Slot<'_>, word: &str) -> std::result::Result<Option<u16>, Error> {
-    let listen_id = slot.snapshot().active_listen_id.ok_or(Error::Launch)?;
-    let closing = slot
-        .handle(Event::SpeechCaptured { listen_id })
-        .ok_or(Error::Launch)?;
-    assert_eq!(
-        closing.actions.get(0),
-        Some(&Action::CloseMic {
-            listen_id: Some(listen_id)
-        })
-    );
-    let captured = slot.mic_closed(listen_id).ok_or(Error::Shutdown)?;
-    assert!(slot.mic_closed(listen_id).is_none());
-    let request = captured
-        .actions
-        .iter()
-        .find_map(|a| match a {
-            Action::RequestHostTurn(r) => Some(*r),
-            _ => None,
-        })
-        .ok_or(Error::Launch)?;
-    assert_eq!(request.context.dialogue_turn, slot.snapshot().dialogue_turn);
-    assert_eq!(request.destination, LAN);
-    settle(slot, captured)?;
+    let request = capture(slot)?;
     let Game::Dialogue { words, .. } = &slot.active().ok_or(Error::Launch)?.manifest().game else {
         return Err(Error::Manifest);
     };
@@ -119,7 +94,12 @@ fn say(slot: &mut Slot<'_>, word: &str) -> std::result::Result<Option<u16>, Erro
         .position(|w| w == word)
         .ok_or(Error::Manifest)?;
     let output = slot
-        .answer(LAN, listen_id, request.attempt, Answer::Word(choice as u8))
+        .answer(
+            request.destination,
+            request.listen_id,
+            request.attempt,
+            Answer::Word(choice as u8),
+        )
         .ok_or(Error::Launch)?;
     play(slot, output)
 }

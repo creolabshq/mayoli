@@ -175,6 +175,13 @@ pub enum Command {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DialogueAnswer {
+    Word(u8),
+    Unclear,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Verdict {
     AcceptPlay,
     DeclinePlay,
@@ -186,6 +193,7 @@ pub enum Verdict {
     AcceptReplay,
     DeclineReplay,
     Command(Command),
+    Dialogue(DialogueAnswer),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -304,6 +312,11 @@ pub enum Event {
     },
     HostProposal(HostProposal),
     HostMalformed {
+        source: VoiceLink,
+        listen_id: ListenId,
+        attempt: RequestAttempt,
+    },
+    HostOutOfMemory {
         source: VoiceLink,
         listen_id: ListenId,
         attempt: RequestAttempt,

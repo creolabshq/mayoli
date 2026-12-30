@@ -6,8 +6,8 @@ use crate::collections::FixedList;
 use crate::ids::{ActionId, ActionIdGenerator, ListenId, ListenIdGenerator, QuestionId, ReplyId};
 use crate::protocol::{
     Action, ActionFailure, BatchRejection, CriticalIncident, Event, HostProposal, HostTurnRequest,
-    ListenMode, ListeningIndicator, MicState, PhaseKind, RequestAttempt, StartError, StepNotice,
-    StepOutput, TargetCapabilities, TurnContext, TurnStageKind,
+    LinkFailure, ListenMode, ListeningIndicator, MicState, PhaseKind, RequestAttempt, StartError,
+    StepNotice, StepOutput, TargetCapabilities, TurnContext, TurnStageKind,
 };
 use crate::quiz::{DrawStrategy, MAX_QUESTIONS, QuizConfig, draw_questions, question_bit};
 use crate::replies::{
@@ -390,6 +390,14 @@ impl Core {
                 listen_id,
                 attempt,
             } => self.on_host_malformed(source, listen_id, attempt),
+            Event::HostOutOfMemory {
+                source,
+                listen_id,
+                attempt,
+            } => match self.check_host_envelope(listen_id, attempt) {
+                Ok(_) => self.on_link_lost(source, LinkFailure::HostOutOfMemory),
+                Err(notice) => StepOutput::with_notice(notice),
+            },
             Event::HostTimeout { listen_id, attempt } => self.on_host_timeout(listen_id, attempt),
         }
     }

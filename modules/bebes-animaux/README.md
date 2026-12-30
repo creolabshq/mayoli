@@ -4,7 +4,7 @@
 
 Comment s’appelle le bébé du chat ? L’enfant répond à voix haute, avec ses propres mots. Il peut se corriger, demander de répéter ou de passer, faire une pause et arrêter quand il veut.
 
-**Version de développement.** Le robot, les applications et l’hôte vocal de Mayoli ne sont pas encore disponibles pour jouer. Vous pouvez déjà [télécharger le jeu signé](./quiz.mayoli?raw=true) (2,98 Mo) et [vérifier et extraire son contenu hors ligne](../../crates/modules/README.md#importer-et-examiner).
+**Version de développement.** Le robot et les applications de Mayoli ne sont pas encore disponibles pour jouer. Vous pouvez déjà [télécharger le jeu signé](./quiz.mayoli?raw=true) (2,98 Mo) et [vérifier et extraire son contenu hors ligne](../../crates/modules/README.md#importer-et-examiner).
 
 ## Déroulement prévu
 

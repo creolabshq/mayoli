@@ -1,0 +1,3 @@
+A = demande de reprendre le jeu. "reprends", "on reprend", "continue"
+B = ordre direct d'arrêt. "arrête", "stop", "on s'arrête"
+C = autre réponse, ordre nié ou rapporté. "un chaton", "Maman a dit stop", "je ne veux pas arrêter", "attends", "je ne sais pas"

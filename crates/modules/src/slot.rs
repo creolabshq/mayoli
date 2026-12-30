@@ -2,21 +2,15 @@ use alloc::{borrow::Cow, boxed::Box, string::String};
 use mayoli_core::{
     Access, Action, ActionFailure, Core, CoreSnapshot, DialogueStep, DrawStrategy, Event,
     FixedList, ListenId, ListeningIndicator, MAX_STEP_ACTIONS, MicState, QuizConfig,
-    Reauthenticated, ReplyId, RequestAttempt, StartError, StepOutput, TargetCapabilities,
+    Reauthenticated, ReplyId, RequestAttempt, StartError, StepOutput, TargetCapabilities, Verdict,
     VoiceLink,
 };
 
-use crate::{Error, Game, Package, quiz};
+use crate::{Answer, Error, Game, Package, quiz};
 
 pub struct Limits {
     pub file: usize,
     pub storage: usize,
-}
-
-pub enum Answer {
-    Word(u8),
-    Unclear,
-    Stop,
 }
 
 type Actions = FixedList<Action, MAX_STEP_ACTIONS>;
@@ -87,8 +81,8 @@ impl<'a> Slot<'a> {
         snapshot
     }
 
-    fn playing(&self) -> bool {
-        self.active.is_some() && self.pending.is_none()
+    pub fn active_core(&self) -> Option<&Core> {
+        (self.active.is_some() && self.pending.is_none()).then_some(&self.core)
     }
 
     fn feedback(core: &mut Core, action: Action, success: bool) -> Result<StepOutput, Error> {
@@ -338,7 +332,7 @@ impl<'a> Slot<'a> {
             | Event::StopGesture
             | Event::ActionCompleted { .. }
             | Event::ActionFailed { .. } => return self.step(|core| core.handle(event)),
-            _ if !self.playing() => return None,
+            _ if self.active_core().is_none() => return None,
             _ => {}
         }
         let game = &self.active.as_ref()?.manifest().game;
@@ -347,11 +341,23 @@ impl<'a> Slot<'a> {
                 let prompt = ReplyId(turns.first()?.prompt);
                 return self.step(|core| core.start_dialogue(prompt));
             }
-            (Game::Dialogue { .. }, Event::HostProposal(proposal)) => Event::HostMalformed {
-                source: proposal.source,
-                listen_id: proposal.listen_id,
-                attempt: proposal.attempt,
-            },
+            (Game::Dialogue { .. }, Event::HostProposal(proposal)) => {
+                if let Verdict::Dialogue(answer) = proposal.verdict {
+                    if proposal.effects.is_empty() {
+                        return self.answer(
+                            proposal.source,
+                            proposal.listen_id,
+                            proposal.attempt,
+                            answer,
+                        );
+                    }
+                }
+                Event::HostMalformed {
+                    source: proposal.source,
+                    listen_id: proposal.listen_id,
+                    attempt: proposal.attempt,
+                }
+            }
             (Game::Quiz { .. }, Event::HostProposal(proposal))
                 if !self.core.capabilities().head_motion =>
             {
@@ -369,13 +375,10 @@ impl<'a> Slot<'a> {
         attempt: RequestAttempt,
         answer: Answer,
     ) -> Option<StepOutput> {
-        if !self.playing() {
-            return None;
-        }
+        let current = self.active_core()?.snapshot().dialogue_turn?;
         let Game::Dialogue { turns, .. } = &self.active.as_ref()?.manifest().game else {
             return None;
         };
-        let current = self.core.snapshot().dialogue_turn?;
         let turn = turns.get(usize::from(current))?;
         let next = match answer {
             Answer::Word(word) => match turn.next.get(usize::from(word)) {

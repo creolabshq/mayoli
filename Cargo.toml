@@ -1,15 +1,20 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/modules"]
+members = ["crates/core", "crates/host", "crates/modules"]
 
 [workspace.dependencies]
 mayoli-core = { path = "crates/core", default-features = false }
+mayoli-modules = { path = "crates/modules", default-features = false }
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["zeroize"] }
+llama-cpp-2 = { version = "=0.1.161", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10.9", default-features = false }
+snow = { version = "0.9.7", default-features = false, features = ["default-resolver"] }
 tempfile = { version = "3.27", default-features = false }
-zeroize = { version = "1.8", default-features = false }
+whisper-rs = { version = "=0.15.1", default-features = false }
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "getrandom", "zeroize"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [workspace.package]
 version = "0.1.0"
@@ -46,13 +51,22 @@ debug = false
 [profile.dev.package.ed25519-dalek]
 opt-level = 3
 
+[profile.dev.package.snow]
+opt-level = 3
+
 [profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
 opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
 
 [profile.dev.package.zeroize]
+opt-level = 3
+
+[profile.dev.package.x25519-dalek]
 opt-level = 3
 
 [profile.release]

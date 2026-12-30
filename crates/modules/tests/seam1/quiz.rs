@@ -1,14 +1,17 @@
 use ed25519_dalek::SigningKey;
 use mayoli_core::{
     Effect, EffectBatch, Event, HeadMotion, HostProposal, QUESTION_CAT, QUESTION_DOG,
-    QUESTION_HORSE, QuizConfig, RequestAttempt, SpokenPrompt, Verdict, WAKE_INVITATION,
-    confirm_correct, reply_text,
+    QUESTION_HORSE, QuizConfig, SpokenPrompt, Verdict, WAKE_INVITATION, confirm_correct,
+    reply_text,
 };
 use mayoli_modules::{Error, Game, Gesture, Limits, Package, Slot, pack};
 use serde_json::Value;
 use std::fs;
 
-use super::{ADULT, Result, connected_slot, dispatch, voice::LAN};
+use super::{
+    Result,
+    support::{ADULT, capture, connected_slot, dispatch},
+};
 
 #[test]
 fn quiz_accepts_any_catalog_order_but_requires_each_id_once() -> Result {
@@ -97,8 +100,7 @@ fn propose(
     verdict: Verdict,
     items: &[Effect],
 ) -> std::result::Result<Vec<SpokenPrompt>, Error> {
-    let listen_id = slot.snapshot().active_listen_id.ok_or(Error::Launch)?;
-    dispatch(slot, Event::SpeechCaptured { listen_id })?;
+    let request = capture(slot)?;
     let mut effects = EffectBatch::new();
     for &item in items {
         effects.push(item).map_err(|_| Error::Resources)?;
@@ -106,9 +108,9 @@ fn propose(
     dispatch(
         slot,
         Event::HostProposal(HostProposal {
-            source: LAN,
-            listen_id,
-            attempt: RequestAttempt::Initial,
+            source: request.destination,
+            listen_id: request.listen_id,
+            attempt: request.attempt,
             verdict,
             effects,
         }),

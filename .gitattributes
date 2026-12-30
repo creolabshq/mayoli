@@ -1,1 +1,2 @@
 *.mayoli binary
+crates/host/**/*.txt text eol=lf
