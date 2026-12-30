@@ -506,6 +506,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mayoli-k151"
+version = "0.1.0"
+dependencies = [
+ "mayoli-core",
+]
+
+[[package]]
 name = "mayoli-modules"
 version = "0.1.0"
 dependencies = [
