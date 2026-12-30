@@ -1,7 +1,7 @@
 import { fireEvent, screen } from "@testing-library/react-native";
 import { getDocumentAsync } from "expo-document-picker";
 import { renderRouter } from "expo-router/testing-library";
-import { Linking } from "react-native";
+import { Alert, Linking } from "react-native";
 
 import type { State } from "../src/native/core";
 import { colors } from "../src/theme";
@@ -107,6 +107,18 @@ test("a planned change waits, can stop the game, be cancelled or be tried again"
     { type: "apply", robot: robot.key, change: 4, stop: false },
     { type: "cancel", robot: robot.key, change: 4 },
   ]);
+
+  const plan = { type: "revoke", host: 2, network: "lan" } as const;
+  await publish(withRobot({ changes: [{ ...install, plan }] }, { playing: true }));
+  expect(screen.getByText("Application en cours…")).toBeOnTheScreen();
+  expect(screen.queryByRole("button", { name: "Arrêter et appliquer" })).toBeNull();
+});
+
+test("an adult gives the address of a robot that never answered", async () => {
+  await show(withRobot({ reach: "offline", status: null }), `/robot/${robot.key}`);
+  await type("Adresse de secours", "192.168.1.42");
+  await press("Enregistrer l’adresse");
+  expect(sent).toEqual([{ type: "setAddress", robot: robot.key, address: "192.168.1.42" }]);
 });
 
 test("a new device is named before the adult lets it in", async () => {
@@ -133,6 +145,11 @@ test("games come from the official folders or from a file on the phone", async (
   expect(openURL).toHaveBeenCalledWith("https://github.com/creolabshq/mayoli/tree/main/modules");
   await press("Importer un fichier");
   expect(sent).toEqual([{ type: "import", path: "/cache/Écho.mayoli" }]);
+
+  const alert = jest.spyOn(Alert, "alert").mockReturnValue();
+  jest.mocked(getDocumentAsync).mockRejectedValue(new Error("unavailable"));
+  await press("Importer un fichier");
+  expect(alert).toHaveBeenCalledWith("Import impossible", expect.stringMatching(/plus lisible/));
 });
 
 test("a recalled game shows the reason and its reference but no installation", async () => {
@@ -201,6 +218,7 @@ test("an easier or harder quiz never asks for more questions than it has", async
   const games = [{ ...sheet, settings }];
   await show(withRobot({}, { games }), `/robot/${robot.key}/quiz?game=${sheet.id}`);
   await fireEvent.press(screen.getByRole("radio", { name: "Difficile" }));
+  await publish(withRobot({}, { games: [{ ...sheet, settings: { ...settings, attempts: 3 } }] }));
   await fireEvent.press(screen.getByRole("radio", { name: "Oui, mais sans point ensuite" }));
   await press("Enregistrer");
   expect(sent).toEqual([
@@ -208,7 +226,13 @@ test("an easier or harder quiz never asks for more questions than it has", async
       type: "tune",
       robot: robot.key,
       game: sheet.id,
-      settings: { ...settings, difficulty: "hard", questions: 6, points_after_hint: 0 },
+      settings: {
+        ...settings,
+        attempts: 3,
+        difficulty: "hard",
+        questions: 6,
+        points_after_hint: 0,
+      },
     },
   ]);
 });

@@ -1,8 +1,11 @@
 use ed25519_dalek::SigningKey;
-use mayoli_core::{Action, Difficulty, Event, TurnStageKind};
+use mayoli_core::{
+    Action, Difficulty, Effect, EffectBatch, Event, HeadMotion, HostProposal, Reaction,
+    TurnStageKind, Verdict,
+};
 use mayoli_modules::quiz::{DIALOGUE_REPLIES, Settings};
 use mayoli_modules::{Hex, Package, Part, pack};
-use mayoli_setup::adult::{Change, Command, Offer, Plan, Reach};
+use mayoli_setup::adult::{Change, Command, Offer, Plan, Reach, RobotView};
 use mayoli_setup::robot::Robot;
 use mayoli_setup::{Network, Trouble};
 use serde_json::json;
@@ -10,7 +13,7 @@ use serde_json::json;
 use crate::Result;
 use crate::host::authorize;
 use crate::phone::{Home, Phone, QUIZ, home_wifi};
-use crate::support::{Bench, lock};
+use crate::support::{Bench, lock, settle};
 
 pub fn echo(version: u32, author: u8, computes: bool) -> Result<Vec<u8>> {
     let mut replies = vec![json!({"id": 30, "text": "Bonjour !"})];
@@ -517,5 +520,92 @@ fn an_adult_chooses_the_next_game_tunes_the_quiz_and_keeps_it_calm() -> Result {
     let status = phone.status(&home, |status| status.next.as_deref() == Some("echo"))?;
     assert!(status.calm);
     assert_eq!(phone.installed(&home, &game)?.settings, Some(settings));
+    Ok(())
+}
+
+fn withdrawal(robot: &RobotView) -> Option<&Change> {
+    let mut changes = robot.changes.iter();
+    changes.find(|change| matches!(change.plan, Plan::Revoke { .. }))
+}
+
+#[test]
+fn a_game_and_a_withdrawal_survive_a_robot_that_forgot_its_record() -> Result {
+    let (mut home, phone) = paired()?;
+    phone.ask(home_wifi(&home))?;
+    let link = authorize(&phone, &home, Network::Lan)?;
+    let (file, stranger) = (echo(1, 4, false)?, echo(2, 5, false)?);
+    import(&phone, &file)?;
+    import(&phone, &stranger)?;
+    lock(&home.flash).forgetful = true;
+    phone.ask(install(&home, &file)?)?;
+    phone.installed(&home, "echo")?;
+    phone.ask(Command::Revoke {
+        robot: home.key(),
+        host: link.host.0,
+        network: Network::Lan,
+    })?;
+    phone.robot(&home, |robot| {
+        withdrawal(robot).is_some_and(|change| change.trouble == Some(Trouble::Storage))
+    })?;
+    phone.status(&home, |status| !status.routes.lan)?;
+
+    home.restart()?;
+    lock(&home.flash).forgetful = false;
+    phone.robot(&home, |robot| withdrawal(robot).is_none())?;
+    home.restart()?;
+    phone.robot(&home, |robot| robot.reach != Reach::Online)?;
+    let status = phone.online(&home)?;
+    assert!(!status.routes.lan);
+    assert_eq!(status.next.as_deref(), Some("echo"));
+    phone.ask(remove(&home, "echo"))?;
+    phone.status(&home, |status| status.games.is_empty())?;
+    phone.ask(install(&home, &stranger)?)?;
+    failed_change(&phone, &home, Trouble::Author)?;
+    Ok(())
+}
+
+fn moves_during_a_turn(home: &Home) -> Result<bool> {
+    let mut robot = lock(&home.toy.robot);
+    let slot = robot.playing_slot().ok_or(Trouble::Launch)?;
+    let listen_id = slot.snapshot().active_listen_id.ok_or(Trouble::Launch)?;
+    robot.event(Event::SpeechCaptured { listen_id })?;
+    settle(&mut robot)?;
+    let turn = robot.board().turn.take().ok_or(Trouble::Launch)?;
+    let mut effects = EffectBatch::new();
+    for effect in [
+        Effect::Express(Reaction::Joy),
+        Effect::HeadMotion(HeadMotion::Nod),
+        Effect::StartGame,
+    ] {
+        effects.push(effect).map_err(|_| Trouble::Launch)?;
+    }
+    robot.board().moved = false;
+    robot.event(Event::HostProposal(HostProposal {
+        source: turn.destination,
+        listen_id,
+        attempt: turn.attempt,
+        verdict: Verdict::AcceptPlay,
+        effects,
+    }))?;
+    settle(&mut robot)?;
+    Ok(robot.board().moved)
+}
+
+#[test]
+fn a_calm_robot_plays_on_without_moving() -> Result {
+    let (home, phone) = paired()?;
+    let link = authorize(&phone, &home, Network::Lan)?;
+    phone.ask(install(&home, QUIZ)?)?;
+    phone.installed(&home, "bebes-animaux")?;
+    let robot = home.key();
+    for calm in [false, true] {
+        phone.ask(Command::SetCalm { robot, calm })?;
+        home.play(link)?;
+        phone.status(&home, |status| status.listening)?;
+        assert_eq!(moves_during_a_turn(&home)?, !calm);
+        phone.status(&home, |status| status.listening)?;
+        home.event(Event::StopGesture)?;
+        phone.status(&home, |status| !status.playing)?;
+    }
     Ok(())
 }

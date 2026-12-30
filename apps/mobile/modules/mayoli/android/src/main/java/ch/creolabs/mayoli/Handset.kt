@@ -1,6 +1,7 @@
 package ch.creolabs.mayoli
 
 import android.app.Activity
+import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -9,15 +10,16 @@ import android.net.wifi.WifiNetworkSpecifier
 import android.os.PatternMatcher
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.util.AtomicFile
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.fragment.app.FragmentActivity
 import ch.creolabs.mayoli.core.Failure
 import ch.creolabs.mayoli.core.Phone
-import java.io.File
-import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.security.KeyStore
 import java.util.concurrent.CompletableFuture
 import javax.crypto.Cipher
@@ -33,18 +35,19 @@ private const val TAG_BITS = 128
 private const val WIFI_TIMEOUT_MS = 60_000
 
 class Handset(
-  folder: File,
+  context: Context,
   private val activity: () -> Activity?,
   private val publish: (String) -> Unit
 ) : Phone {
-  private val vault = AtomicFile(File(folder, "settings"))
+  private val vault = context.noBackupFilesDir.toPath().resolve("settings")
+  private val connectivity =
+    context.applicationContext.getSystemService(ConnectivityManager::class.java)
   private var robotWifi: ConnectivityManager.NetworkCallback? = null
 
   override fun load(): ByteArray? = guarded {
     val sealed = try {
-      vault.readFully()
-    } catch (missing: FileNotFoundException) {
-      if (vault.baseFile.exists()) throw missing
+      Files.readAllBytes(vault)
+    } catch (_: NoSuchFileException) {
       return@guarded null
     }
     val cipher = Cipher.getInstance(CIPHER)
@@ -56,11 +59,13 @@ class Handset(
     val cipher = Cipher.getInstance(CIPHER)
     cipher.init(Cipher.ENCRYPT_MODE, key())
     val sealed = cipher.iv + cipher.doFinal(settings)
-    val file = vault.startWrite()
-    runCatching { file.write(sealed) }
-      .onSuccess { vault.finishWrite(file) }
-      .onFailure { vault.failWrite(file) }
-      .getOrThrow()
+    val draft = vault.resolveSibling("settings.new")
+    FileOutputStream(draft.toFile()).use {
+      it.write(sealed)
+      it.fd.sync()
+    }
+    Files.move(draft, vault, ATOMIC_MOVE)
+    Unit
   }
 
   private fun <T> guarded(work: () -> T): T =
@@ -107,11 +112,10 @@ class Handset(
 
   override fun joinWifi(prefix: String, password: String): Boolean {
     leaveWifi()
-    val network = connectivity() ?: return false
     val joined = CompletableFuture<Boolean>()
     val callback = object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(robot: Network) {
-        joined.complete(network.bindProcessToNetwork(robot))
+        joined.complete(connectivity.bindProcessToNetwork(robot))
       }
 
       override fun onUnavailable() {
@@ -119,7 +123,7 @@ class Handset(
       }
 
       override fun onLost(robot: Network) {
-        network.bindProcessToNetwork(null)
+        connectivity.bindProcessToNetwork(null)
       }
     }
     robotWifi = callback
@@ -133,7 +137,7 @@ class Handset(
         .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         .setNetworkSpecifier(robot)
         .build()
-      network.requestNetwork(request, callback, WIFI_TIMEOUT_MS)
+      connectivity.requestNetwork(request, callback, WIFI_TIMEOUT_MS)
     }.onFailure {
       robotWifi = null
       return false
@@ -142,13 +146,13 @@ class Handset(
   }
 
   override fun leaveWifi() {
-    val network = connectivity() ?: return
-    network.bindProcessToNetwork(null)
-    robotWifi?.let(network::unregisterNetworkCallback)
+    val callback = robotWifi ?: return
     robotWifi = null
+    connectivity.bindProcessToNetwork(null)
+    connectivity.unregisterNetworkCallback(callback)
   }
 
-  private fun connectivity() = activity()?.getSystemService(ConnectivityManager::class.java)
-
-  override fun changed(state: String) = publish(state)
+  override fun changed(state: String) {
+    runCatching { publish(state) }
+  }
 }

@@ -1,7 +1,7 @@
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useLocalSearchParams } from "expo-router";
 import { Linking } from "react-native";
 
-import { type Offer, type RobotView, type Sheet, send, useMayoli } from "../../native/core";
+import { type Offer, type RobotView, type Sheet, useMayoli } from "../../native/core";
 import { Planned } from "../../robot";
 import { Action, Alert, Button, Card, Heading, Muted, Screen, Strong, Text } from "../../ui";
 import { languageName, megabytes, robotName, troubles } from "../../words";
@@ -33,7 +33,6 @@ const Install = ({ offer, robot, sheet }: InstallProps) => {
 };
 
 export default function Game() {
-  const router = useRouter();
   const { fingerprint } = useLocalSearchParams<{ fingerprint: string }>();
   const { library, robots } = useMayoli();
   const sheet = library.find((other) => other.fingerprint === fingerprint);
@@ -95,13 +94,10 @@ export default function Game() {
         )}
       </Card>
       {!sheet.bundled && (
-        <Button
+        <Action
+          command={{ type: "discard", fingerprint }}
           hint={sheet.title}
           label="Retirer de ce téléphone"
-          onPress={() => {
-            send({ type: "discard", fingerprint });
-            router.back();
-          }}
         />
       )}
     </Screen>

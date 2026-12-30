@@ -223,6 +223,13 @@ pub struct Change {
     pub trouble: Option<Trouble>,
 }
 
+impl Change {
+    pub(super) fn retries_alone(&self) -> bool {
+        self.trouble.is_none()
+            || (self.plan.game().is_none() && self.trouble == Some(Trouble::Storage))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "camelCase")]
@@ -341,8 +348,8 @@ impl State {
                     status: contact.robot.status.clone(),
                     changes: contact.robot.changes.clone(),
                     offers: library.iter().filter_map(offer).collect(),
-                    recall_pending: status
-                        .is_some_and(|status| status.notices < worker.registry.revision()),
+                    recall_pending: status.map_or(0, |status| status.notices)
+                        < worker.registry.revision(),
                 }
             })
             .collect();

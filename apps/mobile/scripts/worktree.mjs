@@ -16,12 +16,15 @@ const robotPort = String(47200 + offset);
 const release = options.includes("--release");
 const profile = release ? "release" : "debug";
 
+const windows = platform() === "win32";
+const quoted = (text) => (windows ? `"${text}"` : text);
+
 const run = (program, args, { cwd = app, env = {} } = {}) => {
-  const { status, error } = spawnSync(program, args, {
+  const { status, error } = spawnSync(quoted(program), args.map(quoted), {
     cwd,
     env: { ...process.env, RCT_METRO_PORT: metroPort, EXPO_NO_TELEMETRY: "1", ...env },
     stdio: "inherit",
-    shell: platform() === "win32",
+    shell: windows,
   });
   if (error) throw error;
   if (status !== 0) process.exit(status ?? 1);
@@ -107,7 +110,7 @@ const rustForAndroid = () => {
     readdirSync(ndk).find((name) => !name.startsWith(".")),
     "bin",
   );
-  const suffix = platform() === "win32" ? ".cmd" : "";
+  const suffix = windows ? ".cmd" : "";
   const libraries = [
     ["aarch64-linux-android", "arm64-v8a"],
     ["x86_64-linux-android", "x86_64"],
@@ -185,7 +188,7 @@ const commands = {
     rustForAndroid();
     prebuild("android");
     run(
-      join(app, "android", platform() === "win32" ? "gradlew.bat" : "gradlew"),
+      join(app, "android", windows ? "gradlew.bat" : "gradlew"),
       [
         "--no-daemon",
         release ? "assembleRelease" : "assembleDebug",

@@ -116,7 +116,7 @@ fn visit<B: Board>(
                 Ok(Entry::Accepted) => Ok(Welcome::Accepted),
                 Ok(Entry::AwaitApproval) => {
                     channel.send(&Ok::<_, Trouble>(Welcome::AwaitApproval))?;
-                    await_approval(&key, robot).map(|()| Welcome::Accepted)
+                    await_approval(&channel, &key, robot).map(|()| Welcome::Accepted)
                 }
                 Err(trouble) => Err(trouble),
             };
@@ -125,11 +125,18 @@ fn visit<B: Board>(
     }
 }
 
-fn await_approval<B: Board>(key: &Hex, robot: &Mutex<Robot<B>>) -> Result<(), Trouble> {
+fn await_approval<B: Board>(
+    channel: &Channel,
+    key: &Hex,
+    robot: &Mutex<Robot<B>>,
+) -> Result<(), Trouble> {
     while !lock(robot).admitted(key)? {
-        thread::sleep(POLL);
+        if !channel.stays_quiet(POLL) {
+            lock(robot).turn_away(key);
+            return Err(Trouble::Unreachable);
+        }
     }
-    Ok(())
+    channel.wait(None)
 }
 
 fn session<B: Board>(

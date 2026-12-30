@@ -47,8 +47,8 @@ pub struct Catalog {
 enum Message {
     Command(Command),
     Visible(bool),
-    Waiting,
-    Joined(Result<(Hex, String), Trouble>),
+    Waiting(u32, Option<Line>),
+    Joined(u32, Result<(Hex, String), Trouble>),
     Linked(Hex, Result<Channel, Trouble>),
     Close,
 }
@@ -61,9 +61,7 @@ pub struct Adult {
 
 impl Drop for Adult {
     fn drop(&mut self) {
-        if self.tell(Message::Close).is_ok() {
-            self.worker.take().map(JoinHandle::join);
-        }
+        drop(self.inbox.send(Message::Close));
     }
 }
 
@@ -83,6 +81,12 @@ impl Adult {
             state,
             worker,
         })
+    }
+
+    pub fn close(mut self) {
+        let worker = self.worker.take();
+        drop(self);
+        worker.map(JoinHandle::join);
     }
 
     pub fn send(&self, command: Command) -> Result<(), Trouble> {
@@ -128,7 +132,6 @@ struct Contact {
     reach: Reach,
     link: Option<Channel>,
     dialing: bool,
-    recall: Option<Trouble>,
 }
 
 impl SavedRobot {
@@ -150,12 +153,10 @@ impl Contact {
             reach: Reach::Searching,
             link: None,
             dialing: false,
-            recall: None,
         }
     }
 
     fn connect(&mut self, link: Channel) -> &mut Channel {
-        self.recall = None;
         self.link.insert(link)
     }
 
@@ -242,14 +243,14 @@ fn join(
     secret: &StaticSecret,
     code: &str,
     name: &str,
-    waiting: impl FnOnce(),
+    waiting: impl FnOnce(&Channel),
 ) -> Result<Hex, Trouble> {
     let digits: String = code.chars().filter(char::is_ascii_digit).collect();
     let (mut channel, robot) =
         Channel::join(dial(address)?, purpose, &digits, secret, name.trim())?;
     let mut welcome: Result<Welcome, Trouble> = channel.receive()?;
     if let Ok(Welcome::AwaitApproval) = welcome {
-        waiting();
+        waiting(&channel);
         channel.wait(Some(APPROVAL))?;
         welcome = channel.receive()?;
     }
@@ -262,7 +263,7 @@ pub fn join_as_host(
     code: &str,
     name: &str,
 ) -> Result<Hex, Trouble> {
-    join(address, Purpose::Host, secret, code, name, || {})
+    join(address, Purpose::Host, secret, code, name, |_| {})
 }
 
 struct Worker {
@@ -275,6 +276,8 @@ struct Worker {
     notices: Option<&'static [u8]>,
     saved: Zeroizing<Vec<u8>>,
     pairing: Option<Pairing>,
+    attempt: u32,
+    awaiting: Option<Line>,
     trouble: Option<Trouble>,
     busy: bool,
     visible: bool,
@@ -313,6 +316,8 @@ impl Worker {
             notices: catalog.notices,
             saved: stored.unwrap_or_default(),
             pairing: None,
+            attempt: 0,
+            awaiting: None,
             trouble: None,
             busy: false,
             visible: true,
@@ -331,7 +336,9 @@ impl Worker {
                 messages.recv().map_err(RecvTimeoutError::from)
             };
             match message {
-                Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => {
+                    return self.platform.leave_wifi();
+                }
                 Ok(Message::Linked(key, link)) => self.linked(key, link),
                 Ok(message) => {
                     self.receive(message);
@@ -399,7 +406,7 @@ impl Worker {
                     self.hang_up();
                 }
             }
-            Message::Joined(Ok((key, address))) => {
+            Message::Joined(attempt, Ok((key, address))) => {
                 let known = self.contacts.iter().position(|c| c.robot.key == key);
                 let changes = known.map(|index| self.contacts.remove(index).robot.changes);
                 self.contacts.push(Contact::new(SavedRobot {
@@ -408,16 +415,30 @@ impl Worker {
                     status: None,
                     changes: changes.unwrap_or_default(),
                 }));
-                self.follow_pairing(Pairing::Joined(key));
+                self.follow_pairing(attempt, Pairing::Joined(key), None);
             }
-            Message::Joined(Err(trouble)) => self.follow_pairing(Pairing::Failed(trouble)),
-            Message::Waiting => self.follow_pairing(Pairing::Waiting),
+            Message::Joined(attempt, Err(trouble)) => {
+                self.follow_pairing(attempt, Pairing::Failed(trouble), None);
+            }
+            Message::Waiting(attempt, line) => {
+                self.follow_pairing(attempt, Pairing::Waiting, line);
+            }
             Message::Linked(..) | Message::Close => {}
         }
     }
 
-    fn follow_pairing(&mut self, pairing: Pairing) {
-        self.pairing = self.pairing.map(|_| pairing);
+    fn new_attempt(&mut self, pairing: Option<Pairing>) -> u32 {
+        self.attempt = self.attempt.wrapping_add(1);
+        self.awaiting = None;
+        self.pairing = pairing;
+        self.attempt
+    }
+
+    fn follow_pairing(&mut self, attempt: u32, pairing: Pairing, awaiting: Option<Line>) {
+        if attempt == self.attempt {
+            self.pairing = Some(pairing);
+            self.awaiting = awaiting;
+        }
     }
 
     fn hang_up(&mut self) {
@@ -482,7 +503,7 @@ impl Worker {
         if self.ask(index, Request::Status, false, &[]).is_ok() {
             self.relay_notices(index);
             let changes = self.contacts[index].robot.changes.clone();
-            for change in changes.iter().filter(|change| change.trouble.is_none()) {
+            for change in changes.iter().filter(|change| change.retries_alone()) {
                 if self.contacts[index].reach == Reach::Online {
                     self.apply(index, change, false);
                 }
@@ -491,13 +512,13 @@ impl Worker {
     }
 
     fn relay_notices(&mut self, index: usize) {
-        let contact = &self.contacts[index];
-        let acknowledged = contact.robot.status.as_ref().map(|s| s.notices);
+        let status = self.contacts[index].robot.status.as_ref();
+        let acknowledged = status.map(|status| status.notices);
         if let Some(notices) = self.notices {
-            if contact.recall.is_none() && acknowledged < Some(self.registry.revision()) {
+            if acknowledged < Some(self.registry.revision()) {
                 let size = notices.len();
-                let relayed = self.ask(index, Request::Notices { size }, false, notices);
-                self.contacts[index].recall = relayed.err();
+                self.ask(index, Request::Notices { size }, false, notices)
+                    .unwrap_or_default();
             }
         }
     }
@@ -614,23 +635,24 @@ impl Worker {
                 code,
                 name,
             } => {
-                self.pairing = Some(Pairing::Connecting);
+                let attempt = self.new_attempt(Some(Pairing::Connecting));
                 let (secret, outbox) = (self.secret.clone(), self.outbox.clone());
                 let address = address.unwrap_or_else(|| ROBOT_ADDRESS.to_owned());
                 thread::spawn(move || {
-                    let waiting = || drop(outbox.send(Message::Waiting));
+                    let waiting = |channel: &Channel| {
+                        drop(outbox.send(Message::Waiting(attempt, channel.handle())));
+                    };
                     let purpose = Purpose::Controller;
                     let joined = join(&address, purpose, &secret, &code, &name, waiting);
                     outbox
-                        .send(Message::Joined(joined.map(|key| (key, address))))
+                        .send(Message::Joined(attempt, joined.map(|key| (key, address))))
                         .is_ok()
                 });
                 Ok(())
             }
             Command::ClosePairing => {
-                if !matches!(self.pairing.take(), Some(Pairing::Joined(_))) {
-                    self.platform.leave_wifi();
-                }
+                self.new_attempt(None);
+                self.platform.leave_wifi();
                 Ok(())
             }
             Command::SetWifi {
@@ -640,12 +662,10 @@ impl Worker {
             } => {
                 let index = self.contact(robot)?;
                 let request = Request::JoinWifi { ssid, password };
-                let joined = self.ask(index, request, consent, &[]);
-                if matches!(joined, Ok(()) | Err(Trouble::Unreachable)) {
-                    self.contacts[index].link = None;
-                    self.platform.leave_wifi();
-                }
-                joined
+                self.ask(index, request, consent, &[])?;
+                self.contacts[index].link = None;
+                self.platform.leave_wifi();
+                Ok(())
             }
             Command::SetAddress { robot, address } => {
                 let index = self.contact(robot)?;
@@ -660,11 +680,11 @@ impl Worker {
                     Some(me) => self.ask(index, Request::RemoveDevice(me), consent, &[]),
                     None => Ok(()),
                 };
-                self.contacts.remove(index);
-                match left {
-                    Err(Trouble::Access | Trouble::Unreachable) => Ok(()),
-                    left => left,
+                if !matches!(left, Err(Trouble::Access | Trouble::Unreachable)) {
+                    left?;
                 }
+                self.contacts.remove(index);
+                Ok(())
             }
             Command::Approve { robot, key } => {
                 let index = self.contact(robot)?;

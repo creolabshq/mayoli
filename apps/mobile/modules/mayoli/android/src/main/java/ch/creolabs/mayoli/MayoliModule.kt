@@ -13,9 +13,10 @@ class MayoliModule : Module() {
     Events("state")
 
     Function("open") {
+      val context = requireNotNull(appContext.reactContext)
       val opened = mayoli ?: Mayoli.open(
-        File(files(), "games").path,
-        Handset(files(), { appContext.currentActivity }) { state ->
+        File(context.noBackupFilesDir, "games").path,
+        Handset(context, { appContext.currentActivity }) { state ->
           sendEvent("state", mapOf("state" to state))
         }
       ).also { mayoli = it }
@@ -39,6 +40,4 @@ class MayoliModule : Module() {
       mayoli = null
     }
   }
-
-  private fun files() = requireNotNull(appContext.reactContext).noBackupFilesDir
 }

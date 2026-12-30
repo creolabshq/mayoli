@@ -2,6 +2,7 @@ use std::net::TcpStream;
 use std::thread;
 use std::time::Duration;
 
+use mayoli_core::Event;
 use mayoli_setup::adult::{Command, Pairing, Reach};
 use mayoli_setup::{Network, Trouble};
 
@@ -38,7 +39,6 @@ fn an_adult_configures_a_robot_without_a_computer_and_finds_it_again_at_home() -
     home.joined_by(&phone)?;
     assert_eq!(home.screen(), None);
 
-    phone.ask(Command::ClosePairing)?;
     let refused = phone.ask(set_wifi(&home, "faux"))?;
     assert_eq!(refused.trouble, Some(Trouble::Wifi));
     assert!(*lock(&phone.vault.robot_wifi));
@@ -49,8 +49,11 @@ fn an_adult_configures_a_robot_without_a_computer_and_finds_it_again_at_home() -
     let status = phone.online(&home)?;
     assert_eq!(status.devices[0].name, "Téléphone de Camille");
     assert!(status.address.is_some());
+    phone.ask(Command::ClosePairing)?;
 
+    assert_eq!(join_wifi()?.trouble, None);
     let phone = phone.restart()?;
+    assert!(!*lock(&phone.vault.robot_wifi));
     home.restart()?;
     let robot = phone.robot(&home, |robot| robot.reach == Reach::Online)?;
     assert_eq!(robot.me, Some(status.devices[0].id));
@@ -118,6 +121,13 @@ fn another_device_waits_for_an_approval_without_disturbing_the_game() -> Result 
     assert_eq!(failure(&second)?, Trouble::Refused);
 
     second.pair(&home, &home.gesture()?)?;
+    first.status(&home, |status| status.candidate.is_some())?;
+    second.ask(Command::ClosePairing)?;
+    first.status(&home, |status| status.candidate.is_none())?;
+    assert_eq!(home.screen(), None);
+    assert_eq!(second.state()?.pairing, None);
+
+    second.pair(&home, &home.gesture()?)?;
     let status = first.status(&home, |status| status.candidate.is_some())?;
     let approve = Command::Approve {
         robot: home.key(),
@@ -159,6 +169,17 @@ fn a_hidden_app_leaves_the_robot_alone_and_forgetting_it_gives_the_access_back()
     home.switch_on()?;
     (home.setup_wifi, home.setup_address) = home.open_setup_wifi()?;
     phone.online(&home)?;
+    lock(&home.flash).broken = true;
+    let state = phone.ask(Command::Forget { robot: home.key() })?;
+    assert_eq!(
+        (state.trouble, state.robots.len()),
+        (Some(Trouble::Storage), 1)
+    );
+    lock(&home.flash).broken = false;
+    home.event(Event::StopGesture)?;
+    home.restart()?;
+    phone.robot(&home, |robot| robot.reach == Reach::Removed)?;
+    (home.setup_wifi, home.setup_address) = home.open_setup_wifi()?;
     let state = phone.ask(Command::Forget { robot: home.key() })?;
     assert_eq!((state.trouble, state.robots.len()), (None, 0));
     let other = Phone::new()?;

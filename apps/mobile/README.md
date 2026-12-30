@@ -56,7 +56,7 @@ pnpm test
 
 Gardez les clés, profils et mots de passe hors du dépôt.
 
-**iOS.** Le Wi-Fi du robot demande la capacité « Hotspot Configuration » sur l’identifiant `ch.creolabs.mayoli`. Sans elle, l’adulte rejoint ce Wi-Fi dans les réglages du téléphone.
+**iOS.** Activez la capacité « Hotspot Configuration » sur l’identifiant `ch.creolabs.mayoli`, puis créez le profil. Sans elle, Xcode refuse de signer. Dans l’application, si le téléphone ne trouve pas le Wi-Fi du robot, l’adulte le rejoint dans les réglages du téléphone.
 
 ```bash
 MAYOLI_IOS_TEAM=… MAYOLI_IOS_PROFILE=… pnpm ios --release --device

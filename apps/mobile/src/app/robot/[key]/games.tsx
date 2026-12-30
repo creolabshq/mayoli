@@ -12,9 +12,8 @@ const Installed = ({ robot, status }: { robot: RobotView; status: Status }) => {
       <Heading>{game.title}</Heading>
       <Muted>{`Version ${game.version}, par ${game.author}`}</Muted>
       {game.blocked && <Alert>{`Jeu bloqué par Mayoli : ${game.blocked}`}</Alert>}
-      {game.id === status.next ? (
-        <Text>Se lance au prochain réveil</Text>
-      ) : (
+      {game.id === status.next && <Text>Se lance au prochain réveil</Text>}
+      {game.id !== status.next && !game.blocked && (
         <Action
           command={{ type: "chooseNext", robot: robot.key, game: game.id }}
           hint={game.title}

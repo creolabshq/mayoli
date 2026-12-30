@@ -1,9 +1,9 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { Alert as Dialog } from "react-native";
 
 import { type Change, type RobotView, type Status, send, useRobot } from "./native/core";
-import { Action, Alert, Button, Card, Heading, Muted, Screen, Strong, Text } from "./ui";
+import { Action, Alert, Button, Card, Field, Heading, Muted, Screen, Strong, Text } from "./ui";
 import { changeText, reachText, troubles } from "./words";
 
 const Candidate = ({ robot, status }: { robot: string; status: Status }) => {
@@ -24,19 +24,25 @@ const Candidate = ({ robot, status }: { robot: string; status: Status }) => {
   );
 };
 
-const waiting = ({ reach, status }: RobotView) => {
-  if (reach !== "online") return "En attente. Le changement s’appliquera quand le robot répondra.";
-  if (status?.playing) return "En attente de la fin de la partie.";
+const waiting = (online: boolean, playing: boolean) => {
+  if (!online) return "En attente. Le changement s’appliquera quand le robot répondra.";
+  if (playing) return "En attente de la fin de la partie.";
   return "Application en cours…";
 };
 
 export const Planned = ({ change, view }: { change: Change; view: RobotView }) => {
   const label = changeText(change);
   const target = { robot: view.key, change: change.id };
+  const online = view.reach === "online";
+  const playing = "game" in change.plan && view.status?.playing === true;
   return (
     <>
       <Strong>{label}</Strong>
-      {change.trouble ? <Alert>{troubles[change.trouble]}</Alert> : <Muted>{waiting(view)}</Muted>}
+      {change.trouble ? (
+        <Alert>{troubles[change.trouble]}</Alert>
+      ) : (
+        <Muted>{waiting(online, playing)}</Muted>
+      )}
       {change.trouble && (
         <Action
           command={{ type: "apply", ...target, stop: false }}
@@ -44,7 +50,7 @@ export const Planned = ({ change, view }: { change: Change; view: RobotView }) =
           label="Réessayer"
         />
       )}
-      {view.reach === "online" && view.status?.playing && (
+      {online && playing && (
         <Action
           command={{ type: "apply", ...target, stop: true }}
           hint={`${label}. La partie en cours s’arrête.`}
@@ -53,6 +59,29 @@ export const Planned = ({ change, view }: { change: Change; view: RobotView }) =
       )}
       <Action command={{ type: "cancel", ...target }} hint={label} label="Annuler ce changement" />
     </>
+  );
+};
+
+export const Address = ({ robot }: { robot: RobotView }) => {
+  const [address, setAddress] = useState(robot.address);
+  const reported = robot.status?.address;
+  return (
+    <Card>
+      <Heading>Adresse sur le réseau</Heading>
+      {reported && <Text selectable>{`Donnée par le robot : ${reported}`}</Text>}
+      <Field
+        hint="Ce téléphone l’essaie si le robot reste introuvable."
+        inputMode="url"
+        label="Adresse de secours"
+        onChangeText={setAddress}
+        value={address}
+      />
+      <Action
+        command={{ type: "setAddress", robot: robot.key, address }}
+        disabled={["", robot.address].includes(address.trim())}
+        label="Enregistrer l’adresse"
+      />
+    </Card>
   );
 };
 
@@ -89,10 +118,16 @@ export const RobotScreen = ({ children }: RobotScreenProps) => {
       </Screen>
     );
   }
-  const { changes, reach, status } = view;
+  const { changes, reach, recallPending, status } = view;
   return (
     <Screen>
       {reach !== "online" && <Alert>{reachText(view)}</Alert>}
+      {recallPending && (
+        <Alert>
+          Le robot n’a pas encore reçu les derniers rappels de Mayoli. Gardez cette application
+          ouverte près de lui.
+        </Alert>
+      )}
       {status && <Candidate robot={view.key} status={status} />}
       {changes.length > 0 && (
         <Card>
@@ -107,6 +142,7 @@ export const RobotScreen = ({ children }: RobotScreenProps) => {
       ) : (
         <>
           <Text>Les réglages apparaîtront à la connexion.</Text>
+          <Address robot={view} />
           <Forget robot={view.key} />
         </>
       )}

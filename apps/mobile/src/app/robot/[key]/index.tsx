@@ -1,5 +1,5 @@
 import { RobotScreen } from "../../../robot";
-import { Alert, Card, Heading, Row, Text } from "../../../ui";
+import { Card, Heading, Row, Text } from "../../../ui";
 import { robotName, voiceText } from "../../../words";
 
 const count = (many: number, one: string, several: string) => `${many} ${many > 1 ? several : one}`;
@@ -7,7 +7,7 @@ const count = (many: number, one: string, several: string) => `${many} ${many > 
 export default function Robot() {
   return (
     <RobotScreen>
-      {({ key, reach, recallPending }, status) => {
+      {({ key, reach }, status) => {
         const params = { key };
         return (
           <>
@@ -16,12 +16,6 @@ export default function Robot() {
               {reach === "online" && <Text>{voiceText(status)}</Text>}
               {reach === "online" && status.playing && <Text>Une partie est en cours.</Text>}
             </Card>
-            {recallPending && (
-              <Alert>
-                Le robot n’a pas encore reçu les derniers rappels de Mayoli. Gardez cette
-                application ouverte près de lui.
-              </Alert>
-            )}
             <Row
               detail={count(status.games.length, "jeu installé", "jeux installés")}
               href={{ pathname: "/robot/[key]/games", params }}

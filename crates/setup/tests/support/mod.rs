@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use mayoli_core::{Action, ActionFailure, DrawStrategy, Event, TargetCapabilities};
+use mayoli_core::{
+    Action, ActionFailure, DrawStrategy, Event, HostTurnRequest, TargetCapabilities,
+};
 use mayoli_modules::{Error, Package};
 use mayoli_setup::robot::{Board, File, Profile, Robot, Stored};
 use mayoli_setup::{Service, Trouble};
@@ -21,6 +23,7 @@ pub struct Flash {
     pub games: BTreeMap<String, Vec<u8>>,
     pub staged: Option<Vec<u8>>,
     pub broken: bool,
+    pub forgetful: bool,
     pub stuck: bool,
 }
 
@@ -33,6 +36,8 @@ pub struct Bench {
     pub dark: bool,
     pub asleep: bool,
     pub jammed_mic: bool,
+    pub moved: bool,
+    pub turn: Option<HostTurnRequest>,
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -54,7 +59,7 @@ impl Board for Bench {
 
     fn store(&mut self, file: File<'_>, bytes: &[u8]) -> io::Result<()> {
         let mut flash = lock(&self.flash);
-        if flash.broken {
+        if flash.broken || (flash.forgetful && matches!(file, File::Record)) {
             return Err(io::ErrorKind::StorageFull.into());
         }
         let place = match file {
@@ -107,15 +112,26 @@ pub fn settle(robot: &mut Robot<Bench>) -> Result<(), Trouble> {
                     reason: ActionFailure::IndicatorDisplay,
                 })?;
             }
+            Action::Speak { action_id, .. } if robot.board().silent => {
+                robot.event(Event::ActionFailed {
+                    action_id,
+                    reason: ActionFailure::SpeechPlayback,
+                })?;
+            }
             Action::Speak { action_id, .. }
             | Action::SetIndicator { action_id, .. }
-            | Action::OpenMic { action_id, .. }
-            | Action::HeadMotion { action_id, .. } => {
+            | Action::OpenMic { action_id, .. } => {
                 robot.event(Event::ActionCompleted { action_id })?;
             }
+            Action::HeadMotion { action_id, .. } => {
+                robot.board().moved = true;
+                robot.event(Event::ActionCompleted { action_id })?;
+            }
+            Action::Express(_) => robot.board().moved = true,
+            Action::RequestHostTurn(turn) => robot.board().turn = Some(turn),
             Action::CloseMic {
                 listen_id: Some(id),
-            } => robot.mic_closed(id),
+            } if !robot.board().jammed_mic => robot.mic_closed(id),
             _ => {}
         }
     }
@@ -153,6 +169,7 @@ impl Toy {
         let profile = Profile {
             capabilities: TargetCapabilities {
                 requires_visible_window: false,
+                head_motion: true,
                 ..TargetCapabilities::desktop()
             },
             draw: DrawStrategy::CatalogOrder,
@@ -170,15 +187,20 @@ impl Toy {
             dark: false,
             asleep: false,
             jammed_mic: false,
+            moved: false,
+            turn: None,
         };
         let robot = Arc::new(Mutex::new(Robot::open(bench, profile, stored)?));
         let awake = Arc::new(AtomicBool::new(true));
         let (body, alive) = (robot.clone(), awake.clone());
         let heart = Some(thread::spawn(move || {
             while alive.load(Ordering::Acquire) {
-                settle(&mut lock(&body))?;
+                let now_ms = clock.fetch_add(BEAT.as_millis() as u64, Ordering::AcqRel);
+                let mut robot = lock(&body);
+                robot.event(Event::TimeAdvanced { now_ms })?;
+                settle(&mut robot)?;
+                drop(robot);
                 thread::sleep(BEAT);
-                clock.fetch_add(BEAT.as_millis() as u64, Ordering::AcqRel);
             }
             Ok(())
         }));

@@ -146,7 +146,6 @@ pub struct Installed {
     pub version: u32,
     #[cfg_attr(test, ts(type = "string"))]
     pub fingerprint: Hex,
-    pub report_url: Option<String>,
     #[cfg_attr(test, ts(type = "import('../settings').Settings | null"))]
     pub settings: Option<Settings>,
     pub blocked: Option<String>,

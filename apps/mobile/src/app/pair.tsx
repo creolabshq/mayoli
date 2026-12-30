@@ -2,9 +2,10 @@ import { useRouter } from "expo-router";
 import { useEffect, useState } from "react";
 
 import { send, useMayoli } from "../native/core";
+import { Address } from "../robot";
 import { Action, Alert, Button, Card, Choice, Field, Heading, Screen, Text } from "../ui";
 import { WifiForm } from "../wifi";
-import { troubles } from "../words";
+import { reachText, troubles } from "../words";
 
 const RobotWifi = () => {
   const [password, setPassword] = useState("");
@@ -15,7 +16,12 @@ const RobotWifi = () => {
         Faites le geste d’association sur le robot. Il affiche un code et le mot de passe de son
         Wi-Fi provisoire.
       </Text>
-      <Field label="Mot de passe du Wi-Fi provisoire" onChangeText={setPassword} value={password} />
+      <Field
+        autoComplete="off"
+        label="Mot de passe du Wi-Fi provisoire"
+        onChangeText={setPassword}
+        value={password}
+      />
       <Action
         command={{ type: "joinRobotWifi", password }}
         disabled={password.trim().length === 0}
@@ -57,6 +63,12 @@ export default function Pair() {
           <Text>Le robot est associé. Il lui faut maintenant le Wi-Fi de la maison.</Text>
           <WifiForm robot={robot.key} />
         </Card>
+        {robot.reach === "offline" && (
+          <>
+            <Alert>{reachText(robot)}</Alert>
+            <Address robot={robot} />
+          </>
+        )}
       </Screen>
     );
   }

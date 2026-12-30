@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
@@ -53,6 +53,15 @@ impl Line {
 
     fn wait(&self, patience: Duration) -> Result<(), Trouble> {
         self.0.set_read_timeout(Some(patience)).map_err(offline)
+    }
+
+    fn stays_quiet(&self, patience: Duration) -> bool {
+        let quiet = [ErrorKind::WouldBlock, ErrorKind::TimedOut];
+        self.wait(patience).is_ok()
+            && self
+                .0
+                .peek(&mut [0])
+                .is_err_and(|error| quiet.contains(&error.kind()))
     }
 
     fn write(&mut self, frame: &[u8]) -> Result<(), Trouble> {
@@ -241,6 +250,14 @@ impl Channel {
 
     pub fn wait(&self, patience: Option<Duration>) -> Result<(), Trouble> {
         self.line.wait(patience.unwrap_or(PATIENCE))
+    }
+
+    pub fn stays_quiet(&self, patience: Duration) -> bool {
+        self.line.stays_quiet(patience)
+    }
+
+    pub fn handle(&self) -> Option<Line> {
+        self.line.0.try_clone().ok().map(Line)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), Trouble> {

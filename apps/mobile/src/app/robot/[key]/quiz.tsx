@@ -24,8 +24,9 @@ const hintChoice = ({ hints, points_after_hint }: Settings) => {
 
 const Form = ({ robot, game, saved }: { robot: RobotView; game: string; saved: Settings }) => {
   const { levels } = useMayoli();
-  const [settings, setSettings] = useState(saved);
-  const set = (change: Partial<Settings>) => setSettings({ ...settings, ...change });
+  const [changes, setChanges] = useState<Partial<Settings>>({});
+  const settings = { ...saved, ...changes };
+  const set = (change: Partial<Settings>) => setChanges({ ...changes, ...change });
   const questions = Math.min(settings.questions, levels[settings.difficulty]);
   return (
     <>

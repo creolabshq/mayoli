@@ -5,12 +5,12 @@ use serde_json::json;
 
 use crate::Result;
 use crate::changes::{echo, fingerprint, install};
-use crate::phone::{Home, Phone, home_wifi, mayoli};
+use crate::phone::{Home, Phone, QUIZ, home_wifi, mayoli};
 use crate::support::lock;
 
-fn recall(file: Hex) -> Result<Vec<u8>> {
+fn recall(revision: u32, file: Hex) -> Result<Vec<u8>> {
     let list = json!({
-        "revision": 3,
+        "revision": revision,
         "recalls": [{"fingerprint": file, "reason": "Consigne dangereuse"}],
         "incompatibilities": []
     });
@@ -27,9 +27,11 @@ fn a_signed_recall_reaches_the_robot_unchanged_and_stays_pending_until_it_is_sto
     let path = phone.write("echo.mayoli", &file)?;
     phone.ask(Command::Import { path })?;
     phone.ask(install(&home, &file)?)?;
-    phone.installed(&home, "echo")?;
+    phone.ask(install(&home, QUIZ)?)?;
+    phone.installed(&home, "bebes-animaux")?;
+    assert_eq!(phone.online(&home)?.next.as_deref(), Some("echo"));
 
-    let list = recall(fingerprint(&file)?)?;
+    let list = recall(3, fingerprint(&file)?)?;
     lock(&home.flash).broken = true;
     let phone = phone.update(list.clone())?;
     let blocked = |robot: &RobotView| {
@@ -62,5 +64,20 @@ fn a_signed_recall_reaches_the_robot_unchanged_and_stays_pending_until_it_is_sto
     );
     let refused = phone.ask(install(&home, &file)?)?;
     assert_eq!(refused.trouble, Some(Trouble::Recalled));
+    let status = phone.online(&home)?;
+    assert_eq!(status.next.as_deref(), Some("bebes-animaux"));
+    let refused = phone.ask(Command::ChooseNext {
+        robot: home.key(),
+        game: "echo".to_owned(),
+    })?;
+    assert_eq!(refused.trouble, Some(Trouble::Recalled));
+
+    lock(&home.flash).broken = true;
+    let phone = phone.update(recall(4, fingerprint(&file)?)?)?;
+    phone.robot(&home, |robot| {
+        robot.reach == Reach::Online && robot.recall_pending
+    })?;
+    lock(&home.flash).broken = false;
+    phone.robot(&home, |robot| !robot.recall_pending)?;
     Ok(())
 }

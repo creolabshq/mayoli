@@ -24,9 +24,11 @@ The robot listens on TCP port 47152 (`PORT`). Each frame starts with a big-endia
 
 Create one `Adult` per app with a `Platform`. `Platform::load` must return an error when the vault is locked, never an empty value, because an empty vault creates a new identity. `authenticate` runs the system prompt and blocks the worker. Commands that change access, voice, or games call it first.
 
-Send each `Command` and show each `State`. Call `set_visible(false)` when the app leaves the screen. It closes every link and stops the polling.
+Send each `Command` and show each `State`. Call `set_visible(false)` when the app leaves the screen. It closes every link and stops the polling. Dropping an `Adult` ends its work in the background. `close` waits for the end, for example before you open the same vault again.
 
 A removal or an installation becomes a `Change`. It stays visible until the robot has applied it. The app checks the rights, the robot key, the installed file and the recalls again at each attempt. `Command::Apply` with `stop` interrupts the current game. An older adult decision never interrupts a game by itself.
+
+The robot applies an access, voice or settings decision first and stores it next, so a withdrawal closes the microphone even if the flash fails. The app then shows an error, and the same command is safe to send again. The robot repeats a failed write at its next event. The app also sends a withdrawal again by itself, because a restart before that write brings the old access back.
 
 `Catalog::notices` holds the recall list signed by Mayoli. The app sends the same bytes until `Status::notices` reaches their revision.
 

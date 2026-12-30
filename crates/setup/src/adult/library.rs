@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use mayoli_modules::{Block, Hex, MAX_FILE_BYTES, Motion, Package, Registry};
 
 use super::state::Sheet;
+use crate::robot::unblocked;
 use crate::wire::{Status, Trouble};
 
 pub(super) struct Library {
@@ -50,6 +51,9 @@ impl Library {
         let mut sheets = vec![sheet(bundled, true)?];
         for entry in fs::read_dir(&folder).map_err(|_| Trouble::Storage)? {
             let path = entry.map_err(|_| Trouble::Storage)?.path();
+            if path.extension() != Some("mayoli".as_ref()) {
+                continue;
+            }
             if let Ok(imported) = read(&path).and_then(|bytes| sheet(&bytes, false)) {
                 sheets.push(imported);
             }
@@ -128,10 +132,8 @@ impl Library {
 
 impl Sheet {
     pub(super) fn obstacle(&self, registry: &Registry, status: &Status) -> Option<Trouble> {
-        match registry.block(&self.fingerprint.0) {
-            Some(Block::Recalled { .. }) => return Some(Trouble::Recalled),
-            Some(Block::Incompatible { .. }) => return Some(Trouble::Incompatible),
-            None => {}
+        if let Err(trouble) = unblocked(registry.block(&self.fingerprint.0)) {
+            return Some(trouble);
         }
         let installed = status.game(&self.id);
         let limits = status.limits;

@@ -3,8 +3,8 @@ use std::io;
 
 use mayoli_core::{
     Access, AccessEvent, Action, CODE_LIFETIME_MS, CodeId, Configuration, Core, CriticalIncident,
-    DeviceId, DrawStrategy, Event, ListenId, MicState, PhaseKind, QuizConfig, Reauthenticated,
-    StepNotice, StepOutput, TargetCapabilities,
+    DeviceId, DrawStrategy, Event, HeadMotion, ListenId, MicState, PhaseKind, QuizConfig,
+    Reauthenticated, StepNotice, StepOutput, TargetCapabilities,
 };
 use mayoli_modules::{Block, Error, Hex, Package, Registry, Slot, Target, quiz::Settings};
 use serde::{Deserialize, Serialize};
@@ -238,6 +238,7 @@ pub struct Robot<B> {
     window: Option<Window>,
     registry: Registry,
     recall_unfinished: bool,
+    unsaved: bool,
     shelves: Vec<Shelf>,
     current: Option<String>,
     actions: VecDeque<Action>,
@@ -279,6 +280,7 @@ impl<B: Board> Robot<B> {
             window: None,
             registry,
             recall_unfinished: false,
+            unsaved: false,
             shelves: Vec::new(),
             current: None,
             actions: VecDeque::new(),
@@ -327,10 +329,11 @@ impl<B: Board> Robot<B> {
     }
 
     fn shelve(&mut self, mut slot: Slot<'static>) -> Result<(), Trouble> {
-        let id = slot
+        let (id, author) = slot
             .active()
-            .map(|game| game.manifest().id.clone())
+            .map(|game| (game.manifest().id.clone(), Hex(game.author_key())))
             .ok_or(Trouble::Launch)?;
+        self.record.authors.insert(id.clone(), author);
         self.brief(&mut slot);
         let settings = self.record.settings.get(&id);
         if let Some(settings) = settings.filter(|_| slot.tuning().is_some()) {
@@ -351,14 +354,20 @@ impl<B: Board> Robot<B> {
     }
 
     fn keep_next(&mut self) {
+        let mut playable = self.shelves.iter().filter(|s| s.slot.block().is_none());
         let next = self.record.next.as_deref();
-        if next.is_none_or(|id| self.slot(id).is_none()) {
-            self.record.next = self.shelves.first().map(|shelf| shelf.id.clone());
+        if !playable
+            .clone()
+            .any(|shelf| Some(shelf.id.as_str()) == next)
+        {
+            self.record.next = playable.next().map(|shelf| shelf.id.clone());
         }
     }
 
     fn save(&mut self) -> Result<(), Trouble> {
-        save(&mut self.board, &self.record)
+        let saved = save(&mut self.board, &self.record);
+        self.unsaved = saved.is_err();
+        saved
     }
 
     fn slot(&self, id: &str) -> Option<&Slot<'static>> {
@@ -382,6 +391,9 @@ impl<B: Board> Robot<B> {
         self.broadcast(clock);
         if self.window.as_ref().is_some_and(|w| self.expired(w)) {
             self.close_window();
+        }
+        if self.unsaved {
+            self.save().unwrap_or_default();
         }
     }
 
@@ -420,6 +432,11 @@ impl<B: Board> Robot<B> {
             }
             _ => {}
         }
+        self.tell_current(event);
+        self.share_alert(None)
+    }
+
+    fn tell_current(&mut self, event: Event) {
         let current = self.current.as_deref();
         let shelf = self
             .shelves
@@ -428,7 +445,6 @@ impl<B: Board> Robot<B> {
         if let Some(step) = shelf.and_then(|shelf| shelf.slot.handle(event)) {
             self.actions.extend(step.actions.iter().copied());
         }
-        self.share_alert(None)
     }
 
     fn share_alert(&mut self, raised: Option<CriticalIncident>) -> Result<(), Trouble> {
@@ -457,7 +473,16 @@ impl<B: Board> Robot<B> {
     }
 
     pub fn next_action(&mut self) -> Option<Action> {
-        self.actions.pop_front()
+        loop {
+            match self.actions.pop_front()? {
+                Action::Express(_) if self.record.calm => {}
+                Action::HeadMotion {
+                    action_id,
+                    motion: HeadMotion::Nod | HeadMotion::Tilt,
+                } if self.record.calm => self.tell_current(Event::ActionCompleted { action_id }),
+                action => return Some(action),
+            }
+        }
     }
 
     pub fn pairing_gesture(&mut self) -> Result<(), Trouble> {
@@ -550,6 +575,13 @@ impl<B: Board> Robot<B> {
             candidate: None,
         });
         Ok(())
+    }
+
+    pub(crate) fn turn_away(&mut self, key: &Hex) {
+        let candidate = self.window.as_ref().and_then(|w| w.candidate.as_ref());
+        if candidate.is_some_and(|candidate| candidate.key == *key) {
+            self.close_window();
+        }
     }
 
     fn close_window(&mut self) {
@@ -713,11 +745,7 @@ impl<B: Board> Robot<B> {
         if install.size > self.profile.storage.saturating_sub(self.occupied()) {
             return Err(Trouble::Space);
         }
-        match self.registry.block(&install.fingerprint.0) {
-            Some(Block::Recalled { .. }) => Err(Trouble::Recalled),
-            Some(Block::Incompatible { .. }) => Err(Trouble::Incompatible),
-            None => Ok(()),
-        }
+        unblocked(self.registry.block(&install.fingerprint.0))
     }
 
     pub(crate) fn file_size(
@@ -761,12 +789,7 @@ impl<B: Board> Robot<B> {
             Request::Status => {}
             Request::JoinWifi { ssid, password } => self.join_wifi(&ssid, &password)?,
             Request::Approve(candidate) => self.approve(candidate, Some(by))?,
-            Request::Refuse(candidate) => {
-                let refused = |w: &Window| w.candidate.as_ref().is_some_and(|c| c.key == candidate);
-                if self.window.as_ref().is_some_and(refused) {
-                    self.close_window();
-                }
-            }
+            Request::Refuse(candidate) => self.turn_away(&candidate),
             Request::InviteHost => self.open_window(Some(by))?,
             Request::SelectHost(host) => {
                 self.configure(by, Configuration::SelectHost(DeviceId(host)))?;
@@ -803,7 +826,7 @@ impl<B: Board> Robot<B> {
                 interrupt,
             } => self.remove_game(&id, expected, interrupt)?,
             Request::Next(id) => {
-                self.slot(&id).ok_or(Trouble::Changed)?;
+                unblocked(self.slot(&id).ok_or(Trouble::Changed)?.block())?;
                 self.record.next = Some(id);
                 self.save()?;
             }
@@ -851,11 +874,15 @@ impl<B: Board> Robot<B> {
     fn install(&mut self, by: u16, install: &Install, file: Vec<u8>) -> Result<(), Trouble> {
         self.check_install(install)?;
         let id = &install.id;
-        let package = match self.slot(id) {
-            Some(installed) => installed.prepare(file.as_slice())?,
-            None => Package::verify(file.as_slice())?,
-        };
-        if Hex(package.fingerprint()) != install.fingerprint || package.manifest().id != *id {
+        let mut slot = Slot::new(
+            id,
+            self.profile.capabilities,
+            self.profile.draw,
+            self.slot_limits(),
+            self.registry.clone(),
+        )?;
+        let package = self.slot(id).unwrap_or(&slot).prepare(file.as_slice())?;
+        if Hex(package.fingerprint()) != install.fingerprint {
             return Err(Trouble::Damaged);
         }
         let author = Hex(package.author_key());
@@ -867,13 +894,6 @@ impl<B: Board> Robot<B> {
             .store(File::Staged(id), &file)
             .map_err(|_| Trouble::Storage)?;
         self.stop_games()?;
-        let mut slot = Slot::new(
-            id,
-            self.profile.capabilities,
-            self.profile.draw,
-            self.slot_limits(),
-            self.registry.clone(),
-        )?;
         self.brief(&mut slot);
         let by = Reauthenticated(DeviceId(by));
         let launched = slot.install(by, file, |game, action| self.board.perform(game, action));
@@ -881,7 +901,6 @@ impl<B: Board> Robot<B> {
         launched?;
         self.board.promote(id).map_err(|_| Trouble::Storage)?;
         self.shelve(slot)?;
-        self.record.authors.insert(id.clone(), author);
         self.keep_next();
         self.save()
     }
@@ -913,6 +932,7 @@ impl<B: Board> Robot<B> {
             }
             enforced = enforced.and(result);
         }
+        self.keep_next();
         self.recall_unfinished = stored.is_err() || enforced.is_err();
         stored.map_err(|_| Trouble::Storage)?;
         enforced?;
@@ -956,8 +976,20 @@ impl<B: Board> Robot<B> {
     }
 }
 
+pub(crate) fn unblocked(block: Option<Block<'_>>) -> Result<(), Trouble> {
+    match block {
+        Some(Block::Recalled { .. }) => Err(Trouble::Recalled),
+        Some(Block::Incompatible { .. }) => Err(Trouble::Incompatible),
+        None => Ok(()),
+    }
+}
+
 fn clamp(bytes: usize) -> u32 {
     u32::try_from(bytes).unwrap_or(u32::MAX)
+}
+
+fn short(name: &str) -> String {
+    name.chars().take(80).collect()
 }
 
 fn installed(shelf: &Shelf) -> Option<Installed> {
@@ -965,12 +997,11 @@ fn installed(shelf: &Shelf) -> Option<Installed> {
     let manifest = game.manifest();
     Some(Installed {
         id: shelf.id.clone(),
-        title: manifest.title.clone(),
-        author: manifest.author.clone(),
+        title: short(&manifest.title),
+        author: short(&manifest.author),
         author_key: Hex(game.author_key()),
         version: manifest.version,
         fingerprint: Hex(game.fingerprint()),
-        report_url: manifest.report_url.clone(),
         settings: shelf.slot.tuning().map(Settings::from),
         blocked: shelf.slot.block().map(|block| match block {
             Block::Recalled { reason } | Block::Incompatible { reason, .. } => reason.to_owned(),

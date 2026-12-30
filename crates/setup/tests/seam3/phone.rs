@@ -205,7 +205,9 @@ impl Phone {
     }
 
     pub fn restart(mut self) -> Result<Self> {
-        self.adult = None;
+        if let Some(adult) = self.adult.take() {
+            adult.close();
+        }
         Self::open(self.vault.clone(), self.folder.clone(), self.notices)
     }
 
