@@ -1,5 +1,6 @@
 use core::fmt;
 
+use crate::access::{AccessEvent, VoiceLink};
 use crate::collections::FixedList;
 use crate::ids::{ActionId, ListenId, QuestionId, ReplyId};
 use crate::quiz::ConfigError;
@@ -24,6 +25,7 @@ pub struct TargetCapabilities {
     pub voice_input: bool,
     pub listening_indicator: bool,
     pub head_motion: bool,
+    pub requires_visible_window: bool,
 }
 
 impl TargetCapabilities {
@@ -34,6 +36,7 @@ impl TargetCapabilities {
             voice_input: true,
             listening_indicator: true,
             head_motion: true,
+            requires_visible_window: false,
         }
     }
 
@@ -44,6 +47,7 @@ impl TargetCapabilities {
             voice_input: true,
             listening_indicator: true,
             head_motion: false,
+            requires_visible_window: true,
         }
     }
 
@@ -110,6 +114,8 @@ pub enum TurnStageKind {
     Listening,
     AwaitingHost,
     PausedMicOff,
+    WaitingForHost,
+    WaitingForResumeGesture,
     WaitingForRetryGesture,
 }
 
@@ -200,6 +206,7 @@ pub enum Effect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostProposal {
+    pub source: VoiceLink,
     pub listen_id: ListenId,
     pub attempt: RequestAttempt,
     pub verdict: Verdict,
@@ -224,6 +231,7 @@ pub struct TurnContext {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostTurnRequest {
+    pub destination: VoiceLink,
     pub listen_id: ListenId,
     pub attempt: RequestAttempt,
     pub context: TurnContext,
@@ -239,8 +247,43 @@ pub enum ActionFailure {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CriticalIncident {
+    ListeningIndicator,
+    HostIdentity(VoiceLink),
+    UnexpectedCopy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkFailure {
+    Disconnected,
+    PresenceExpired,
+    HostOutOfMemory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameVisibility {
+    Visible,
+    Hidden,
+    Minimized,
+    Locked,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Ready,
+    TimeAdvanced {
+        now_ms: u64,
+    },
+    Access(AccessEvent),
+    HostReady(VoiceLink),
+    CriticalIncident(CriticalIncident),
+    ProtectionRestored,
+    LinkLost {
+        link: VoiceLink,
+        cause: LinkFailure,
+    },
+    GameVisibility(GameVisibility),
     WakeGesture,
     StopGesture,
     ActionCompleted {
@@ -256,11 +299,9 @@ pub enum Event {
     SilenceTimeout {
         listen_id: ListenId,
     },
-    PauseListenElapsed {
-        listen_id: ListenId,
-    },
     HostProposal(HostProposal),
     HostMalformed {
+        source: VoiceLink,
         listen_id: ListenId,
         attempt: RequestAttempt,
     },
@@ -277,11 +318,14 @@ pub enum Action {
         prompt: SpokenPrompt,
     },
     StopSpeech,
+    StopSending,
+    AlertAdult(CriticalIncident),
     SetIndicator {
         action_id: ActionId,
         indicator: ListeningIndicator,
     },
     OpenMic {
+        destination: VoiceLink,
         action_id: ActionId,
         listen_id: ListenId,
         mode: ListenMode,
@@ -290,6 +334,11 @@ pub enum Action {
         listen_id: Option<ListenId>,
     },
     RequestHostTurn(HostTurnRequest),
+    RequestPauseCommand {
+        destination: VoiceLink,
+        listen_id: ListenId,
+        attempt: RequestAttempt,
+    },
     ClearExchange {
         listen_id: Option<ListenId>,
     },
@@ -328,6 +377,8 @@ pub enum BatchRejection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepNotice {
+    AccessDenied,
+    ControllerLimitReached,
     BatchRejected {
         listen_id: ListenId,
         attempt: RequestAttempt,
