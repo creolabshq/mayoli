@@ -134,7 +134,7 @@ Créez un `Registry` avec la clé publique de Mayoli intégrée au logiciel et l
 1. `Registry::apply` vérifie la liste et renvoie le registre suivant, sans modifier l’actuel. `Error::Version` signale une liste déjà connue ou plus ancienne.
 2. Enregistrez les octets signés par remplacement atomique.
 3. Passez le registre suivant à `Slot::enforce` sur chaque slot, même si l’enregistrement a échoué. Il exécute l’arrêt nécessaire comme `stop`.
-4. Si tout a réussi, gardez le registre suivant pour les prochains slots et confirmez sa `revision` à l’expéditeur. Sinon, gardez l’actuel, ne créez aucun slot et recommencez avec les mêmes octets.
+4. Si tout a réussi, gardez le registre suivant pour les prochains slots et confirmez sa `revision` à l’expéditeur. Sinon, gardez l’actuel, ne créez aucun slot et recommencez avec les mêmes octets. D’ici là, n’acceptez aucune autre liste, sauf une plus récente qui garde tous les rappels de la liste inachevée.
 
 `Slot::block` donne l’explication à afficher et la version compatible éventuelle.
 
