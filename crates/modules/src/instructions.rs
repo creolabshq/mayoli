@@ -1,10 +1,10 @@
 use alloc::string::String;
-use core::fmt::{self, Write};
+use core::fmt::{self, Display, Write};
 use mayoli_core::{
     BABY_ANIMALS_CATALOG, DialogueAnswer, QUESTION_CAT, QUESTION_COW, QUESTION_DOG, quiz_entry,
 };
 
-use crate::{Error, quiz::Animal};
+use crate::{Error, MAX_COMPUTED_BYTES, quiz::Animal};
 
 pub const MAX_TURN_BYTES: usize = 15_000;
 
@@ -27,6 +27,14 @@ pub fn dialogue_choices(words: &[String]) -> impl Iterator<Item = (char, &str, D
     ('A'..='Z')
         .zip(answers)
         .map(|(letter, (word, answer))| (letter, word, answer))
+}
+
+pub fn computed(data: &mut impl Write, value: Option<impl Display>) -> fmt::Result {
+    data.write_str(". Données calculées par le jeu : ")?;
+    match value {
+        Some(value) => write!(data, "« {value} »"),
+        None => data.write_str("indisponibles"),
+    }
 }
 
 impl<W: Write + Default> Instructions<W> {
@@ -181,8 +189,15 @@ impl Write for Bytes {
 }
 
 impl Instructions<Bytes> {
-    pub(crate) fn check(text: Result<Self, fmt::Error>) -> Result<(), Error> {
-        let text = text.map_err(|_| Error::Resources)?;
+    pub(crate) fn check(text: Result<Self, fmt::Error>, computes: bool) -> Result<(), Error> {
+        let mut text = text.map_err(|_| Error::Resources)?;
+        if computes {
+            computed(
+                &mut text.data,
+                Some(format_args!("{:MAX_COMPUTED_BYTES$}", "")),
+            )
+            .map_err(|_| Error::Resources)?;
+        }
         if text.rules.0 + text.data.0 > MAX_TURN_BYTES {
             return Err(Error::Resources);
         }

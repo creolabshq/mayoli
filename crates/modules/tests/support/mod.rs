@@ -1,9 +1,11 @@
 use crate::voice::{self, CONTROLLER, LAN};
+use ed25519_dalek::SigningKey;
 use mayoli_core::{
     Action, DrawStrategy, Event, GameVisibility, HostTurnRequest, MicState, Reauthenticated,
     SpokenPrompt, StepOutput, TargetCapabilities,
 };
-use mayoli_modules::{Error, Gesture, Limits, Slot};
+use mayoli_modules::{Error, Gesture, Limits, Part, Registry, Slot, Target, pack};
+use serde_json::Value;
 
 pub const ADULT: Reauthenticated = Reauthenticated(CONTROLLER);
 
@@ -13,8 +15,17 @@ pub fn echo_slot<'a>() -> Result<Slot<'a>, Error> {
         Limits {
             file: 400_000,
             storage: 800_000,
+            fuel: 10_000,
         },
     )
+}
+
+pub fn mayoli_key() -> SigningKey {
+    SigningKey::from_bytes(&[9; 32])
+}
+
+pub fn registry(target: Target) -> Registry {
+    Registry::new(mayoli_key().verifying_key().to_bytes(), target)
 }
 
 pub fn connected_slot<'a>(id: &str, limits: Limits) -> std::result::Result<Slot<'a>, Error> {
@@ -23,16 +34,38 @@ pub fn connected_slot<'a>(id: &str, limits: Limits) -> std::result::Result<Slot<
         TargetCapabilities::desktop(),
         DrawStrategy::CatalogOrder,
         limits,
+        registry(Target::Desktop),
     )?;
-    dispatch(&mut slot, Event::TimeAdvanced { now_ms: 0 })?;
+    connect(&mut slot)?;
+    Ok(slot)
+}
+
+pub fn connect(slot: &mut Slot<'_>) -> Result<(), Error> {
+    dispatch(slot, Event::TimeAdvanced { now_ms: 0 })?;
     for event in voice::pair_and_select(LAN.host) {
-        dispatch(&mut slot, event)?;
+        dispatch(slot, event)?;
     }
     let grant = voice::grant(slot.access(), CONTROLLER, LAN);
-    dispatch(&mut slot, grant)?;
-    dispatch(&mut slot, Event::GameVisibility(GameVisibility::Visible))?;
-    dispatch(&mut slot, Event::HostReady(LAN))?;
-    Ok(slot)
+    dispatch(slot, grant)?;
+    dispatch(slot, Event::GameVisibility(GameVisibility::Visible))?;
+    dispatch(slot, Event::HostReady(LAN))?;
+    Ok(())
+}
+
+pub fn computing(manifest: &Value, wat: &str) -> Result<Vec<u8>, Error> {
+    let mut manifest = manifest.clone();
+    manifest["contract"] = Value::from(2);
+    let wasm = wat::parse_str(wat).map_err(|_| Error::Compute)?;
+    pack(
+        &SigningKey::from_bytes(&[1; 32]),
+        &manifest.to_string(),
+        |part| {
+            Ok(match part {
+                Part::Compute => wasm.clone(),
+                Part::Reply(_) => vec![20; 800],
+            })
+        },
+    )
 }
 
 pub fn capture(slot: &mut Slot<'_>) -> Result<HostTurnRequest, Error> {

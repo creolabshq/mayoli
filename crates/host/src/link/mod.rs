@@ -6,6 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use mayoli_core::{
     Action, Core, Event, HostProposal, ListenId, Route, StepOutput, TurnStageKind, VoiceLink,
 };
+use mayoli_modules::MAX_COMPUTED_BYTES;
 use snow::{Builder, HandshakeState, TransportState};
 pub use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
@@ -104,6 +105,7 @@ impl Recording {
 
 pub struct Capture {
     pub action: Action,
+    pub computed: Zeroizing<String>,
     pub samples: Zeroizing<Vec<i16>>,
     pub clipped: bool,
 }
@@ -181,10 +183,9 @@ impl HostLink {
         let mut header = Zeroizing::new([0; HEADER]);
         stream.read_exact(&mut frame).map_err(|_| Error::Link)?;
         self.transport.read_message(&frame, header.as_mut())?;
-        let (action, count, clipped) = wire::request(&header, self.link)?;
-        if !(1..=MAX_SAMPLES).contains(&count) {
-            return Err(Error::Link);
-        }
+        let request = wire::request(&header, self.link)?;
+        let count = request.samples;
+        let computed = self.computed(&mut stream, request.computed)?;
         let mut samples = Zeroizing::new(Vec::new());
         samples
             .try_reserve_exact(count)
@@ -203,10 +204,27 @@ impl HostLink {
             );
         }
         Ok(Capture {
-            action,
+            action: request.action,
+            computed,
             samples,
-            clipped,
+            clipped: request.clipped,
         })
+    }
+
+    fn computed(&mut self, stream: &mut impl Read, len: usize) -> Result<Zeroizing<String>, Error> {
+        let mut text = Zeroizing::new(String::new());
+        if len == 0 {
+            return Ok(text);
+        }
+        let mut encrypted = [0; MAX_COMPUTED_BYTES + TAG];
+        let mut bytes = Zeroizing::new([0; MAX_COMPUTED_BYTES]);
+        let block = &mut encrypted[..len + TAG];
+        stream.read_exact(block).map_err(|_| Error::Link)?;
+        self.transport.read_message(block, bytes.as_mut())?;
+        text.try_reserve_exact(len)
+            .map_err(|_| Error::OutOfMemory)?;
+        text.push_str(std::str::from_utf8(&bytes[..len]).map_err(|_| Error::Link)?);
+        Ok(text)
     }
 
     pub fn reply(
@@ -249,17 +267,31 @@ impl TargetLink {
     pub fn send(
         &mut self,
         action: Action,
+        computed: &str,
         recording: &Recording,
         mut stream: impl Write,
     ) -> Result<(), Error> {
         let count = recording.samples()?.len();
         let mut header = Zeroizing::new([0; HEADER]);
-        wire::write_request(&mut header, self.link, action, recording, count as u32)?;
-        let mut encrypted = [0; BLOCK * 2 + TAG];
+        wire::write_request(
+            &mut header,
+            self.link,
+            action,
+            computed,
+            recording,
+            count as u32,
+        )?;
+        let mut encrypted = [0; MAX_COMPUTED_BYTES + TAG];
         let len = self
             .transport
             .write_message(header.as_ref(), &mut encrypted)?;
         recording.write(&mut stream, &encrypted[..len])?;
+        if !computed.is_empty() {
+            let len = self
+                .transport
+                .write_message(computed.as_bytes(), &mut encrypted)?;
+            recording.write(&mut stream, &encrypted[..len])?;
+        }
         for offset in (0..count).step_by(BLOCK) {
             let len = {
                 let pcm = recording.samples()?;

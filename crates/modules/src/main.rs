@@ -5,8 +5,10 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use ed25519_dalek::SigningKey;
-use mayoli_core::ReplyId;
-use mayoli_modules::{MAX_CLIP_BYTES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, Package, pack};
+use mayoli_modules::{
+    MAX_CLIP_BYTES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_NOTICES_BYTES, Package, Part, pack,
+    sign_notices,
+};
 use tempfile::{TempPath, tempdir_in};
 use zeroize::Zeroizing;
 
@@ -18,17 +20,18 @@ fn main() -> Result {
         [cmd, folder, file] if cmd == "pack" => {
             let path = Path::new(folder);
             let json = String::from_utf8(read(path.join("game.json"), MAX_MANIFEST_BYTES)?)?;
-            let mut seed = Zeroizing::new([0; 32]);
-            let mut input = io::stdin().lock();
-            input.read_exact(&mut *seed)?;
-            if input.read(&mut [0])? != 0 {
-                return Err("expected exactly 32 seed bytes on stdin".into());
-            }
-            let bytes = pack(&SigningKey::from_bytes(&seed), &json, |id| {
-                read(path.join(format!("{id}.pcm")), MAX_CLIP_BYTES)
-                    .map_err(|_| mayoli_modules::Error::Reply(id))
+            let bytes = pack(&signing_key()?, &json, |part| {
+                read(path.join(file_name(part)), MAX_CLIP_BYTES).map_err(|_| match part {
+                    Part::Compute => mayoli_modules::Error::Compute,
+                    Part::Reply(id) => mayoli_modules::Error::Reply(id),
+                })
             })?;
             Package::verify(&bytes)?;
+            publish(Path::new(file), |path| write(path, &bytes))?;
+        }
+        [cmd, json, file] if cmd == "notices" => {
+            let json = String::from_utf8(read(json, MAX_NOTICES_BYTES)?)?;
+            let bytes = sign_notices(&signing_key()?, &json)?;
             publish(Path::new(file), |path| write(path, &bytes))?;
         }
         [cmd, file] if cmd == "verify" => {
@@ -60,22 +63,37 @@ fn main() -> Result {
             publish(Path::new(folder), |path| {
                 fs::create_dir(path)?;
                 write(path.join("game.json"), package.manifest_json())?;
-                for reply in &package.manifest().replies {
-                    let samples = package
-                        .clip(ReplyId(reply.id))
-                        .ok_or(mayoli_modules::Error::Reply(reply.id))?;
-                    write(path.join(format!("{}.pcm", reply.id)), samples)?;
+                for part in package.manifest().parts() {
+                    let content = package.part(part).ok_or(mayoli_modules::Error::Format)?;
+                    write(path.join(file_name(part)), content)?;
                 }
                 Ok(())
             })?;
         }
         _ => {
             return Err(
-                "usage: mayoli-module pack DIR FILE < SEED | verify FILE | unpack FILE DIR".into(),
+                "usage: mayoli-module pack DIR FILE < SEED | verify FILE | unpack FILE DIR | notices JSON FILE < SEED".into(),
             );
         }
     }
     Ok(())
+}
+
+fn signing_key() -> std::result::Result<SigningKey, Box<dyn Error>> {
+    let mut seed = Zeroizing::new([0; 32]);
+    let mut input = io::stdin().lock();
+    input.read_exact(&mut *seed)?;
+    if input.read(&mut [0])? != 0 {
+        return Err("expected exactly 32 seed bytes on stdin".into());
+    }
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn file_name(part: Part) -> String {
+    match part {
+        Part::Compute => "compute.wasm".into(),
+        Part::Reply(id) => format!("{id}.pcm"),
+    }
 }
 
 fn publish(destination: &Path, prepare: impl FnOnce(&Path) -> Result) -> Result {

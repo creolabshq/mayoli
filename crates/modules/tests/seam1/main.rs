@@ -1,8 +1,10 @@
 mod activation;
+mod compute;
 mod continuity;
 #[cfg(feature = "cli")]
 mod proof;
 mod quiz;
+mod recalls;
 #[path = "../support/mod.rs"]
 pub mod support;
 #[path = "../../../core/tests/support/voice.rs"]
@@ -14,7 +16,7 @@ use mayoli_modules::{Error, Limits, Package, Slot, pack};
 use serde_json::{Value, json};
 use support::{ADULT, connected_slot, dispatch, settle};
 
-type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn slot<'a>() -> std::result::Result<Slot<'a>, Error> {
     connected_slot(
@@ -22,6 +24,7 @@ fn slot<'a>() -> std::result::Result<Slot<'a>, Error> {
         Limits {
             file: 30_000,
             storage: 30_000,
+            fuel: 10_000,
         },
     )
 }

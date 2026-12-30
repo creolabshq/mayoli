@@ -23,7 +23,12 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile = { workspace = true, optional = true }
+wasmi.workspace = true
+wasmparser.workspace = true
 zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+wat.workspace = true
 
 [lints]
 workspace = true
