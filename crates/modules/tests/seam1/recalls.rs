@@ -11,8 +11,8 @@ use mayoli_core::{
     RequestAttempt, SpokenPrompt, TargetCapabilities, Verdict,
 };
 use mayoli_modules::{
-    Answer, Block, Compatible, Error, Limits, MAX_NOTICES_BYTES, Package, Registry, Slot, Target,
-    pack, sign_notices,
+    Answer, Block, Compatible, Error, Hex, Limits, MAX_NOTICES_BYTES, Package, Registry, Slot,
+    Target, pack, sign_notices,
 };
 use serde_json::{Value, json};
 
@@ -23,11 +23,7 @@ const LIMITS: Limits = Limits {
 };
 
 fn hex(bytes: &[u8]) -> std::result::Result<String, Error> {
-    Ok(Package::verify(bytes)?
-        .fingerprint()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(Hex(Package::verify(bytes)?.fingerprint()).to_string())
 }
 
 fn notices(revision: u32, recalls: &[&[u8]], others: Value) -> Result<Vec<u8>> {

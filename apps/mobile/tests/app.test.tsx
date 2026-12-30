@@ -1,0 +1,179 @@
+import { fireEvent, screen } from "@testing-library/react-native";
+import { getDocumentAsync } from "expo-document-picker";
+import { renderRouter } from "expo-router/testing-library";
+import { Linking } from "react-native";
+
+import type { State } from "../src/native/core";
+import { colors } from "../src/theme";
+import { empty, publish, robot, sent, sheet, store, withRobot } from "./mayoli";
+
+jest.mock("expo-document-picker", () => ({ getDocumentAsync: jest.fn() }));
+
+const show = (state: State | null, initialUrl: string) => {
+  store(state);
+  return renderRouter("src/app", { initialUrl });
+};
+
+const press = (label: string) => fireEvent.press(screen.getByRole("button", { name: label }));
+const type = (label: string, text: string) =>
+  fireEvent.changeText(screen.getByLabelText(label), text);
+
+test("an adult joins the robot, types the code once and gives it the home network", async () => {
+  await show(empty, "/pair");
+  await type("Mot de passe du Wi-Fi provisoire", "provisoire");
+  await press("Rejoindre le Wi-Fi du robot");
+  await type("Code à 6 chiffres", "123 456");
+  await type("Nom de ce téléphone", "Téléphone de Camille");
+  await press("Associer");
+  expect(sent.slice(1)).toEqual([
+    { type: "joinRobotWifi", password: "provisoire" },
+    { type: "pair", address: null, code: "123456", name: "Téléphone de Camille" },
+  ]);
+
+  await publish({ ...empty, pairing: "waiting" });
+  expect(screen.getByRole("alert")).toHaveTextContent(/Autorisez maintenant ce téléphone/);
+  await publish({ ...empty, pairing: { failed: "code" } });
+  expect(screen.getByRole("alert")).toHaveTextContent(/Ce code ne convient pas/);
+
+  const joined = { joined: robot.key };
+  await publish({ ...withRobot({}, { address: null }), pairing: joined });
+  await type("Nom du Wi-Fi", "Maison");
+  await type("Mot de passe du Wi-Fi", "secret");
+  await press("Envoyer au robot");
+  expect(sent.at(-1)).toEqual({
+    type: "setWifi",
+    robot: robot.key,
+    ssid: "Maison",
+    password: "secret",
+  });
+  await publish({ ...withRobot({}), pairing: joined });
+  expect(screen).toHavePathname(`/robot/${robot.key}`);
+});
+
+test("a link that looks like a button keeps its contrast and opens its screen", async () => {
+  await show(empty, "/");
+  expect(screen.getByRole("button", { name: "Associer un robot" })).toHaveStyle({
+    backgroundColor: colors.accent,
+  });
+  await press("Associer un robot");
+  expect(screen).toHavePathname("/pair");
+});
+
+test("each voice route asks for its own consent and the phone is never offered as a host", async () => {
+  await show(withRobot({}, { host: null }), `/robot/${robot.key}/voice`);
+  expect(screen.queryByText(/Téléphone de Camille/)).toBeNull();
+  await press("Choisir « Ordinateur du salon »");
+  expect(sent).toEqual([{ type: "selectHost", robot: robot.key, device: 2 }]);
+
+  await publish(withRobot({}, { routes: { lan: true, tailscale: false } }));
+  expect(
+    screen.getByText("Micro autorisé. Il s’ouvre seulement quand Mayoli écoute."),
+  ).toBeOnTheScreen();
+  await press("Autoriser la voix par Tailscale");
+  await press("Retirer l’accord pour le réseau de la maison");
+  expect(sent.slice(1)).toEqual([
+    { type: "authorize", robot: robot.key, host: 2, network: "tailscale", revision: 7 },
+    { type: "revoke", robot: robot.key, host: 2, network: "lan" },
+  ]);
+  await publish(withRobot({}, { listening: true }));
+  expect(screen.getByText("Mayoli écoute")).toBeOnTheScreen();
+});
+
+test("a planned change waits, can stop the game, be cancelled or be tried again", async () => {
+  const install = {
+    id: 4,
+    plan: {
+      type: "install",
+      fingerprint: sheet.fingerprint,
+      game: sheet.id,
+      title: sheet.title,
+      version: 2,
+      expected: null,
+    },
+    trouble: null,
+  } as const;
+  const url = `/robot/${robot.key}`;
+  await show(withRobot({ reach: "offline", changes: [install] }), url);
+  expect(screen.getByText(/s’appliquera quand le robot répondra/)).toBeOnTheScreen();
+  expect(screen.queryByRole("button", { name: "Arrêter et appliquer" })).toBeNull();
+  await publish(withRobot({ changes: [install] }, { playing: true }));
+  await press("Arrêter et appliquer");
+  await publish(withRobot({ changes: [{ ...install, trouble: "launch" }] }));
+  expect(screen.getByRole("alert")).toHaveTextContent(/La version précédente reste en place/);
+  await press("Réessayer");
+  await press("Annuler ce changement");
+  expect(sent).toEqual([
+    { type: "apply", robot: robot.key, change: 4, stop: true },
+    { type: "apply", robot: robot.key, change: 4, stop: false },
+    { type: "cancel", robot: robot.key, change: 4 },
+  ]);
+});
+
+test("a new device is named before the adult lets it in", async () => {
+  const key = "ef".repeat(32);
+  const candidate = { name: "Portable", key, controller: false };
+  await show(withRobot({}, { candidate }), `/robot/${robot.key}`);
+  expect(screen.getByText(/« Portable » demande à comprendre la voix/)).toBeOnTheScreen();
+  await press("Autoriser « Portable »");
+  await press("Refuser");
+  expect(sent).toEqual([
+    { type: "approve", robot: robot.key, key },
+    { type: "refuse", robot: robot.key, key },
+  ]);
+});
+
+test("games come from the official folders or from a file on the phone", async () => {
+  const openURL = jest.spyOn(Linking, "openURL").mockResolvedValue();
+  jest.mocked(getDocumentAsync).mockResolvedValue({
+    canceled: false,
+    assets: [{ uri: "file:///cache/%C3%89cho.mayoli", name: "Écho.mayoli", lastModified: 0 }],
+  });
+  await show(empty, "/games");
+  await press("Trouver un jeu");
+  expect(openURL).toHaveBeenCalledWith("https://github.com/creolabshq/mayoli/tree/main/modules");
+  await press("Importer un fichier");
+  expect(sent).toEqual([{ type: "import", path: "/cache/Écho.mayoli" }]);
+});
+
+test("a recalled game shows the reason and its reference but no installation", async () => {
+  const state = withRobot({
+    offers: [{ fingerprint: sheet.fingerprint, installed: false, trouble: "recalled" }],
+    recallPending: true,
+  });
+  const recalled = { ...sheet, blocked: "Consigne dangereuse" };
+  await show({ ...state, library: [recalled] }, `/game/${sheet.fingerprint}`);
+  expect(screen.getByRole("alert")).toHaveTextContent(/Consigne dangereuse/);
+  expect(screen.queryByRole("button", { name: "Installer" })).toBeNull();
+  expect(screen.getByText(sheet.fingerprint, { exact: false })).toBeOnTheScreen();
+  expect(sent).toEqual([]);
+});
+
+test("an easier or harder quiz never asks for more questions than it has", async () => {
+  const settings = {
+    questions: 9,
+    difficulty: "easy",
+    attempts: 2,
+    hints: 1,
+    points_after_hint: 1,
+  } as const;
+  const games = [{ ...sheet, settings }];
+  await show(withRobot({}, { games }), `/robot/${robot.key}/quiz?game=${sheet.id}`);
+  await fireEvent.press(screen.getByRole("radio", { name: "Difficile" }));
+  await press("Enregistrer");
+  expect(sent).toEqual([
+    {
+      type: "tune",
+      robot: robot.key,
+      game: sheet.id,
+      settings: { ...settings, difficulty: "hard", questions: 6 },
+    },
+  ]);
+});
+
+test("a locked vault stops everything until the adult tries again", async () => {
+  await show(null, "/");
+  expect(screen.getByRole("alert")).toHaveTextContent(/inaccessibles/);
+  store({ ...empty, trouble: "consent" });
+  await press("Réessayer");
+  expect(screen.getByText(/Rien n’a changé/)).toBeOnTheScreen();
+});

@@ -1,0 +1,5 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": { "modules": ["MayoliModule"] },
+  "android": { "modules": ["ch.creolabs.mayoli.MayoliModule"] }
+}

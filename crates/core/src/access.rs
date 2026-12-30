@@ -50,6 +50,7 @@ pub enum Configuration {
     InviteHost { host: DeviceId, invitation: CodeId },
     Authorize { link: VoiceLink, revision: u64 },
     Revoke(VoiceLink),
+    Remove(DeviceId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,6 +182,16 @@ impl Access {
                 self.set_grant(link, true)
             }
             Configuration::Revoke(link) => self.set_grant(link, false),
+            Configuration::Remove(device) => {
+                let controlled = self.controllers.remove(&device);
+                if self.host == Some(device) {
+                    self.revoke_voice();
+                    self.host = None;
+                } else if !controlled {
+                    return Err(StepNotice::AccessDenied);
+                }
+                Ok(())
+            }
         }
     }
 

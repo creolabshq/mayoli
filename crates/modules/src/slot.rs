@@ -147,6 +147,17 @@ impl<'a> Slot<'a> {
         snapshot
     }
 
+    pub fn tuning(&self) -> Option<QuizConfig> {
+        matches!(self.active()?.manifest().game, Game::Quiz { .. }).then(|| self.core.config())
+    }
+
+    pub fn tune(&mut self, config: QuizConfig) -> Result<(), Error> {
+        if self.tuning().is_none() || self.pending.is_some() || !self.core.reconfigure(config) {
+            return Err(Error::Launch);
+        }
+        Ok(())
+    }
+
     pub fn compute(&self, context: &TurnContext) -> Result<String, Error> {
         self.active()
             .ok_or(Error::Launch)?

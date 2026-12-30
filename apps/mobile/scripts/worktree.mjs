@@ -1,0 +1,204 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { homedir, platform } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const app = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const root = resolve(app, "../..");
+const target = join(root, "target");
+const nativeModule = join(app, "modules/mayoli");
+const [command, ...options] = process.argv.slice(2);
+const offset = createHash("sha256").update(root).digest().readUInt16BE() % 1000;
+const metroPort = String(8100 + offset);
+const robotPort = String(47200 + offset);
+const release = options.includes("--release");
+const profile = release ? "release" : "debug";
+
+const run = (program, args, { cwd = app, env = {} } = {}) => {
+  const { status, error } = spawnSync(program, args, {
+    cwd,
+    env: { ...process.env, RCT_METRO_PORT: metroPort, EXPO_NO_TELEMETRY: "1", ...env },
+    stdio: "inherit",
+    shell: platform() === "win32",
+  });
+  if (error) throw error;
+  if (status !== 0) process.exit(status ?? 1);
+};
+
+const option = (name) => options.find((o) => o.startsWith(`--${name}=`))?.slice(name.length + 3);
+const cargo = (args, env) => run("cargo", args, { cwd: root, env });
+
+const compile = (triple, env) => {
+  run("rustup", ["target", "add", triple]);
+  cargo(
+    [
+      "build",
+      "--locked",
+      "-p",
+      "mayoli-mobile",
+      "--target",
+      triple,
+      ...(release ? ["--release"] : []),
+    ],
+    env,
+  );
+  return join(target, triple, profile);
+};
+
+const bindings = (library, language) => {
+  const output = join(target, "bindings", language);
+  rmSync(output, { recursive: true, force: true });
+  cargo([
+    "run",
+    "--locked",
+    "-p",
+    "mayoli-mobile",
+    "--features",
+    "bindgen",
+    "--bin",
+    "bindgen",
+    "--",
+    "generate",
+    library,
+    "--language",
+    language,
+    "--out-dir",
+    output,
+    "--no-format",
+  ]);
+  return output;
+};
+
+const rustForIos = () => {
+  const ios = join(nativeModule, "ios");
+  const triples = ["aarch64-apple-ios-sim", "aarch64-apple-ios"];
+  const libraries = triples.map((triple) => join(compile(triple), "libmayoli_mobile.a"));
+  const swift = bindings(libraries[0], "swift");
+  const headers = join(swift, "headers");
+  mkdirSync(headers);
+  renameSync(join(swift, "mayoli_mobileFFI.h"), join(headers, "mayoli_mobileFFI.h"));
+  renameSync(join(swift, "mayoli_mobileFFI.modulemap"), join(headers, "module.modulemap"));
+  const framework = join(ios, "MayoliRust.xcframework");
+  rmSync(framework, { recursive: true, force: true });
+  run("xcodebuild", [
+    "-create-xcframework",
+    ...libraries.flatMap((library) => ["-library", library, "-headers", headers]),
+    "-output",
+    framework,
+  ]);
+  cpSync(join(swift, "mayoli_mobile.swift"), join(ios, "generated/mayoli_mobile.swift"));
+};
+
+const androidSdk =
+  process.env.ANDROID_HOME ??
+  {
+    darwin: join(homedir(), "Library/Android/sdk"),
+    win32: join(process.env.LOCALAPPDATA ?? "", "Android/Sdk"),
+  }[platform()] ??
+  join(homedir(), "Android/Sdk");
+
+const rustForAndroid = () => {
+  const generated = join(nativeModule, "android/build/generated");
+  const ndk = join(androidSdk, "ndk/27.1.12297006/toolchains/llvm/prebuilt");
+  const tools = join(
+    ndk,
+    readdirSync(ndk).find((name) => !name.startsWith(".")),
+    "bin",
+  );
+  const suffix = platform() === "win32" ? ".cmd" : "";
+  const libraries = [
+    ["aarch64-linux-android", "arm64-v8a"],
+    ["x86_64-linux-android", "x86_64"],
+  ].map(([triple, abi]) => {
+    const variable = `CARGO_TARGET_${triple.toUpperCase().replaceAll("-", "_")}`;
+    const folder = compile(triple, {
+      [`${variable}_LINKER`]: join(tools, `${triple}29-clang${suffix}`),
+      [`${variable}_RUSTFLAGS`]: "-C link-arg=-Wl,-z,max-page-size=16384",
+    });
+    const library = join(folder, "libmayoli_mobile.so");
+    cpSync(library, join(generated, "jniLibs", abi, "libmayoli_mobile.so"));
+    return library;
+  });
+  const kotlin = join(generated, "uniffi");
+  rmSync(kotlin, { recursive: true, force: true });
+  cpSync(bindings(libraries[0], "kotlin"), kotlin, { recursive: true });
+};
+
+const prebuild = (system) =>
+  run("pnpm", ["exec", "expo", "prebuild", "--clean", "--platform", system, "--no-install"], {
+    env: { EXPO_NO_GIT_STATUS: "1" },
+  });
+
+const signingForIos = () => {
+  const { MAYOLI_IOS_TEAM, MAYOLI_IOS_PROFILE, MAYOLI_IOS_IDENTITY } = process.env;
+  if (!MAYOLI_IOS_TEAM) return ["-allowProvisioningUpdates"];
+  return [
+    "CODE_SIGN_STYLE=Manual",
+    `DEVELOPMENT_TEAM=${MAYOLI_IOS_TEAM}`,
+    `PROVISIONING_PROFILE_SPECIFIER=${MAYOLI_IOS_PROFILE}`,
+    `CODE_SIGN_IDENTITY=${MAYOLI_IOS_IDENTITY ?? "Apple Development"}`,
+  ];
+};
+
+const commands = {
+  start: () => run("pnpm", ["exec", "expo", "start", "--dev-client", "--port", metroPort]),
+  robot: () =>
+    cargo([
+      "run",
+      "-p",
+      "mayoli-setup",
+      "--example",
+      "robot",
+      "--",
+      option("address") ?? `127.0.0.1:${robotPort}`,
+    ]),
+  rust: () => {
+    if (!options.includes("--android")) rustForIos();
+    if (!options.includes("--ios")) rustForAndroid();
+  },
+  ios: () => {
+    rustForIos();
+    prebuild("ios");
+    run("pod", ["install"], { cwd: join(app, "ios") });
+    const device = options.includes("--device");
+    run("xcodebuild", [
+      "-workspace",
+      "ios/Mayoli.xcworkspace",
+      "-scheme",
+      "Mayoli",
+      "-configuration",
+      release ? "Release" : "Debug",
+      "-sdk",
+      device ? "iphoneos" : "iphonesimulator",
+      "-destination",
+      device ? "generic/platform=iOS" : "generic/platform=iOS Simulator",
+      "-derivedDataPath",
+      join(target, "ios"),
+      "-quiet",
+      ...(device ? signingForIos() : ["ARCHS=arm64"]),
+      "build",
+    ]);
+  },
+  android: () => {
+    rustForAndroid();
+    prebuild("android");
+    run(
+      join(app, "android", platform() === "win32" ? "gradlew.bat" : "gradlew"),
+      [
+        "--no-daemon",
+        release ? "assembleRelease" : "assembleDebug",
+        `-PreactNativeDevServerPort=${metroPort}`,
+      ],
+      { cwd: join(app, "android"), env: { ANDROID_HOME: androidSdk } },
+    );
+  },
+};
+
+if (!Object.hasOwn(commands, command)) {
+  console.error(`Commandes : ${Object.keys(commands).join(", ")}`);
+  process.exit(1);
+}
+console.log(`Metro ${metroPort}, robot simulé ${robotPort}`);
+commands[command]();

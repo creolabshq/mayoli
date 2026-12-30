@@ -279,6 +279,15 @@ impl Core {
     }
 
     #[must_use]
+    pub fn reconfigure(&mut self, config: QuizConfig) -> bool {
+        let resting = matches!(self.state, State::Resting | State::Booting);
+        if resting {
+            self.config = config;
+        }
+        resting
+    }
+
+    #[must_use]
     pub fn capabilities(&self) -> TargetCapabilities {
         self.capabilities
     }

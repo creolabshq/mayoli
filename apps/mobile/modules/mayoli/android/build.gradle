@@ -1,0 +1,23 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'ch.creolabs.mayoli'
+version = '0.1.0'
+
+android {
+  namespace 'ch.creolabs.mayoli.module'
+  defaultConfig {
+    consumerProguardFiles 'proguard-rules.pro'
+  }
+  sourceSets {
+    main.java.srcDirs += 'build/generated/uniffi'
+    main.jniLibs.srcDirs += 'build/generated/jniLibs'
+  }
+}
+
+dependencies {
+  implementation 'androidx.biometric:biometric:1.1.0'
+  implementation 'net.java.dev.jna:jna:5.17.0@aar'
+}

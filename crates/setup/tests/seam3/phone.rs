@@ -1,0 +1,307 @@
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ed25519_dalek::SigningKey;
+use mayoli_core::{Event, VoiceLink};
+use mayoli_modules::Hex;
+use mayoli_setup::adult::{Adult, Catalog, Command, Pairing, Platform, Reach, RobotView, State};
+use mayoli_setup::{Installed, Service, Status, Trouble};
+use tempfile::TempDir;
+
+use crate::Result;
+use crate::support::{Flash, Toy, WIFI_PASSWORD, lock};
+
+pub const QUIZ: &[u8] = include_bytes!("../../../../modules/bebes-animaux/quiz.mayoli");
+const PATIENCE: Duration = Duration::from_secs(10);
+
+pub fn mayoli() -> SigningKey {
+    SigningKey::from_bytes(&[9; 32])
+}
+
+pub struct Home {
+    pub flash: Arc<Mutex<Flash>>,
+    clock: Arc<AtomicU64>,
+    pub toy: Toy,
+    pub setup_wifi: Option<Service>,
+    pub setup_address: SocketAddr,
+    pub lan: Option<Service>,
+    lan_address: SocketAddr,
+}
+
+impl Home {
+    pub fn new() -> Result<Self> {
+        let (clock, flash) = (Arc::default(), Arc::<Mutex<Flash>>::default());
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let lan_address = std::net::TcpListener::bind(any)?.local_addr()?;
+        let toy = Toy::wake(
+            Arc::clone(&clock),
+            flash.clone(),
+            lan_address,
+            mayoli().verifying_key().to_bytes(),
+        )?;
+        let mut home = Self {
+            flash,
+            clock,
+            toy,
+            setup_wifi: None,
+            setup_address: any,
+            lan: None,
+            lan_address,
+        };
+        (home.setup_wifi, home.setup_address) = home.open_setup_wifi()?;
+        home.switch_on()?;
+        Ok(home)
+    }
+
+    pub fn restart(&mut self) -> Result {
+        self.switch_off();
+        self.toy = Toy::wake(
+            self.clock.clone(),
+            self.flash.clone(),
+            self.lan_address,
+            mayoli().verifying_key().to_bytes(),
+        )?;
+        self.switch_on()
+    }
+
+    pub fn switch_off(&mut self) {
+        self.setup_wifi = None;
+        self.lan = None;
+    }
+
+    pub fn switch_on(&mut self) -> Result {
+        self.lan = Some(self.toy.listen(self.lan_address)?.0);
+        Ok(())
+    }
+
+    pub fn open_setup_wifi(&self) -> Result<(Option<Service>, SocketAddr)> {
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let (service, address) = self.toy.listen(any)?;
+        Ok((Some(service), address))
+    }
+
+    pub fn key(&self) -> Hex {
+        Hex(lock(&self.toy.robot).key().to_bytes())
+    }
+
+    pub fn later(&self, milliseconds: u64) {
+        self.clock.fetch_add(milliseconds, Ordering::AcqRel);
+    }
+
+    pub fn gesture(&self) -> Result<String> {
+        let mut robot = lock(&self.toy.robot);
+        robot.pairing_gesture()?;
+        Ok(robot.board().screen.clone().ok_or(Trouble::Gesture)?)
+    }
+
+    pub fn screen(&self) -> Option<String> {
+        lock(&self.toy.robot).board().screen.clone()
+    }
+
+    pub fn event(&self, event: Event) -> Result {
+        Ok(lock(&self.toy.robot).event(event)?)
+    }
+
+    pub fn play(&self, link: VoiceLink) -> Result {
+        self.event(Event::HostReady(link))?;
+        self.event(Event::WakeGesture)
+    }
+
+    pub fn joined_by(&self, phone: &Phone) -> Result {
+        phone.pair(self, &self.gesture()?)?;
+        phone.wait(|state| state.pairing == Some(Pairing::Joined(self.key())))?;
+        phone.online(self).map(drop)
+    }
+}
+
+#[derive(Default)]
+pub struct Vault {
+    pub saved: Mutex<Option<Vec<u8>>>,
+    pub refuses: Mutex<bool>,
+    pub prompts: Mutex<Vec<String>>,
+    pub robot_wifi: Mutex<bool>,
+}
+
+struct Handset {
+    vault: Arc<Vault>,
+    states: Sender<String>,
+}
+
+impl Platform for Handset {
+    fn load(&self) -> Result<Option<Vec<u8>>, Trouble> {
+        Ok(lock(&self.vault.saved).clone())
+    }
+
+    fn save(&self, settings: &[u8]) -> Result<(), Trouble> {
+        *lock(&self.vault.saved) = Some(settings.to_vec());
+        Ok(())
+    }
+
+    fn authenticate(&self, reason: &str) -> bool {
+        lock(&self.vault.prompts).push(reason.to_owned());
+        !*lock(&self.vault.refuses)
+    }
+
+    fn join_wifi(&self, prefix: &str, password: &str) -> bool {
+        let joined = prefix == "Mayoli-" && password == "provisoire";
+        *lock(&self.vault.robot_wifi) = joined;
+        joined
+    }
+
+    fn leave_wifi(&self) {
+        *lock(&self.vault.robot_wifi) = false;
+    }
+
+    fn changed(&self, state: &str) {
+        drop(self.states.send(state.to_owned()));
+    }
+}
+
+pub struct Phone {
+    adult: Option<Adult>,
+    states: Receiver<String>,
+    pub vault: Arc<Vault>,
+    folder: Arc<TempDir>,
+    notices: Option<&'static [u8]>,
+}
+
+impl Phone {
+    pub fn new() -> Result<Self> {
+        Self::open(Arc::default(), Arc::new(TempDir::new()?), None)
+    }
+
+    pub fn update(mut self, notices: Vec<u8>) -> Result<Self> {
+        self.notices = Some(Box::leak(notices.into_boxed_slice()));
+        self.restart()
+    }
+
+    fn open(
+        vault: Arc<Vault>,
+        folder: Arc<TempDir>,
+        notices: Option<&'static [u8]>,
+    ) -> Result<Self> {
+        let (sender, states) = channel();
+        let handset = Handset {
+            vault: vault.clone(),
+            states: sender,
+        };
+        let catalog = Catalog {
+            mayoli_key: mayoli().verifying_key().to_bytes(),
+            game: QUIZ,
+            notices,
+        };
+        let adult = Adult::open(Arc::new(handset), catalog, folder.path().join("games"))?;
+        Ok(Self {
+            adult: Some(adult),
+            states,
+            vault,
+            folder,
+            notices,
+        })
+    }
+
+    pub fn restart(mut self) -> Result<Self> {
+        self.adult = None;
+        Self::open(self.vault.clone(), self.folder.clone(), self.notices)
+    }
+
+    pub fn write(&self, name: &str, bytes: &[u8]) -> Result<String> {
+        let path = self.folder.path().join(name);
+        std::fs::write(&path, bytes)?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    fn adult(&self) -> Result<&Adult> {
+        Ok(self.adult.as_ref().ok_or(Trouble::Launch)?)
+    }
+
+    fn adult_state(&self) -> String {
+        self.adult.as_ref().map(Adult::state).unwrap_or_default()
+    }
+
+    pub fn state(&self) -> Result<State> {
+        Ok(serde_json::from_str(&self.adult_state())?)
+    }
+
+    pub fn set_visible(&self, visible: bool) -> Result {
+        Ok(self.adult()?.set_visible(visible)?)
+    }
+
+    pub fn wait(&self, expected: impl Fn(&State) -> bool) -> Result<State> {
+        self.follow(self.state()?, expected)
+    }
+
+    fn follow(&self, mut state: State, expected: impl Fn(&State) -> bool) -> Result<State> {
+        while !expected(&state) {
+            let next = self.states.recv_timeout(PATIENCE);
+            state =
+                serde_json::from_str(&next.map_err(|_| format!("still {}", self.adult_state()))?)?;
+        }
+        Ok(state)
+    }
+
+    pub fn send(&self, command: Command) -> Result {
+        Ok(self.adult()?.send(command)?)
+    }
+
+    pub fn ask(&self, command: Command) -> Result<State> {
+        while self.states.try_recv().is_ok() {}
+        let before = self.state()?;
+        self.send(command)?;
+        let working = self.follow(before, |state| state.busy)?;
+        self.follow(working, |state| !state.busy)
+    }
+
+    pub fn pair(&self, home: &Home, code: &str) -> Result {
+        self.send(Command::Pair {
+            address: Some(home.setup_address.to_string()),
+            code: code.to_owned(),
+            name: "Téléphone de Camille".to_owned(),
+        })
+    }
+
+    pub fn robot(&self, home: &Home, expected: impl Fn(&RobotView) -> bool) -> Result<RobotView> {
+        let key = home.key();
+        let found = |state: &State| state.robots.iter().find(|r| r.key == key).cloned();
+        let state = self.wait(|state| found(state).is_some_and(|robot| expected(&robot)))?;
+        Ok(found(&state).ok_or(Trouble::Unreachable)?)
+    }
+
+    pub fn status(&self, home: &Home, expected: impl Fn(&Status) -> bool) -> Result<Status> {
+        let online = |robot: &RobotView| robot.reach == Reach::Online;
+        let robot = self.robot(home, |robot| {
+            online(robot) && robot.status.as_ref().is_some_and(&expected)
+        })?;
+        Ok(robot.status.ok_or(Trouble::Unreachable)?)
+    }
+
+    pub fn online(&self, home: &Home) -> Result<Status> {
+        self.status(home, |_| true)
+    }
+
+    pub fn installed(&self, home: &Home, id: &str) -> Result<Installed> {
+        let found = |status: &Status| status.games.iter().find(|game| game.id == id).cloned();
+        let status = self.status(home, |status| found(status).is_some())?;
+        Ok(found(&status).ok_or(Trouble::File)?)
+    }
+
+    pub fn prompts(&self) -> BTreeSet<String> {
+        lock(&self.vault.prompts).drain(..).collect()
+    }
+}
+
+pub fn set_wifi(home: &Home, password: &str) -> Command {
+    Command::SetWifi {
+        robot: home.key(),
+        ssid: "Maison".to_owned(),
+        password: password.to_owned(),
+    }
+}
+
+pub fn home_wifi(home: &Home) -> Command {
+    set_wifi(home, WIFI_PASSWORD)
+}

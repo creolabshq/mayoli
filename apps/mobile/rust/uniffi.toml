@@ -1,0 +1,5 @@
+[bindings.kotlin]
+package_name = "ch.creolabs.mayoli.core"
+cdylib_name = "mayoli_mobile"
+android = true
+android_cleaner = false

@@ -8,7 +8,7 @@ use mayoli_core::{
     confirm_correct, give_hint, questions_for_difficulty_count, reveal_after_errors,
     reveal_skipped,
 };
-use serde::{Deserialize, Deserializer, de};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::{Error, Game, Package, manifest::text};
 
@@ -21,33 +21,62 @@ pub struct Animal {
     pub synonyms: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Difficulty", rename_all = "snake_case")]
+enum Level {
+    Easy,
+    Medium,
+    Hard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Settings {
-    questions: u8,
-    difficulty: String,
-    attempts: u8,
-    hints: u8,
-    points_after_hint: u8,
+pub struct Settings {
+    pub questions: u8,
+    #[serde(with = "Level")]
+    pub difficulty: Difficulty,
+    pub attempts: u8,
+    pub hints: u8,
+    pub points_after_hint: u8,
+}
+
+impl TryFrom<Settings> for QuizConfig {
+    type Error = Error;
+
+    fn try_from(value: Settings) -> Result<Self, Error> {
+        let policy = match NonZeroU8::new(value.hints) {
+            Some(max_hints_per_question) => HintPolicy::Enabled {
+                max_hints_per_question,
+                points_after_hint: value.points_after_hint,
+            },
+            None if value.points_after_hint == 0 => HintPolicy::Disabled,
+            None => return Err(Error::Manifest),
+        };
+        Self::new(value.questions, value.difficulty, value.attempts, 1, policy)
+            .map_err(|_| Error::Manifest)
+    }
+}
+
+impl From<QuizConfig> for Settings {
+    fn from(config: QuizConfig) -> Self {
+        Self {
+            questions: config.question_count(),
+            difficulty: config.difficulty(),
+            attempts: config.attempts_per_question(),
+            hints: config.max_hints_per_question(),
+            points_after_hint: match config.hint_policy() {
+                HintPolicy::Disabled => 0,
+                HintPolicy::Enabled {
+                    points_after_hint, ..
+                } => points_after_hint,
+            },
+        }
+    }
 }
 
 pub(crate) fn settings<'de, D: Deserializer<'de>>(input: D) -> Result<QuizConfig, D::Error> {
-    let value = Settings::deserialize(input)?;
-    let difficulty = match value.difficulty.as_str() {
-        "easy" => Difficulty::Easy,
-        "medium" => Difficulty::Medium,
-        "hard" => Difficulty::Hard,
-        _ => return Err(de::Error::custom("unknown difficulty")),
-    };
-    let policy = match NonZeroU8::new(value.hints) {
-        Some(max_hints_per_question) => HintPolicy::Enabled {
-            max_hints_per_question,
-            points_after_hint: value.points_after_hint,
-        },
-        None if value.points_after_hint == 0 => HintPolicy::Disabled,
-        None => return Err(de::Error::custom("points after disabled hint")),
-    };
-    QuizConfig::new(value.questions, difficulty, value.attempts, 1, policy)
+    Settings::deserialize(input)?
+        .try_into()
         .map_err(de::Error::custom)
 }
 

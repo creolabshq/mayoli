@@ -10,7 +10,9 @@ The host workspace uses edition 2024 and resolver 3. `rust-toolchain.toml` selec
 
 - `crates/core` (`mayoli-core`): `#![no_std]`, zero-allocation, zero-dependency shared game core. Owns official game state (`Core`), validates every host `EffectBatch` atomically before applying it once, and emits platform-agnostic `Action`s. Keep hardware drivers, clocks, RNG syscalls, UI crates, and AI models out of `crates/core`.
 - `crates/modules` (`mayoli-modules`) verifies and activates signed games with `no_std` and `alloc`. The default `cli` feature also builds the offline author tool `mayoli-module`. Disable default features on embedded targets.
-- `crates/host` (`mayoli-host`) runs a French voice turn locally. Share one `Host` across connections and hold its `Game` for the whole game. Bind each connection to the approved `VoiceLink`. Use `Module::from_package` with the verified game, the current request context and `Capture::computed` for `Game::turn`. Pass `Action::RequestPauseCommand` to `Game::pause_command` without any quiz context. Feed the result to `Slot::handle` for signed games or `Core::handle` for a standalone core. See [the adapter contract and model setup](crates/host/README.md) for new adapters such as #58.
+- `crates/host` (`mayoli-host`) runs a French voice turn locally. Share one `Host` across connections and hold its `Game` for the whole game. Bind each connection to the approved `VoiceLink`. Use `Module::from_package` with the verified game, the current request context and `Capture::computed` for `Game::turn`. Pass `Action::RequestPauseCommand` to `Game::pause_command` without any quiz context. Feed the result to `Slot::handle` for signed games or `Core::handle` for a standalone core. See [the adapter contract and model setup](crates/host/README.md) for new adapters such as #59.
+- `crates/setup` (`mayoli-setup`) holds the encrypted setup protocol between adult apps and a robot. `adult::Adult` runs in the apps, `robot::Robot` behind `Service` on the target. Read [its guide](crates/setup/README.md) before #55, #57 or any change to pairing, access or file transfer.
+- `apps/mobile` is the Expo app for iOS and Android. `apps/mobile/rust` (`mayoli-mobile`) is its UniFFI bridge and the only workspace crate that allows `unsafe`, for the generated bindings.
 - `apps/k151` (`mayoli-k151`) exercises the shared core with a simulated host. Keep its board interface, fixed signs, calibration checks, measurements and tests portable. Keep Xtensa-only crates in `[workspace] exclude`. `apps/k151/firmware` has its own Cargo workspace, configuration and lockfiles. It owns the ESP-IDF FFI and the drivers in `board/`.
 - `apps/desktop` (`mayoli-desktop`) is the Rune mini-app that plays without a robot. It runs the same `Slot`, signed game and `Host` as the other targets. See [its rules](#desktop-app) before changing it for #55 and [its French guide](apps/desktop/README.md) for use and packaging.
 
@@ -38,6 +40,17 @@ The host workspace uses edition 2024 and resolver 3. `rust-toolchain.toml` selec
 - `engines::load` finds `mayoli-whisper` and `mayoli-luth` beside the app and the models in the folder named by `engines::MODELS`. #55 must download the models there.
 - Rune needs Rust 1.99, so this crate stays outside the 1.85 checks. Pin `anomalyco/rune` to one `rev` with the `accessibility` feature. This revision needs no `[patch.crates-io]`. If a later one does, use the same `rev` there. Its `Color` fields hold linear light, so check contrast with `Color::contrast`.
 - This repository is public. Keep the private brand's graphics and color values out of it. The current palette is neutral grey.
+
+## Mobile app
+
+- Keep keys, network, signatures, recalls and planned changes in Rust. The TypeScript code sends a `Command` and shows a `State`. Add a screen need to `crates/setup/src/adult`, run `pnpm bindings`, then use the generated type.
+- Keep the phone a configuration tool until #59. Never add a microphone permission, a background mode or a call to `Slot::compute`. `android.blockedPermissions` in `app.json` removes `RECORD_AUDIO` even if a dependency asks for it.
+- For #59 add the native `Transcriber` and `Judge` behind `mayoli-mobile`, join the robot as a host with `adult::join_as_host` and offer this phone in `src/app/robot/[key]/voice.tsx`, which hides it for now. Voice data must never reach JavaScript.
+- `Catalog::notices` is empty until Mayoli signs its first recall list. Replace `NOTICES` in `apps/mobile/rust/src/lib.rs` with those bytes. The recall key is still the development key of the bundled game.
+- `Platform::load` fails when the vault is locked. Never turn that failure into an empty vault, because the phone would lose its identity.
+- Take colors and fonts from `src/theme.ts` and texts from `src/words.ts`. The grays are placeholders. Keep brand colors, drawings and icons out of the repository.
+- Use the scripts in `package.json` only. `scripts/worktree.mjs` derives the Metro and robot ports from the worktree path, keeps caches and build products inside the worktree and stops Gradle when a build ends. The debug apps use `expo-dev-client` to reach that Metro port, because React Native fixes port 8081 in its iOS binaries. The script never starts a simulator. Create one per worktree, open it with `device_open` and delete it afterwards. Stop Metro and the simulated robot with `Ctrl+C`, never `taskkill`.
+- `ios/` and `android/` in `apps/mobile` are generated. Change `app.json` or `modules/mayoli` instead.
 
 ## Verification commands
 
@@ -78,6 +91,8 @@ cargo test -p mayoli-host --features native --test seam2 -- --nocapture --test-t
 
 ### Couture 3
 
+`cargo test -p mayoli-setup` runs an adult device against a simulated robot over real sockets: pairing, home network, second device, voice host, separate routes, planned changes, transfers and recalls.
+
 `cargo test -p mayoli-desktop` is part of the workspace suite. It plays without a window, microphone, loudspeaker or model, and replays `support::REFERENCE_QUIZ` against the core to compare every state and action. On Linux, install `libasound2-dev` and `pkg-config`. For changes to the desktop app or the host, also play one turn with the real engines, after the Couture 2 fixtures.
 
 ```bash
@@ -85,6 +100,20 @@ cargo clippy -p mayoli-desktop --all-targets --features native -- -D warnings
 cargo build -p mayoli-host --features native --bins
 cargo test -p mayoli-desktop --features native --test seam3 native
 ```
+
+For the mobile app, run these commands from `apps/mobile`. The [mobile guide](apps/mobile/README.md) covers the simulated robot and signed builds.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm bindings && git diff --exit-code src/native/generated
+pnpm types
+pnpm lint
+pnpm test
+pnpm ios
+pnpm android --release
+```
+
+Only the Android release build runs R8. It needs the keep rules in `modules/mayoli/android/proguard-rules.pro`. After a change to `modules/mayoli`, `apps/mobile/rust` or a screen, also pair the built app with `pnpm robot` on both systems. Check the largest text size, reduced motion and the accessibility tree.
 
 ### StackChan K151
 
