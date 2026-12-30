@@ -61,7 +61,10 @@ fn block(input: &mut &[u8], size: usize, limit: usize) -> Result<Range<usize>, E
 
 impl<'a> Package<'a> {
     pub fn verify(bytes: impl Into<Cow<'a, [u8]>>) -> Result<Self, Error> {
-        let bytes = bytes.into();
+        Self::open(bytes.into(), true)
+    }
+
+    pub(crate) fn open(bytes: Cow<'a, [u8]>, can_compute: bool) -> Result<Self, Error> {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(Error::Resources);
         }
@@ -76,6 +79,9 @@ impl<'a> Package<'a> {
         authenticate(&key, &bytes)?;
         let json = block(&mut input, bytes.len(), MAX_MANIFEST_BYTES)?;
         let manifest = Manifest::parse(&bytes[json.clone()])?;
+        if manifest.computes() && !can_compute {
+            return Err(Error::Resources);
+        }
         let mut parts = Vec::with_capacity(manifest.replies.len() + 1);
         let mut compute = None;
         for part in manifest.parts() {

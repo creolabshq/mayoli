@@ -87,9 +87,10 @@ impl Notices {
             || !notices.recalls.iter().all(|entry| text(&entry.reason))
             || !notices.incompatibilities.iter().all(|entry| {
                 text(&entry.reason)
-                    && entry.compatible.as_ref().is_none_or(|other| {
-                        notices.block(&other.fingerprint, entry.target).is_none()
-                    })
+                    && (entry.target.is_none()
+                        || entry.compatible.as_ref().is_none_or(|other| {
+                            notices.block(&other.fingerprint, entry.target).is_none()
+                        }))
             })
         {
             return Err(Error::Notices);

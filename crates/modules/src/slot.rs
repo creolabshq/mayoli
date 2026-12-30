@@ -87,33 +87,30 @@ impl<'a> Slot<'a> {
         if bytes.len() > limits.file {
             return Err(Error::Resources);
         }
-        let package = Package::verify(bytes)?;
+        let package = Package::open(bytes, limits.fuel > 0)?;
+        package.check_target(target)?;
         let mut slot = Self::new(&package.manifest().id, target, draw, limits, registry)?;
-        slot.check(&package)?;
         slot.core = start(settings(&package), target, draw)?;
         slot.author = Some(package.author_key());
         slot.active = Some(package);
         Ok(slot)
     }
 
-    pub fn registry(&self) -> &Registry {
-        &self.registry
-    }
-
     pub fn block(&self) -> Option<Block<'_>> {
         self.registry.block(&self.active()?.fingerprint())
     }
 
-    pub fn apply_notices(&mut self, bytes: &[u8]) -> Result<StepOutput, Error> {
-        self.registry.apply(bytes)?;
+    pub fn enforce(&mut self, registry: &Registry) -> Option<StepOutput> {
+        if registry.revision() > self.registry.revision() {
+            self.registry = registry.clone();
+        }
         if !matches!(self.block(), Some(Block::Recalled { .. })) {
-            return Ok(StepOutput {
+            return Some(StepOutput {
                 actions: Actions::new(),
                 notice: None,
             });
         }
         self.step(|core| core.handle(Event::StopGesture))
-            .ok_or(Error::Shutdown)
     }
 
     pub fn active(&self) -> Option<&Package<'a>> {
@@ -213,24 +210,12 @@ impl<'a> Slot<'a> {
         if bytes.len() > self.limits.storage.saturating_sub(occupied) {
             return Err(Error::Space);
         }
-        let package = Package::verify(bytes)?;
+        let package = Package::open(bytes, self.limits.fuel > 0)?;
         match self.registry.block(&package.fingerprint()) {
             Some(Block::Recalled { .. }) => return Err(Error::Recalled),
             Some(Block::Incompatible { .. }) => return Err(Error::Incompatible),
             None => {}
         }
-        self.check(&package)?;
-        if self.block().is_none()
-            && self
-                .active()
-                .is_some_and(|p| package.manifest().version <= p.manifest().version)
-        {
-            return Err(Error::Version);
-        }
-        Ok(package)
-    }
-
-    fn check(&self, package: &Package<'_>) -> Result<(), Error> {
         let manifest = package.manifest();
         if manifest.id != self.id {
             return Err(Error::Identity);
@@ -238,11 +223,15 @@ impl<'a> Slot<'a> {
         if self.author.is_some_and(|key| key != package.author_key()) {
             return Err(Error::Author);
         }
-        package.check_target(self.core.capabilities())?;
-        if manifest.computes() && self.limits.fuel == 0 {
-            return Err(Error::Resources);
+        if self.block().is_none()
+            && self
+                .active()
+                .is_some_and(|p| manifest.version <= p.manifest().version)
+        {
+            return Err(Error::Version);
         }
-        Ok(())
+        package.check_target(self.core.capabilities())?;
+        Ok(package)
     }
 
     pub fn install(

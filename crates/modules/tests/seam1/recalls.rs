@@ -5,15 +5,22 @@ use super::{
     support::{computing, connect, connected_slot, mayoli_key, registry},
     voice::LAN,
 };
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use mayoli_core::{
-    Action, DrawStrategy, Effect, Event, MicState, PhaseKind, RequestAttempt, TargetCapabilities,
-    Verdict,
+    Action, Capability, DrawStrategy, Effect, Event, MicState, PhaseKind, RequestAttempt,
+    TargetCapabilities, Verdict,
 };
 use mayoli_modules::{
-    Answer, Block, Compatible, Error, Limits, Package, Registry, Slot, Target, pack, sign_notices,
+    Answer, Block, Compatible, Error, Limits, MAX_NOTICES_BYTES, Package, Registry, Slot, Target,
+    pack, sign_notices,
 };
 use serde_json::{Value, json};
+
+const LIMITS: Limits = Limits {
+    file: 3_000_000,
+    storage: 6_000_000,
+    fuel: 0,
+};
 
 fn hex(bytes: &[u8]) -> std::result::Result<String, Error> {
     Ok(Package::verify(bytes)?
@@ -45,19 +52,19 @@ fn incompatible(file: &[u8], target: &str, compatible: Option<&[u8]>) -> Result<
     }))
 }
 
-fn restart(file: &[u8], list: &[u8]) -> Result<Slot<'static>> {
+fn known(list: &[u8]) -> Result<Registry> {
     let mut registry = registry(Target::Desktop);
     registry.apply(list)?;
+    Ok(registry)
+}
+
+fn restart(file: &[u8], list: &[u8]) -> Result<Slot<'static>> {
     let mut slot = Slot::restore(
         file.to_vec(),
         TargetCapabilities::desktop(),
         DrawStrategy::CatalogOrder,
-        Limits {
-            file: 8_000_000,
-            storage: 16_000_000,
-            fuel: 0,
-        },
-        registry,
+        LIMITS,
+        known(list)?,
     )?;
     connect(&mut slot)?;
     Ok(slot)
@@ -82,7 +89,7 @@ fn a_recall_stops_the_game_and_survives_an_offline_restart() -> Result {
     let listening = listen(&mut slot)?;
     let list = notices(1, &[&dangerous], json!([]))?;
 
-    let step = slot.apply_notices(&list)?;
+    let step = slot.enforce(&known(&list)?).ok_or(Error::Shutdown)?;
     assert_eq!(
         step.actions.get(0),
         Some(&Action::CloseMic {
@@ -96,7 +103,6 @@ fn a_recall_stops_the_game_and_survives_an_offline_restart() -> Result {
     settle(&mut slot, step)?;
     assert_eq!(slot.snapshot().mic, MicState::Off);
     assert_eq!(slot.snapshot().phase, PhaseKind::Resting);
-    assert_eq!(slot.registry().revision(), 1);
 
     let mut restarted = restart(&dangerous, &list)?;
     for slot in [&mut slot, &mut restarted] {
@@ -135,13 +141,12 @@ fn a_recall_stops_the_game_and_survives_an_offline_restart() -> Result {
 #[test]
 fn a_bundled_official_game_is_recalled_like_any_other_file() -> Result {
     let bundled = std::fs::read("../../modules/bebes-animaux/quiz.mayoli")?;
-    let list = notices(1, &[&bundled], json!([]))?;
     let mut slot = restart(&bundled, &notices(1, &[], json!([]))?)?;
     dispatch(&mut slot, Event::Ready)?;
     dispatch(&mut slot, Event::WakeGesture)?;
     assert_eq!(slot.snapshot().mic, MicState::Open);
-    assert_eq!(slot.apply_notices(&list), Err(Error::Version));
-    let step = slot.apply_notices(&notices(2, &[&bundled], json!([]))?)?;
+    let list = notices(2, &[&bundled], json!([]))?;
+    let step = slot.enforce(&known(&list)?).ok_or(Error::Shutdown)?;
     settle(&mut slot, step)?;
     assert_eq!(slot.snapshot().mic, MicState::Off);
     assert!(slot.handle(Event::WakeGesture).is_none());
@@ -160,7 +165,8 @@ fn a_recall_during_capture_still_waits_for_the_microphone_to_close() -> Result {
     slot.install(ADULT, &game, |_, _| Ok(()))?;
     let listen_id = listen(&mut slot)?;
     assert!(slot.handle(Event::SpeechCaptured { listen_id }).is_some());
-    let step = slot.apply_notices(&notices(1, &[&game], json!([]))?)?;
+    let recall = known(&notices(1, &[&game], json!([]))?)?;
+    let step = slot.enforce(&recall).ok_or(Error::Shutdown)?;
     assert!(step.actions.contains(&Action::StopSending));
     assert_eq!(slot.snapshot().mic, MicState::Open);
     let after = slot.mic_closed(listen_id).ok_or(Error::Shutdown)?;
@@ -188,7 +194,8 @@ fn an_incompatibility_lets_the_game_finish_then_blocks_only_its_target() -> Resu
     let mut slot = slot()?;
     slot.install(ADULT, &broken, |_, _| Ok(()))?;
     let listening = listen(&mut slot)?;
-    assert!(slot.apply_notices(&list)?.actions.is_empty());
+    let step = slot.enforce(&known(&list)?).ok_or(Error::Shutdown)?;
+    assert!(step.actions.is_empty());
     assert_eq!(slot.snapshot().active_listen_id, Some(listening));
     let finish = slot
         .answer(LAN, listening, RequestAttempt::Initial, Answer::Word(0))
@@ -239,7 +246,8 @@ fn an_incompatible_quiz_finishes_its_round_without_offering_another() -> Result 
         propose(&mut slot, Verdict::AcceptPlay, &[Effect::StartGame])?;
         if blocked {
             let others = json!([incompatible(&bytes, "desktop", None)?]);
-            let step = slot.apply_notices(&notices(1, &[], others)?)?;
+            let list = known(&notices(1, &[], others)?)?;
+            let step = slot.enforce(&list).ok_or(Error::Shutdown)?;
             assert!(step.actions.is_empty());
         }
         while slot.snapshot().phase == PhaseKind::InQuestion {
@@ -266,7 +274,8 @@ fn an_incompatible_quiz_finishes_its_round_without_offering_another() -> Result 
     slot.install(ADULT, &bytes, |_, _| Ok(()))?;
     dispatch(&mut slot, Event::WakeGesture)?;
     let others = json!([incompatible(&bytes, "desktop", None)?]);
-    let step = slot.apply_notices(&notices(1, &[], others)?)?;
+    let list = known(&notices(1, &[], others)?)?;
+    let step = slot.enforce(&list).ok_or(Error::Shutdown)?;
     assert!(step.actions.is_empty());
     propose(&mut slot, Verdict::AcceptPlay, &[Effect::StartGame])?;
     assert_eq!(slot.snapshot().phase, PhaseKind::Resting);
@@ -294,7 +303,32 @@ fn a_restored_game_keeps_its_settings_and_author_binding() -> Result {
         Err(Error::Author)
     );
     let calculation = computing(&manifest(), include_str!("../../examples/tour.wat"))?;
-    assert!(restart(&calculation, &empty).is_err());
+    let mut servo = manifest();
+    servo["capabilities"]["head_motion"] = json!("required");
+    let servo = pack(&mayoli_key(), &servo.to_string(), |_| Ok(vec![1]))?;
+    let oversized = signed(1, 1, 120_000)?;
+    assert!(oversized.len() < LIMITS.file);
+    let restore = |file: &[u8], limits| {
+        Slot::restore(
+            file.to_vec(),
+            TargetCapabilities::desktop(),
+            DrawStrategy::CatalogOrder,
+            limits,
+            registry(Target::Desktop),
+        )
+        .err()
+    };
+    assert_eq!(restore(&calculation, LIMITS), Some(Error::Resources));
+    assert_eq!(
+        restore(&servo, LIMITS),
+        Some(Error::Missing(Capability::HeadMotion))
+    );
+    assert_eq!(restore(&oversized, LIMITS), None);
+    let small = Limits {
+        file: oversized.len() - 1,
+        ..LIMITS
+    };
+    assert_eq!(restore(&oversized, small), Some(Error::Resources));
     Ok(())
 }
 
@@ -313,14 +347,39 @@ fn a_withdrawn_game_stays_playable_and_installable() -> Result {
 }
 
 #[test]
+fn one_registry_protects_every_present_and_future_slot() -> Result {
+    let game = signed(1, 1, 800)?;
+    let recall = known(&notices(2, &[&game], json!([]))?)?;
+    let mut slot = slot()?;
+    slot.install(ADULT, &game, |_, _| Ok(()))?;
+    listen(&mut slot)?;
+    for list in [&recall, &registry(Target::Desktop), &recall] {
+        let step = slot.enforce(list).ok_or(Error::Shutdown)?;
+        settle(&mut slot, step)?;
+        assert!(slot.block().is_some());
+        assert_eq!(slot.snapshot().mic, MicState::Off);
+    }
+    let mut later = Slot::new(
+        "echo",
+        TargetCapabilities::desktop(),
+        DrawStrategy::CatalogOrder,
+        LIMITS,
+        recall.clone(),
+    )?;
+    connect(&mut later)?;
+    assert_eq!(
+        later.install(ADULT, &game, |_, _| Ok(())),
+        Err(Error::Recalled)
+    );
+    Ok(())
+}
+
+#[test]
 fn an_untrusted_stale_or_shrinking_list_changes_nothing() -> Result {
     let game = signed(1, 1, 800)?;
     let recalled = signed(2, 1, 800)?;
-    let mut slot = slot()?;
-    slot.install(ADULT, &game, |_, _| Ok(()))?;
-    let step = slot.apply_notices(&notices(4, &[&recalled], json!([]))?)?;
-    assert!(step.actions.is_empty());
-    let listening = listen(&mut slot)?;
+    let fingerprint = |file: &[u8]| Ok::<_, Error>(Package::verify(file)?.fingerprint());
+    let mut registry = known(&notices(4, &[&recalled], json!([]))?)?;
     let recall = json!([
         {"fingerprint": hex(&game)?, "reason": "Danger"},
         {"fingerprint": hex(&recalled)?, "reason": "Danger"}
@@ -339,23 +398,19 @@ fn an_untrusted_stale_or_shrinking_list_changes_nothing() -> Result {
         (valid[..40].to_vec(), Error::Format),
         (game.clone(), Error::Signature),
         (signed(1, 9, 800)?, Error::Format),
-        (
-            vec![0; mayoli_modules::MAX_NOTICES_BYTES + 1],
-            Error::Resources,
-        ),
+        (vec![0; MAX_NOTICES_BYTES + 1], Error::Resources),
         (notices(3, &[&game, &recalled], json!([]))?, Error::Version),
         (notices(4, &[&game, &recalled], json!([]))?, Error::Version),
         (notices(5, &[&game], json!([]))?, Error::Notices),
     ] {
-        assert_eq!(slot.apply_notices(&bytes), Err(error));
-        assert_eq!(slot.registry().revision(), 4);
-        assert_eq!(slot.block(), None);
-        assert_eq!(slot.snapshot().active_listen_id, Some(listening));
+        assert_eq!(registry.apply(&bytes), Err(error));
+        assert_eq!(registry.revision(), 4);
+        assert_eq!(registry.block(&fingerprint(&game)?), None);
+        assert!(registry.block(&fingerprint(&recalled)?).is_some());
     }
-    let step = slot.apply_notices(&valid)?;
-    settle(&mut slot, step)?;
-    assert!(slot.block().is_some());
-    assert_eq!(slot.snapshot().mic, MicState::Off);
+    registry.apply(&valid)?;
+    assert_eq!(registry.revision(), 5);
+    assert!(registry.block(&fingerprint(&game)?).is_some());
     Ok(())
 }
 
@@ -379,25 +434,32 @@ fn a_list_must_be_coherent_and_may_name_targets_added_later() -> Result {
     ] {
         assert_eq!(sign(list.clone()), Err(Error::Notices), "{list}");
     }
-    let known = sign(json!({
-        "revision": 1, "recalls": [],
-        "incompatibilities": [entry("k151", Some(&next))?, entry("desktop", None)?]
+    let danger = signed(3, 1, 800)?;
+    let mut future = sign(json!({
+        "revision": 1, "recalls": [recall(&hex(&danger)?)],
+        "incompatibilities": [
+            entry("k151", Some(&next))?,
+            incompatible(&next, "desktop", None)?
+        ]
     }))?;
-    let mut future = known.clone();
-    let name = future
-        .windows(4)
-        .position(|bytes| bytes == b"k151")
-        .ok_or(Error::Notices)?;
-    future[name..name + 4].copy_from_slice(b"k999");
-    use ed25519_dalek::Signer;
-    let (signature, signed) = future.split_at_mut(64);
-    signature.copy_from_slice(&mayoli_key().sign(signed).to_bytes());
-    let mut registry: Registry = registry(Target::Desktop);
-    registry.apply(&future)?;
+    for (name, unknown) in [
+        (b"k151".as_slice(), b"k999".as_slice()),
+        (b"desktop", b"tablets"),
+    ] {
+        let start = future
+            .windows(name.len())
+            .position(|bytes| bytes == name)
+            .ok_or(Error::Notices)?;
+        future[start..start + name.len()].copy_from_slice(unknown);
+    }
+    let (signature, content) = future.split_at_mut(64);
+    signature.copy_from_slice(&mayoli_key().sign(content).to_bytes());
+    let registry = known(&future)?;
     assert!(
         registry
-            .block(&Package::verify(&game)?.fingerprint())
+            .block(&Package::verify(&danger)?.fingerprint())
             .is_some()
     );
+    assert_eq!(registry.block(&Package::verify(&game)?.fingerprint()), None);
     Ok(())
 }

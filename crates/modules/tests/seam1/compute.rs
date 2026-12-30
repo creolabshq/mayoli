@@ -84,10 +84,14 @@ fn a_failed_calculation_leaves_the_turn_playable() -> Result {
         ),
         (
             "ok",
-            "(func $deep (result i64) (i64.add (call $deep) (i64.const 1)))",
-            "(call $deep)",
+            "(func $deep (param i32) (result i64)
+                (if (result i64) (local.get 0)
+                    (then (call $deep (i32.sub (local.get 0) (i32.const 1))))
+                    (else (i64.const 2))))",
+            "(call $deep (i32.const 100))",
         ),
         ("ok", "(table 100000 funcref)", "(i64.const 2)"),
+        ("ok", "(table 1 funcref) (table 1 funcref)", "(i64.const 2)"),
         ("", "", "unreachable"),
         ("", "", &too_long),
         ("", "", "(i64.const 0xffff00000002)"),
@@ -154,6 +158,9 @@ fn a_program_with_access_or_oversized_needs_never_reaches_the_target() -> Result
         )
     };
     let nine = "i32 i32 i32 i32 i32 i32 i32 i32 i32";
+    let exports: String = (0..15)
+        .map(|index| format!(r#"(export "{index}" (memory 0))"#))
+        .collect();
     for wat in [
         r#"(module (import "env" "open_mic" (func)) (memory (export "memory") 1))"#.to_owned(),
         TOUR.replace(
@@ -173,6 +180,16 @@ fn a_program_with_access_or_oversized_needs_never_reaches_the_target() -> Result
             "(global i32 (i32.add (i32.const 1) (i32.const 1)))",
             "(i64.const 1)",
         ),
+        r#"(module binary "\00asm\01\00\00\00\0a\06\01\ff\ff\ff\ff\0f")"#.to_owned(),
+        r#"(module binary "\00asm\01\00\00\00\05\03\01\00\01\0b\0a\01\00\41\00\0b\ff\ff\ff\ff\0f")"#
+            .to_owned(),
+        program(
+            "",
+            "(func (result i32 i32) (i32.const 1) (i32.const 1))",
+            "(i64.const 1)",
+        ),
+        program("", &"(func)".repeat(400), "(i64.const 1)"),
+        program("", &exports, "(i64.const 1)"),
         format!(
             r#"(module binary "\00asm\01\00\00\00\0a\e9\07\00{}")"#,
             "a".repeat(1000)
@@ -206,6 +223,8 @@ fn a_target_without_a_calculation_budget_keeps_its_game() -> Result {
         Err(Error::Resources)
     );
     assert_eq!(slot.snapshot().active_listen_id, Some(listening));
+    let unchecked = computing(&input, "(module)")?;
+    assert_eq!(slot.prepare(unchecked).err(), Some(Error::Resources));
     Ok(())
 }
 

@@ -9,10 +9,11 @@ use wasmparser::{BinaryReaderError, DataKind, Operator, Parser, Payload};
 
 use crate::{Error, manifest::text};
 
-pub const MAX_WASM_BYTES: usize = 32 * 1024;
+pub const MAX_WASM_BYTES: usize = 8 * 1024;
 pub const MAX_COMPUTED_BYTES: usize = 1024;
 const PAGE_BYTES: usize = 64 * 1024;
 const MAX_TABLE_ELEMENTS: usize = 1024;
+const MAX_EXPORTS: usize = 16;
 const STACK: StackLimits = StackLimits {
     initial_value_stack_height: 128,
     maximum_value_stack_height: 4096,
@@ -46,6 +47,7 @@ impl Compute {
             .floats(false)
             .wasm_extended_const(false)
             .wasm_memory64(false)
+            .wasm_multi_value(false)
             .ignore_custom_sections(true)
             .set_cached_stacks(0)
             .set_stack_limits(STACK)
@@ -55,7 +57,8 @@ impl Compute {
             if entry.params() == [I32; 9] && entry.results() == [I64]);
         let memory = matches!(module.get_export("memory"), Some(ExternType::Memory(memory))
             if memory.minimum() <= 1);
-        if module.imports().len() > 0 || !entry || !memory {
+        if module.imports().len() > 0 || module.exports().count() > MAX_EXPORTS || !entry || !memory
+        {
             return Err(Error::Compute);
         }
         Ok(Self(module))

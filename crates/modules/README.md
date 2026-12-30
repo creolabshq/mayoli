@@ -47,7 +47,7 @@ Le contrat 2 ajoute un [calcul WebAssembly](#calcul-facultatif-contrat-2). Sans 
 | Calcul (contrat 2) | Longueur u32 petit-boutiste, puis programme WebAssembly |
 | Sons | Pour chaque réplique, longueur u32 petit-boutiste, puis échantillons PCM |
 
-Les longueurs comptent les octets du contenu. Le fichier se termine après le dernier son. Un fichier contient au plus 8 Mio, 32 Kio de JSON, 32 Kio de calcul, 192 répliques et 15 secondes par son. La cible fixe ses propres limites dans `Limits`, selon la mémoire et le stockage réellement disponibles.
+Les longueurs comptent les octets du contenu. Le fichier se termine après le dernier son. Un fichier contient au plus 8 Mio, 32 Kio de JSON, 8 Kio de calcul, 192 répliques et 15 secondes par son. La cible fixe ses propres limites dans `Limits`, selon la mémoire et le stockage réellement disponibles.
 
 Chaque tour doit tenir dans **15 000 octets UTF-8** pour les règles et les données transmises au juge. Le calcul inclut les consignes intégrées, les exemples après substitution, les synonymes et, dans un dialogue, le texte de la réplique et les choix de mots. Le contrat 2 y réserve la plus longue sortie du calcul. L’outil et la cible vérifient tous les tours. Un seul dépassement suffit à refuser le fichier avant l’arrêt du jeu actif. Vérifiez aussi le jeu avec le modèle prévu, dont la limite de contexte se mesure en jetons.
 
@@ -80,7 +80,7 @@ Le programme exporte :
 - `memory`, une mémoire d’une page de 64 Kio au plus.
 - `compute`, une fonction qui reçoit neuf `i32` dans cet ordre : tour de dialogue, question, position de la question, nombre de questions, essais utilisés, essais restants, indices utilisés, indices restants et score. Une valeur absente vaut 0. Elle renvoie un `i64`. Ses 32 bits de poids fort donnent l’adresse du texte dans `memory`, les 32 autres sa longueur en octets.
 
-Le texte contient 1 à 1 024 octets UTF-8, sans caractère de contrôle. La cible refuse à l’installation tout import, les nombres à virgule flottante, les constantes étendues, la mémoire 64 bits et les données placées hors de la page. En Rust, compilez pour `wasm32-unknown-unknown` avec `-C link-arg=-zstack-size=8192`, car la pile par défaut dépasse une page.
+Le texte contient 1 à 1 024 octets UTF-8, sans caractère de contrôle. La cible refuse à l’installation tout import, plus de 16 exports, les fonctions à plusieurs résultats, les nombres à virgule flottante, les constantes étendues, la mémoire 64 bits et les données placées hors de la page. En Rust, compilez pour `wasm32-unknown-unknown` avec `-C link-arg=-zstack-size=8192`, car la pile par défaut dépasse une page.
 
 Chaque appel part d’une mémoire neuve. La cible limite sa durée avec un nombre d’instructions, `Limits::fuel`. Après un dépassement ou une erreur, la partie continue et l’IA reçoit la mention « indisponibles ». Écrivez des règles qui restent jouables dans ce cas.
 
@@ -91,7 +91,7 @@ Mayoli signe une liste unique et cumulative. Les cibles la vérifient hors ligne
 | Situation | Effet sur la cible |
 | --- | --- |
 | Rappel pour un danger confirmé | Arrête la partie, coupe le micro et bloque ce fichier exact pour toujours |
-| Incompatibilité connue | Laisse finir la partie, puis bloque ce fichier sur la cible citée |
+| Incompatibilité connue | Laisse finir la partie, puis bloque ce fichier sur la cible citée. Un dialogue commence au geste de réveil, un quiz à la réponse « oui » |
 | Simple retrait du catalogue | Aucun. N’ajoutez rien à la liste |
 
 Le fichier bloqué reste en place. Les autres versions restent utilisables, même plus anciennes que la version bloquée.
@@ -125,9 +125,9 @@ Le fichier commence par 64 octets de signature Ed25519 sur tous les octets suiva
 
 Le stockage fournit au `Slot` un fichier complet immuable ou un tampon dont il cède la propriété. Le slot vérifie le candidat avant de toucher à la partie. Sa limite de stockage inclut le fichier actif et le candidat. La première activation réussie lie la clé à l’identifiant pendant la vie du slot, même après retrait.
 
-Créez un `Registry` avec la clé publique de Mayoli intégrée au logiciel et la cible, puis donnez-lui la dernière liste enregistrée avec `Registry::apply`. Si cette liste est illisible, ne lancez aucun jeu. Passez ensuite le registre à chaque slot. Après un redémarrage, `Slot::restore` recharge le fichier actif sans nouvel accord. Un fichier bloqué revient dans le slot mais ne se lance pas.
+Créez un `Registry` avec la clé publique de Mayoli intégrée au logiciel et la cible, puis donnez-lui la dernière liste enregistrée avec `Registry::apply`. Si cette liste est illisible, ne lancez aucun jeu. Passez une copie de ce registre à chaque slot. Après un redémarrage, `Slot::restore` recharge le fichier actif sans nouvel accord. Un fichier bloqué revient dans le slot mais ne se lance pas.
 
-À la réception d’une liste, appelez `Slot::apply_notices` sur chaque slot et exécutez les actions renvoyées. Enregistrez ensuite les octets signés par remplacement atomique, puis confirmez `Registry::revision` à l’expéditeur. `Error::Version` signale une liste déjà connue ou plus ancienne. `Slot::block` donne l’explication à afficher et la version compatible éventuelle.
+À la réception d’une liste, donnez-la au même registre avec `Registry::apply`, puis passez-le à `Slot::enforce` sur chaque slot et exécutez les actions renvoyées. Les slots créés plus tard reçoivent aussi ce registre. Si un arrêt précédent a échoué, terminez-le avec `Slot::stop`. Enregistrez les octets signés par remplacement atomique et vérifiez que le micro est coupé (`Slot::snapshot`), puis confirmez `Registry::revision` à l’expéditeur. `Error::Version` signale une liste déjà connue ou plus ancienne. `Slot::block` donne l’explication à afficher et la version compatible éventuelle.
 
 Dès le démarrage, transmettez à `Slot::handle` les événements du cœur, y compris `TimeAdvanced` avant chaque entrée et les événements d’accès. Sur ordinateur, signalez la visibilité réelle de la fenêtre avec `GameVisibility`. Le lancement exige une fenêtre visible et un écran déverrouillé. L’installation et le retrait exigent un appareil de configuration appairé et une nouvelle authentification (`Reauthenticated`).
 
