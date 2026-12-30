@@ -4,9 +4,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use mayoli_core::{
-    AccessEvent, Action, ActionFailure, ActionId, CodeId, Configuration, CoreSnapshot,
-    CriticalIncident, DeviceId, DrawStrategy, Event, GameVisibility, ListenId, ListeningIndicator,
-    PhaseKind, Reauthenticated, RequestAttempt, Route, StepOutput, TargetCapabilities, VoiceLink,
+    AccessEvent, Action, ActionFailure, ActionId, CodeId, Configuration, CoreSnapshot, DeviceId,
+    DrawStrategy, Event, GameVisibility, ListenId, ListeningIndicator, PhaseKind, Reauthenticated,
+    RequestAttempt, Route, StepOutput, TargetCapabilities, VoiceLink,
 };
 use mayoli_host::link::Recording;
 use mayoli_modules::{Error, Gesture, Limits, Package, Registry, Slot, Target as Platform};
@@ -15,7 +15,6 @@ use crate::ear::{Capture, Hearing};
 use crate::line::Dial;
 
 pub const GAME: &[u8] = include_bytes!("../../../modules/bebes-animaux/quiz.mayoli");
-const GAME_ID: &str = "bebes-animaux";
 const LIMITS: Limits = Limits {
     file: 16 << 20,
     storage: 32 << 20,
@@ -27,8 +26,6 @@ pub const INTEGRATED: VoiceLink = VoiceLink {
     host: THIS_COMPUTER,
     route: Route::Lan,
 };
-const DISPLAY_LIMIT_MS: u64 = 5_000;
-const SPEECH_LIMIT_MS: u64 = 20_000;
 const DECISION_LIMIT_MS: u64 = 60_000;
 
 pub fn remote(route: Route) -> VoiceLink {
@@ -89,13 +86,7 @@ impl<D: Devices> Target<D> {
     pub fn new(devices: D, inbox: Receiver<Input>, draw: DrawStrategy) -> Result<Self, Error> {
         let registry = Registry::new(Package::verify(GAME)?.author_key(), Platform::Desktop);
         let mut target = Self {
-            slot: Slot::new(
-                GAME_ID,
-                TargetCapabilities::desktop(),
-                draw,
-                LIMITS,
-                registry,
-            )?,
+            slot: Slot::restore(GAME, TargetCapabilities::desktop(), draw, LIMITS, registry)?,
             devices,
             inbox,
             waiting: VecDeque::new(),
@@ -146,22 +137,14 @@ impl<D: Devices> Target<D> {
 
     fn receive(&mut self, input: Input) -> bool {
         match input {
-            Input::Tap => {
-                if self.slot.active().is_none() {
-                    self.launch();
-                } else {
-                    self.advance(Event::WakeGesture);
-                }
-            }
+            Input::Tap => self.advance(Event::WakeGesture),
             Input::Stop => self.advance(Event::StopGesture),
             Input::Visibility(visibility) => {
                 self.advance(Event::GameVisibility(visibility));
                 if visibility == GameVisibility::Closed {
                     return false;
                 }
-                if visibility == GameVisibility::Visible && self.slot.active().is_none() {
-                    self.launch();
-                }
+                self.advance(Event::Ready);
             }
             Input::Done {
                 action_id,
@@ -200,24 +183,6 @@ impl<D: Devices> Target<D> {
             }
         }
         true
-    }
-
-    fn launch(&mut self) {
-        let Self {
-            slot,
-            devices,
-            inbox,
-            waiting,
-            ..
-        } = self;
-        let launched = slot.install(Reauthenticated(THIS_COMPUTER), GAME, |package, action| {
-            perform_now(devices, inbox, waiting, package, action)
-        });
-        if launched == Err(Error::Shutdown) {
-            self.advance(Event::CriticalIncident(
-                CriticalIncident::ListeningIndicator,
-            ));
-        }
     }
 
     fn next_code(&mut self) -> CodeId {
@@ -398,61 +363,4 @@ impl<D: Devices> Target<D> {
         self.host_engaged = false;
         self.devices.hang_up();
     }
-}
-
-fn perform_now(
-    devices: &mut impl Devices,
-    inbox: &Receiver<Input>,
-    waiting: &mut VecDeque<Input>,
-    package: &Package<'_>,
-    action: Action,
-) -> Result<(), Error> {
-    let speaking = matches!(action, Action::Speak { .. });
-    if speaking && waiting.iter().any(interrupts) {
-        return Err(Error::Launch);
-    }
-    let (action_id, limit_ms) = match action {
-        Action::SetIndicator {
-            action_id,
-            indicator,
-        } => {
-            devices.show(action_id, indicator);
-            (action_id, DISPLAY_LIMIT_MS)
-        }
-        Action::Speak { action_id, prompt } => {
-            let clips: Vec<_> = package.playback(prompt, Gesture::Character)?.collect();
-            devices.play(action_id, &clips);
-            (action_id, SPEECH_LIMIT_MS)
-        }
-        Action::StopSpeech => {
-            devices.silence();
-            return Ok(());
-        }
-        _ => return Ok(()),
-    };
-    let deadline_ms = devices.now_ms().saturating_add(limit_ms);
-    loop {
-        let left = Duration::from_millis(deadline_ms.saturating_sub(devices.now_ms()));
-        let input = inbox.recv_timeout(left).map_err(|_| Error::Launch)?;
-        match input {
-            Input::Done {
-                action_id: done,
-                failure,
-            } if done == action_id => {
-                return failure.map_or(Ok(()), |_| Err(Error::Launch));
-            }
-            input => {
-                let interrupted = speaking && interrupts(&input);
-                waiting.push_back(input);
-                if interrupted {
-                    devices.silence();
-                    return Err(Error::Launch);
-                }
-            }
-        }
-    }
-}
-
-fn interrupts(input: &Input) -> bool {
-    matches!(input, Input::Stop | Input::Visibility(_))
 }

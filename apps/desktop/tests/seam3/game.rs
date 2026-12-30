@@ -486,28 +486,23 @@ fn closing_the_game_erases_its_state_and_ends_the_session() {
 }
 
 #[test]
-fn leaving_during_the_first_invitation_starts_it_again_on_return() {
+fn leaving_during_the_first_invitation_silences_it_and_a_gesture_still_starts_the_game() {
     for interruption in [
         Input::Stop,
         Input::Visibility(GameVisibility::Hidden),
         Input::Visibility(GameVisibility::Locked),
     ] {
         let mut game = Game::closed(DrawStrategy::CatalogOrder);
-        game.inputs
-            .send(Input::Visibility(GameVisibility::Visible))
-            .unwrap();
-        game.inputs.send(interruption).unwrap();
+        game.connect();
         game.target.devices().holds_speech = true;
-        game.target.step(Duration::ZERO);
+        game.send(Input::Visibility(GameVisibility::Visible));
+        assert_eq!(game.state().stage, TurnStageKind::Speaking);
+        game.send(interruption);
+        assert_eq!(game.target.devices().silenced, 1);
+        assert_eq!(game.state().stage, TurnStageKind::Idle);
         game.target.devices().holds_speech = false;
         game.send(Input::Visibility(GameVisibility::Visible));
-        assert_eq!(game.state().incident, None);
-        assert_eq!(game.state().phase, PhaseKind::Resting);
-        assert_eq!(
-            game.target.devices().played.last(),
-            Some(&clip(quiz::CHARACTER_WAKE))
-        );
-        game.connect();
+        assert_eq!(game.target.devices().played.len(), 1);
         game.start_quiz();
     }
 }
