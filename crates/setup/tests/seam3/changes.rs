@@ -6,7 +6,7 @@ use mayoli_core::{
 use mayoli_modules::quiz::{DIALOGUE_REPLIES, Settings};
 use mayoli_modules::{Hex, Package, Part, pack};
 use mayoli_setup::adult::{Change, Command, Offer, Plan, Reach, RobotView};
-use mayoli_setup::robot::Robot;
+use mayoli_setup::robot::{Board, Robot};
 use mayoli_setup::{Network, Trouble};
 use serde_json::json;
 
@@ -309,9 +309,17 @@ fn a_failed_first_launch_or_a_full_robot_keeps_the_installed_version() -> Result
     phone.installed(&home, "echo")?;
 
     lock(&home.toy.robot).board().silent = true;
+    lock(&home.toy.robot).board().jammed_speech = true;
     phone.ask(install(&home, &second)?)?;
     let change = failed_change(&phone, &home, Trouble::Launch)?;
-    lock(&home.toy.robot).board().silent = false;
+    let mut robot = lock(&home.toy.robot);
+    assert!(!robot.board().hushed);
+    robot.board().silent = false;
+    robot.board().jammed_speech = false;
+    let now_ms = robot.board().now_ms();
+    robot.event(Event::TimeAdvanced { now_ms })?;
+    assert!(robot.board().hushed);
+    drop(robot);
     lock(&home.flash).broken = true;
     phone.ask(apply(&home, change.id, false))?;
     let change = failed_change(&phone, &home, Trouble::Storage)?;

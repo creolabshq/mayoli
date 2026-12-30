@@ -36,6 +36,8 @@ pub struct Bench {
     pub dark: bool,
     pub asleep: bool,
     pub jammed_mic: bool,
+    pub jammed_speech: bool,
+    pub hushed: bool,
     pub moved: bool,
     pub turn: Option<HostTurnRequest>,
 }
@@ -95,6 +97,10 @@ impl Board for Bench {
             Action::Speak { .. } if self.silent => Err(Error::Launch),
             Action::SetIndicator { .. } if self.dark => Err(Error::Launch),
             Action::CloseMic { .. } if self.jammed_mic => Err(Error::Shutdown),
+            Action::StopSpeech => {
+                self.hushed = !self.jammed_speech;
+                self.hushed.then_some(()).ok_or(Error::Shutdown)
+            }
             _ => Ok(()),
         }
     }
@@ -187,6 +193,8 @@ impl Toy {
             dark: false,
             asleep: false,
             jammed_mic: false,
+            jammed_speech: false,
+            hushed: false,
             moved: false,
             turn: None,
         };

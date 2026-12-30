@@ -38,7 +38,7 @@ Implement `Board` for the screen, the Wi-Fi, the flash and the game actions. `Ro
 
 - `store` must replace a file atomically. `promote` moves the staged game to its place after its first launch succeeded. `erase_game` succeeds if the file is already gone. If one of them fails, the robot keeps the installed game and the app offers a new attempt.
 - Give every stored game to `Robot::open`. It skips a file that no longer opens, and the adult can install the game again.
-- `perform` runs the closing orders of a stopped game at once. For `CloseMic`, also cancel an `OpenMic` that is still in progress.
+- `perform` runs the closing orders of a stopped game at once. For `CloseMic`, also cancel an `OpenMic` that is still in progress. If a closing order fails after a failed first launch, the robot repeats it at its next event and accepts no other installation or removal before it succeeds.
 - Send the host, link, gesture and action events to `Robot::event`. Drain `next_action` after each event and after each network request.
 - Close the microphone, then call `mic_closed`. No game starts while a microphone has not confirmed that it is closed.
 - A game that reports an incident cuts the voice for all games. Only `ProtectionRestored` and a new consent bring it back.

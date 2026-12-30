@@ -240,6 +240,7 @@ pub struct Robot<B> {
     recall_unfinished: bool,
     unsaved: bool,
     shelves: Vec<Shelf>,
+    unfinished: Option<Slot<'static>>,
     current: Option<String>,
     actions: VecDeque<Action>,
 }
@@ -282,6 +283,7 @@ impl<B: Board> Robot<B> {
             recall_unfinished: false,
             unsaved: false,
             shelves: Vec::new(),
+            unfinished: None,
             current: None,
             actions: VecDeque::new(),
         };
@@ -395,6 +397,7 @@ impl<B: Board> Robot<B> {
         if self.unsaved {
             self.save().unwrap_or_default();
         }
+        self.finish_launch().unwrap_or_default();
     }
 
     fn tell_gate(&mut self, event: Event) -> Option<StepNotice> {
@@ -859,7 +862,18 @@ impl<B: Board> Robot<B> {
         self.save()
     }
 
+    fn finish_launch(&mut self) -> Result<(), Trouble> {
+        if let Some(slot) = &mut self.unfinished {
+            slot.enforce(&self.registry, |game, action| {
+                self.board.perform(game, action)
+            })?;
+        }
+        self.unfinished = None;
+        Ok(())
+    }
+
     fn stop_games(&mut self) -> Result<(), Trouble> {
+        self.finish_launch()?;
         for shelf in &mut self.shelves {
             if !at_rest(&shelf.slot) {
                 self.actions.retain(only_stops);
@@ -897,8 +911,12 @@ impl<B: Board> Robot<B> {
         self.brief(&mut slot);
         let by = Reauthenticated(DeviceId(by));
         let launched = slot.install(by, file, |game, action| self.board.perform(game, action));
-        self.share_alert(slot.snapshot().incident)?;
-        launched?;
+        let alerted = self.share_alert(slot.snapshot().incident);
+        if let Err(error) = launched {
+            self.unfinished = Some(slot);
+            return alerted.and(Err(error.into()));
+        }
+        alerted?;
         self.board.promote(id).map_err(|_| Trouble::Storage)?;
         self.shelve(slot)?;
         self.keep_next();
