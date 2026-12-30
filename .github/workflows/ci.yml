@@ -32,11 +32,13 @@ jobs:
         run: cargo test --workspace
   msrv:
     name: MSRV 1.85 no_std check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
         with:
           targets: riscv32imac-unknown-none-elf
       - name: Check MSRV no_std core
-        run: cargo check -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf
+        run: cargo +1.85.0 check --locked -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf
+      - name: Check MSRV native voice engines
+        run: cargo +1.85.0 check --locked -p mayoli-host --features native --all-targets
