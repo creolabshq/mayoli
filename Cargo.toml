@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/host"]
+members = ["crates/core", "crates/host", "apps/k151"]
+exclude = ["apps/k151/firmware"]
 
 [workspace.dependencies]
 mayoli-core = { path = "crates/core", default-features = false }

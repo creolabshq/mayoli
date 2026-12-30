@@ -6,11 +6,12 @@
 
 ## Rust workspace
 
-Single Rust workspace (`edition = "2024"`, `resolver = "3"`, `rust-toolchain.toml` selects `stable` with `rustfmt`, `clippy`, and `riscv32imac-unknown-none-elf`; CI also checks MSRV `1.85.0`):
+The host workspace uses edition 2024 and resolver 3. `rust-toolchain.toml` selects `stable` with `rustfmt`, `clippy`, and `riscv32imac-unknown-none-elf`. CI also checks the core and the native voice engines on Rust 1.85.0.
 
 - `crates/core` (`mayoli-core`): `#![no_std]`, zero-allocation, zero-dependency shared game core. Owns official game state (`Core`), validates every host `EffectBatch` atomically before applying it once, and emits platform-agnostic `Action`s. Keep hardware drivers, clocks, RNG syscalls, UI crates, and AI models out of `crates/core`.
 - `crates/host` (`mayoli-host`) runs a French voice turn locally. Share one `Host` across connections and hold its `Game` for the whole game. Bind each connection to the approved `VoiceLink`. Pass `HostTurnRequest` and the active module to `Game::turn`. Pass `Action::RequestPauseCommand` to `Game::pause_command` without any quiz context. Only the judge chooses a verdict and effects. Feed the resulting event to `Core::handle`. See [the adapter contract and model setup](crates/host/README.md) for #54 and #58.
-- Future workspace additions follow `#48`: `apps/desktop` (Rune desktop app & robotless mini-app sharing `mayoli-core`), `apps/k151` (ESP-IDF 6.1 firmware sharing `mayoli-core`; keep Xtensa-only crates in `[workspace] exclude` so host `--workspace` checks do not require the Xtensa toolchain), and `modules/` (signed game folders).
+- `apps/k151` (`mayoli-k151`) exercises the shared core with a simulated host. Keep its board interface, fixed signs, calibration checks, measurements and tests portable. Keep Xtensa-only crates in `[workspace] exclude`. `apps/k151/firmware` has its own Cargo workspace, configuration and lockfiles. It owns the ESP-IDF FFI and the drivers in `board/`.
+- Future additions follow `#48` with `apps/desktop` (Rune desktop app & robotless mini-app sharing `mayoli-core`) and `modules/` (signed game folders).
 
 ## Verification commands
 
@@ -38,6 +39,21 @@ cargo +1.85.0 check --locked -p mayoli-host --features native --all-targets
 cargo clippy -p mayoli-host --all-targets --features native -- -D warnings
 cargo test -p mayoli-host --features native --test seam2 -- --nocapture --test-threads=1
 ```
+
+### StackChan K151
+
+The host workspace checks run without Xtensa. For firmware changes also format from the repository root and build from the firmware directory so Cargo loads its local target configuration. Follow the [isolated toolchain setup](apps/k151/README.md).
+
+```bash
+cargo fmt --manifest-path apps/k151/firmware/Cargo.toml -- --check
+cd apps/k151/firmware
+cargo +esp build --release --locked
+cargo +esp clippy --release --locked --all-targets -- -D warnings
+```
+
+Build offline from the robot. Before any physical write, verify the [official recovery path and the two factory servo zeros](apps/k151/RECOVERY.md) on the reserved device and obtain authorization. Never erase NVS or format assets on failure. Keep dumps and credentials outside the repository. Use synthetic sound only. Report build sizes separately from physical measurements. Run the stationary trial before enabling motors. Keep budgets provisional until measured on hardware.
+
+Keep the simulated device, pairing and voice grant in `apps/k151/src/host.rs`. Never persist a simulated grant or derive presence from Wi-Fi scans. Let `mayoli-core` own pause and resume deadlines. Exercise interruptions with `cargo test -p mayoli-k151 --test bench` and the [USB scenarios](apps/k151/README.md#coupures-et-incidents-simulés).
 
 ## Rust conventions
 

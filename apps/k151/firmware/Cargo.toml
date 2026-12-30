@@ -1,0 +1,40 @@
+[package]
+name = "mayoli-k151-firmware"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+mayoli-k151 = { path = ".." }
+mayoli-core = { path = "../../../crates/core", default-features = false }
+esp-idf-sys = "0.39"
+
+[build-dependencies]
+embuild = { version = "0.33.7", features = ["espidf"] }
+mayoli-core = { path = "../../../crates/core", default-features = false }
+
+[package.metadata.esp-idf-sys]
+esp_idf_version = "tag:v6.1.1"
+
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = "board"
+bindings_header = "board/board.h"
+
+[profile.release]
+opt-level = "s"
+overflow-checks = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+let_underscore_must_use = "deny"
