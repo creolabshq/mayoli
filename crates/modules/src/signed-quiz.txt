@@ -1,3 +1,1 @@
-Règles du jeu (contexte) : {rules}
-
-Une correction avec « non » annule le premier nom. Classe seulement le dernier. « un {third}… non, un {answer} » vaut A, « un {answer}… non, un {third} » vaut B. Une citation comme « Maman a dit stop » vaut C. Une description du bébé sans son nom vaut D. Une demande de temps pour réfléchir vaut G, même après un nom. Réponds uniquement par la lettre de l’exemple le plus proche.
+Une citation comme « Maman a dit stop » vaut C. Une description du bébé sans son nom vaut D. Une demande de temps pour réfléchir vaut G, même après un nom. Réponds uniquement par la lettre de l’exemple le plus proche.

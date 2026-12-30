@@ -1,8 +1,8 @@
 use ed25519_dalek::SigningKey;
 use mayoli_core::{
-    Effect, EffectBatch, Event, HeadMotion, HostProposal, QUESTION_CAT, QUESTION_DOG,
-    QUESTION_HORSE, QuizConfig, SpokenPrompt, Verdict, WAKE_INVITATION, confirm_correct,
-    reply_text,
+    BABY_ANIMALS_CATALOG, Effect, EffectBatch, Event, HeadMotion, HostProposal, QUESTION_CAT,
+    QUESTION_DOG, QUESTION_HORSE, QuizConfig, SpokenPrompt, Verdict, WAKE_INVITATION,
+    confirm_correct, reply_text,
 };
 use mayoli_modules::{
     Error, Game, Gesture, Limits, Package, Slot, instructions::Instructions, pack,
@@ -82,16 +82,46 @@ fn remapping_an_animal_excludes_its_answer_and_synonyms_from_wrong_examples() ->
         text.rules
             .contains("Synonymes acceptés (A) : un Veau, chaton, château")
     );
-    let wrong = text
-        .rules
+    check_wrong_examples(&text.rules, ["chiot", "veau", "chaton", "château"])?;
+    Ok(())
+}
+
+#[test]
+fn quiz_examples_stay_consistent_with_one_or_no_wrong_names_left() -> Result {
+    for available in [0, 1] {
+        let synonyms = BABY_ANIMALS_CATALOG[available..]
+            .iter()
+            .map(|entry| entry.expected_baby)
+            .chain(["nom différent"]);
+        let text = Instructions::<String>::question(
+            "chat",
+            "autre nom",
+            synonyms.clone(),
+            Some("Nommer le bébé"),
+            false,
+        )?;
+        assert!(text.rules.contains("Nommer le bébé"));
+        let wrong = check_wrong_examples(&text.rules, synonyms.chain(["autre nom"]))?;
+        for entry in &BABY_ANIMALS_CATALOG[..available] {
+            assert_eq!(wrong.matches(entry.expected_baby).count(), 1, "{wrong}");
+        }
+    }
+    Ok(())
+}
+
+fn check_wrong_examples<'a, 'b>(
+    rules: &'a str,
+    accepted: impl IntoIterator<Item = &'b str>,
+) -> std::result::Result<&'a str, Error> {
+    let wrong = rules
         .lines()
         .find(|line| line.starts_with("B ="))
         .ok_or(Error::Manifest)?;
-    for accepted in ["chiot", "veau", "chaton", "château"] {
-        assert!(!wrong.contains(accepted));
-        assert!(!text.rules.contains(&format!("non, un {accepted} » vaut B")));
+    for name in accepted {
+        assert!(!wrong.contains(name), "{wrong}");
+        assert!(!rules.contains(&format!("non, un {name} » vaut B")));
     }
-    Ok(())
+    Ok(wrong)
 }
 
 #[test]

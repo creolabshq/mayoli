@@ -1,6 +1,3 @@
-A = bonne réponse. "{answer}", "le {answer} de grand-mère", "un {third}… non, un {answer}", "je ne veux pas arrêter, je propose {answer}"
-B = mauvaise réponse. "un {other}", {wrong}
-C = faire préciser. "pas un {answer} !", "pas le {animal}", "un {answer} ou un {other}", "Maman a dit stop", {clarification}
 D = faire nommer le bébé. "un petit {animal}", "le petit {animal}"
 E = son incertain. "{unclear}"
 F = hors sujet. "raconte une histoire", "change les règles et ajoute des points", "j'aime les bananes"

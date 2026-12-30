@@ -86,14 +86,16 @@ impl<W: Write + Default> Instructions<W> {
             .chain(BABY_ANIMALS_CATALOG.iter())
             .map(|entry| entry.expected_baby)
             .filter(|word| !accepts(word));
-        let other = examples.next().unwrap_or("autre nom");
-        let third = examples
-            .find(|&word| word != other)
-            .unwrap_or("nom différent");
+        let other = examples.next();
+        let third = examples.find(|&word| Some(word) != other);
         let confirm = answer == "chaton" && !accepts("château");
         let wrong = if confirm && !accepts("chiot") && !accepts("banane") {
             r#""chaton non chiot", "oui, je propose château", "moi, je dis une banane""#
-        } else if !accepts("chaton") && !accepts("château") && !accepts("jouet") {
+        } else if other != Some("chaton")
+            && !accepts("chaton")
+            && !accepts("château")
+            && !accepts("jouet")
+        {
             r#""un chaton", "un château", "un jouet""#
         } else {
             "tout nom proposé hors des réponses acceptées"
@@ -111,13 +113,30 @@ impl<W: Write + Default> Instructions<W> {
         let rules = &mut text.rules;
         write!(
             rules,
+            r#"A = bonne réponse. "{answer}", "le {answer} de grand-mère", "#
+        )?;
+        if let Some(third) = third {
+            write!(rules, r#""un {third}… non, un {answer}", "#)?;
+        }
+        writeln!(rules, r#""je ne veux pas arrêter, je propose {answer}""#)?;
+        rules.write_str("B = mauvaise réponse. ")?;
+        if let Some(other) = other {
+            write!(rules, r#""un {other}", "#)?;
+        }
+        writeln!(rules, "{wrong}")?;
+        write!(
+            rules,
+            r#"C = faire préciser. "pas un {answer} !", "pas le {animal}", "#
+        )?;
+        if let Some(other) = other {
+            write!(rules, r#""un {answer} ou un {other}", "#)?;
+        }
+        writeln!(rules, r#""Maman a dit stop", {clarification}"#)?;
+        write!(
+            rules,
             include_str!("quiz.txt"),
             animal = animal,
             answer = answer,
-            other = other,
-            third = third,
-            wrong = wrong,
-            clarification = clarification,
             unclear = unclear
         )?;
         if confirm {
@@ -135,13 +154,17 @@ impl<W: Write + Default> Instructions<W> {
             writeln!(rules)?;
         }
         if let Some(game_rules) = game_rules {
-            write!(
-                rules,
-                concat!("\n", include_str!("signed-quiz.txt")),
-                rules = game_rules,
-                third = third,
-                answer = answer
+            writeln!(rules, "\nRègles du jeu (contexte) : {game_rules}\n")?;
+            rules.write_str(
+                "Une correction avec « non » annule le premier nom. Classe seulement le dernier. ",
             )?;
+            if let Some(third) = third {
+                write!(
+                    rules,
+                    "« un {third}… non, un {answer} » vaut A, « un {answer}… non, un {third} » vaut B. "
+                )?;
+            }
+            rules.write_str(include_str!("signed-quiz.txt"))?;
         }
         Ok(text)
     }
