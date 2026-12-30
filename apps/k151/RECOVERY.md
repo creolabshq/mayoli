@@ -12,6 +12,10 @@ du dépôt et des journaux partagés. Une copie contient potentiellement les acc
    microSD. Noter la révision, le numéro du robot, la version officielle, la position
    de repos et le résultat des autotests écran, micro (son synthétique) et servos.
    Ne jamais forcer la tête. Arrêter si les moteurs frottent ou si l’origine est douteuse.
+   Sur macOS, ouvrir Bash dans l’environnement Python d’esptool. Comparer les
+   sorties de `python -m serial.tools.list_ports` avant et après le branchement
+   USB-C. Repérer le nouveau chemin `/dev/cu.…` et le confirmer dans M5Burner.
+   Si plusieurs ports apparaissent, lever l’ambiguïté avant de poursuivre.
 2. Suivre la [notice M5Stack](https://docs.m5stack.com/en/StackChan/#restore-factory-firmware).
    Dans M5Burner, rechercher **StackChan**, cocher **Only Official** et télécharger
    l’image adaptée. Consigner version et empreinte. Vérifier sa disponibilité hors
@@ -19,7 +23,8 @@ du dépôt et des journaux partagés. Une copie contient potentiellement les acc
    le câble USB-C de données de la base. Pour le mode téléchargement, maintenir
    RST trois secondes et relâcher au voyant vert. Ne pas dissocier le compte.
 3. Dans un nouveau répertoire privé vide, avec ESP-IDF **v6.1.1** (`IDF_PATH`)
-   et esptool **5**, définir `PORT` avec le chemin stable du seul robot réservé.
+   et esptool **5**, revérifier le port en mode téléchargement et définir
+   `PORT` avec le chemin exact du seul robot réservé.
    Laisser le robot en mode téléchargement entre les lectures. Vérifier son identité,
    [l’état des protections](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/esptool/advanced-commands.html)
    et les 16 Mio annoncés avant de poursuivre. Secure Boot, chiffrement de flash
@@ -77,15 +82,15 @@ if len(values) != 2:
     sys.exit("Calibration incomplète")
 print(json.dumps(values, sort_keys=True))
 ' > servo.json
-sha256sum original.bin second.bin table.bin table.csv nvs.bin servo.json > SHA256SUMS
-sha256sum -c SHA256SUMS
+shasum -a 256 original.bin second.bin table.bin table.csv nvs.bin servo.json > SHA256SUMS
+shasum -a 256 -c SHA256SUMS
 ```
 
 Inspecter le rapport d’intégrité, y compris les CRC. Refuser toute anomalie,
 même si le programme renvoie zéro. Comparer les deux valeurs signées à celles
 du robot d’origine. Les [clés du constructeur](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/main/hal/hal_servo.cpp#L331-L353)
 sont propres au robot. Une valeur par défaut ne prouve aucune calibration.
-Vérifier une deuxième copie sur un autre support avec `sha256sum -c SHA256SUMS`.
+Vérifier une deuxième copie sur un autre support avec `shasum -a 256 -c SHA256SUMS`.
 
 ## Identifier les ressources d’usine sur la copie
 

@@ -25,8 +25,9 @@ Le banc vérifie la destination de chaque écoute et requête. La source des
 propositions est l’hôte simulé. Le Wi-Fi reste en balayage passif.
 Le banc ne conserve et ne transmet aucun son capturé. Seule une commande
 de pause simulée peut attendre la fermeture du micro. `StopSending` et
-`ClearExchange` l’annulent. Les essais réseau avec un hôte authentifié
-relèvent de [#57](https://github.com/creolabshq/mayoli/issues/57).
+`ClearExchange` l’annulent. [`mayoli-host`](../../crates/host/README.md) et
+ses moteurs vocaux restent sur l’hôte. Les essais réseau avec un hôte
+authentifié relèvent de [#57](https://github.com/creolabshq/mayoli/issues/57).
 
 ## Compiler sans robot
 
@@ -99,7 +100,7 @@ les synthétiseurs. Cette sélection couvre le scénario du banc.
 | 17 · geste demandé | 95 218 |
 | 1001 · question sur le chat | 66 212 |
 | **PCM embarqué** | **986 776** |
-| **Image applicative de référence, PCM inclus** | **2 176 224** |
+| **Image applicative de référence, PCM inclus** | **2 176 320** |
 
 ## Essais sur carte à effectuer après autorisation
 

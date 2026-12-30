@@ -1,0 +1,2 @@
+Le joueur répète « chat » puis « chien ». Sélectionne une action.
+Au début, « chat » donne B (dire chien). Après chat, « chien » donne C (terminé). Sinon D (redemander).
