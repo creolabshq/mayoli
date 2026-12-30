@@ -1,29 +1,72 @@
 use std::num::NonZeroU64;
-use std::sync::Mutex;
+
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mayoli_core::{ActionId, GameVisibility, ListeningIndicator, Route};
+use mayoli_core::{ActionId, DrawStrategy, GameVisibility, ListeningIndicator, Route};
 use mayoli_desktop::app::{Answer, Mayoli, Outside, app, palette};
-use mayoli_desktop::line::{Dial, Place};
-use mayoli_desktop::settings::{Address, Identity, Network, Peer, Settings};
-use mayoli_desktop::target::{INTEGRATED, Input, remote};
+use mayoli_desktop::engines::Models;
+use mayoli_desktop::line::{Dial, Place, Service, attend};
+use mayoli_desktop::settings::{
+    Address, Identity, MAX_PLANNED, Network, Peer, Planned, Robot, Settings,
+};
+use mayoli_desktop::target::{Change, INTEGRATED, Input, remote};
+use mayoli_host::link::control::{Shelved, Status};
+use mayoli_host::{Cancel, Error, Host, Judge, Model};
 use rune::credentials::Credentials;
 use rune::{
     AppHandle, Env, Key, KeyEvent, Mods, PowerEvent, PresentedOutcome, Runtime, TouchPhase,
 };
+use sha2::{Digest, Sha256};
 
 use crate::game::{Game, nowhere};
+use crate::line::Ears;
+use crate::shelf::{Home, QUIZ, game as signed};
 
-struct Screen {
-    rt: Runtime<Mayoli>,
-    handle: AppHandle<Mayoli>,
-    inbox: Receiver<Input>,
+pub struct Agreeable;
+
+impl Judge for Agreeable {
+    fn choose(&mut self, _: &str, _: &str, _: u8, _: &Cancel) -> Result<u8, Error> {
+        Ok(0)
+    }
+}
+
+pub struct Around {
+    pub home: Home,
+    pub robot: Place,
+    pub models: Models,
+    pub service: Arc<Service<Ears, Agreeable>>,
+    pub load_engines: Arc<dyn Fn() -> Result<(), Error> + Send + Sync>,
+}
+
+impl Around {
+    pub fn new(home: Home) -> Self {
+        let service = Arc::new(Service::new(home.library.clone()));
+        let loading = service.clone();
+        Self {
+            robot: nowhere().place,
+            models: Models {
+                folder: home.folder.path().join("models"),
+                needed: &[],
+            },
+            load_engines: Arc::new(move || loading.load(|| Ok(Host::new(Ears, Agreeable)))),
+            service,
+            home,
+        }
+    }
+}
+
+pub struct Screen {
+    pub rt: Runtime<Mayoli>,
+    pub handle: AppHandle<Mayoli>,
+    pub inbox: Receiver<Input>,
+    pub home: Home,
     shown: u64,
 }
 
-fn adult(answer: Answer) {
+pub fn adult(answer: Answer) {
     answer(true);
 }
 
@@ -33,13 +76,35 @@ fn child(answer: Answer) {
 
 impl Screen {
     fn open(store: &Credentials, authenticate: fn(Answer)) -> Self {
+        let around = Around::new(Home::default());
+        Self::among(around, store, authenticate, 760.0)
+    }
+
+    pub fn among(
+        around: Around,
+        store: &Credentials,
+        authenticate: fn(Answer),
+        height: f32,
+    ) -> Self {
         let (inputs, inbox) = channel();
+        let Around {
+            home,
+            robot,
+            models,
+            service,
+            load_engines,
+        } = around;
         let app = app(Outside {
             inputs,
             integrated: nowhere(),
             open_door: Box::new(|_| Err(std::io::ErrorKind::AddrInUse.into())),
+            attend: Box::new(move |contact, route| attend(contact, route, service.clone())),
+            locate: Box::new(move |_| robot.clone()),
             authenticate,
             store: store.clone(),
+            library: home.library.clone(),
+            models,
+            load_engines,
         });
         let handle = app.handle();
         let env = Env {
@@ -47,9 +112,10 @@ impl Screen {
             scale: 1.0,
         };
         let mut screen = Self {
-            rt: app.headless_runtime_with_on_ready((560.0, 760.0), env),
+            rt: app.headless_runtime_with_on_ready((560.0, height), env),
             handle,
             inbox,
+            home,
             shown: 0,
         };
         screen.rt.frame(0.0);
@@ -67,11 +133,11 @@ impl Screen {
         (screen, store)
     }
 
-    fn frame(&mut self) {
+    pub fn frame(&mut self) {
         self.rt.frame(1.0 / 60.0);
     }
 
-    fn next(&mut self) -> Input {
+    pub fn next(&mut self) -> Input {
         for _ in 0..500 {
             self.frame();
             if let Ok(input) = self.inbox.recv_timeout(Duration::from_millis(5)) {
@@ -94,7 +160,7 @@ impl Screen {
         self.inbox.try_recv().is_err()
     }
 
-    fn until(&mut self, key: &str) -> bool {
+    pub fn until(&mut self, key: &str) -> bool {
         (0..500).any(|_| {
             self.frame();
             thread::sleep(Duration::from_millis(1));
@@ -102,26 +168,58 @@ impl Screen {
         })
     }
 
-    fn click(&mut self, key: &str) {
+    pub fn wait(&mut self, reached: impl Fn(&Self) -> bool) {
+        for _ in 0..1_500 {
+            self.frame();
+            if reached(self) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the screen never got there: {:#?}", self.everything());
+    }
+
+    pub fn says(&mut self, key: &str, words: &str) {
+        let shown = |s: &Self| s.read(key).is_some_and(|text| text.contains(words));
+        self.wait(shown);
+    }
+
+    pub fn everything(&self) -> Vec<String> {
+        let elements = self.rt.elements();
+        elements.iter().filter_map(|e| e.text.clone()).collect()
+    }
+
+    pub fn panel(&mut self, tab: &str) {
+        if self.rt.find("panel").is_none() {
+            self.click("adult");
+            assert!(self.until("panel"));
+        }
+        self.click(tab);
+        self.frame();
+    }
+
+    pub fn click(&mut self, key: &str) {
         self.frame();
         while self.rt.elements().iter().any(|e| e.moving) {
             self.frame();
         }
-        let (x, y) = self.rt.find(key).unwrap();
+        let Some((x, y)) = self.rt.find(key) else {
+            panic!("no {key} among {:#?}", self.everything());
+        };
         self.rt.pointer_down(x, y);
         self.rt.pointer_up(x, y);
+        self.frame();
     }
 
-    fn key(&mut self, key: Key) {
+    pub fn key(&mut self, key: Key) {
         self.rt.key(KeyEvent {
             key,
             mods: Mods::default(),
         });
     }
 
-    fn write(&mut self, key: &str, words: &str) {
+    pub fn write(&mut self, key: &str, words: &str) {
         self.click(key);
-        self.frame();
         self.key(Key::Text(words.to_owned()));
         self.frame();
     }
@@ -133,7 +231,7 @@ impl Screen {
         }
     }
 
-    fn change(&mut self, change: impl FnOnce(&mut Mayoli) + Send + 'static) {
+    pub fn change(&mut self, change: impl FnOnce(&mut Mayoli) + Send + 'static) {
         self.handle.update(|s, _| change(s));
         self.frame();
     }
@@ -152,10 +250,14 @@ impl Screen {
         found.unwrap().label.clone().unwrap_or_default()
     }
 
-    fn words(&self, key: &str) -> String {
+    fn read(&self, key: &str) -> Option<String> {
         let elements = self.rt.elements();
         let found = elements.iter().find(|e| e.key.as_deref() == Some(key));
-        found.unwrap().text.clone().unwrap_or_default()
+        Some(found?.text.clone().unwrap_or_default())
+    }
+
+    pub fn words(&self, key: &str) -> String {
+        self.read(key).unwrap()
     }
 }
 
@@ -456,12 +558,11 @@ fn a_shared_computer_keeps_the_same_identity() {
 
 #[test]
 fn every_text_and_sign_keeps_its_contrast() {
-    let (mut screen, _) = Screen::started();
+    let mut screen = furnished(&paired(), 760.0);
     let mut measured = 0;
-    for page in ["game", "panel"] {
-        if page == "panel" {
-            screen.click("adult");
-            assert!(screen.until(page));
+    for page in ["game"].into_iter().chain(TABS) {
+        if page != "game" {
+            screen.panel(page);
         }
         let elements = screen.rt.elements();
         for element in &elements {
@@ -486,7 +587,268 @@ fn every_text_and_sign_keeps_its_contrast() {
             measured += 1;
         }
     }
-    assert!(measured > 15);
+    assert!(measured > 80);
     assert!(palette::SIGN.contrast(palette::FACE) >= 3.0);
     assert!(palette::EDGE.contrast(palette::PAPER) >= 3.0);
+}
+
+fn paired() -> Credentials {
+    let store = Credentials::memory();
+    let mut settings = Settings::default();
+    settings.robot = Some(Robot {
+        identity: someone(),
+        address: Address::private("192.168.1.42").unwrap(),
+        adult: true,
+        serves: None,
+    });
+    settings.save(&store).unwrap();
+    store
+}
+
+fn furnished(store: &Credentials, height: f32) -> Screen {
+    let home = Home::default();
+    let model = Model {
+        name: "voix.bin",
+        url: "https://example.org/voix.bin",
+        size: 2_345_678_901,
+        sha256: [0; 32],
+    };
+    let mut around = Around::new(home);
+    around.models.needed = vec![model].leak();
+    let status = Status {
+        home: true,
+        devices: vec![someone()],
+        asking: Some(Settings::default().identity()),
+        host: Some(someone()),
+        networks: vec![Network::Lan],
+        revision: 1,
+        answering: None,
+        trouble: None,
+        listening: false,
+        playing: false,
+        incident: true,
+        games: shelved(&around.home),
+        next: QUIZ.to_owned(),
+        reduced_motion: false,
+        notices: 0,
+    };
+    around.home.library.see(someone(), &status).unwrap();
+    let games = shelved(&around.home);
+    let mut screen = Screen::among(around, store, adult, height);
+    screen.change(move |s| s.shelved(games, QUIZ.to_owned(), Ok(()), true));
+    screen
+}
+
+fn shelved(home: &Home) -> Vec<Shelved> {
+    let shelf = home.library.shelf(DrawStrategy::CatalogOrder).unwrap();
+    shelf.slots().filter_map(Shelved::of).collect()
+}
+
+const TABS: [&str; 4] = ["tab-computer", "tab-robot", "tab-voice", "tab-games"];
+
+#[test]
+fn every_setting_answers_to_the_keyboard_alone_and_announces_itself() {
+    let mut screen = furnished(&paired(), 760.0);
+    screen.panel("tab-robot");
+    for tab in TABS {
+        screen.click(tab);
+        assert!(screen.until(tab));
+        let mut reached = Vec::new();
+        for _ in 0..80 {
+            screen.key(Key::Tab);
+            for _ in 0..3 {
+                screen.frame();
+            }
+            let elements = screen.rt.elements();
+            let focused = elements.iter().find(|e| e.focused).unwrap();
+            let [_, _, width, height] = focused.visible;
+            assert!(width > 0.0 && height > 0.0, "{:?} is hidden", focused.key);
+            reached.push(focused.key.clone().unwrap());
+        }
+        let elements = screen.rt.elements();
+        for control in elements.iter().filter(|e| e.focusable) {
+            let name = control.accessible_name.as_ref().or(control.label.as_ref());
+            assert!(
+                name.is_some_and(|name| !name.is_empty()),
+                "{:?}",
+                control.key
+            );
+            assert!(!control.role.is_empty(), "{:?}", control.key);
+            assert!(control.target[3] >= 44.0, "{:?} is too small", control.key);
+            let key = control.key.as_ref().unwrap();
+            assert!(
+                reached.contains(key) || TABS.contains(&key.as_str()),
+                "{key} is out of reach on {tab}"
+            );
+        }
+    }
+    screen.key(Key::Escape);
+    screen.frame();
+    assert_eq!(screen.rt.find("panel"), None);
+}
+
+#[test]
+fn large_system_text_keeps_every_french_word_inside_the_window() {
+    let store = paired();
+    for scale in [1.0, 2.0] {
+        let mut screen = furnished(&store, 760.0);
+        screen.rt.set_system_text_scale(scale);
+        let check = |screen: &mut Screen| {
+            for _ in 0..3 {
+                screen.frame();
+                assert_eq!(screen.rt.zoom(), scale);
+            }
+            let (window, _) = screen.rt.viewport();
+            assert_eq!(window * scale, 560.0);
+            for element in screen.rt.elements().iter().filter(|e| e.text.is_some()) {
+                let [x, _, width, height] = element.rect;
+                assert!(!element.text_cut, "{:?} is cut", element.text);
+                assert!(
+                    x >= 0.0 && x + width <= window + 0.5,
+                    "{:?} leaves the window at {scale}: {:?}",
+                    element.text,
+                    element.rect
+                );
+                let style = element.text_style.as_ref().unwrap();
+                assert!(height >= style.size, "{:?} is flattened", element.text);
+            }
+        };
+        check(&mut screen);
+        for key in ["character", "stop"] {
+            let elements = screen.rt.elements();
+            let found = elements.iter().find(|e| e.key.as_deref() == Some(key));
+            let [_, _, _, shown] = found.unwrap().visible;
+            assert!(shown >= 44.0, "{key} is out of sight at {scale}");
+        }
+        screen.rt.set_system_text_scale(1.0);
+        screen.panel("tab-computer");
+        screen.rt.set_system_text_scale(scale);
+        for tab in TABS {
+            screen.click(tab);
+            check(&mut screen);
+        }
+    }
+}
+
+#[test]
+fn an_offline_import_checks_every_model_before_the_engines_start() {
+    let model = |name, bytes: &'static [u8], known: &'static [u8]| Model {
+        name,
+        url: "https://example.org/modele",
+        size: bytes.len() as u64,
+        sha256: Sha256::digest(known).into(),
+    };
+    let needed = vec![
+        model("voix.bin", b"la voix", b"la voix"),
+        model("jeu.bin", b"le jeu", b"le jeu"),
+    ];
+    let mut around = Around::new(Home::default());
+    around.models.needed = needed.leak();
+    let folder = around.models.folder.clone();
+    let service = around.service.clone();
+    let ready = folder.clone();
+    around.load_engines = Arc::new(move || {
+        service.load(|| match ready.join("jeu.bin").exists() {
+            true => Ok(Host::new(Ears, Agreeable)),
+            false => Err(Error::InvalidModel),
+        })
+    });
+    let source = around.home.folder.path().join("clé USB");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("voix.bin"), "la voix").unwrap();
+    std::fs::write(source.join("jeu.bin"), "le jep").unwrap();
+    let mut screen = Screen::among(around, &Credentials::memory(), adult, 1_600.0);
+    screen.panel("tab-voice");
+    screen.says("engines", "Modèle absent");
+    screen.says("voix.bin", "à installer");
+    screen.click("import-models");
+    screen.rt.resolve_file_dialog(Some(source.clone())).unwrap();
+    screen.says("message", "différent de l’original");
+    assert!(!folder.join("jeu.bin").exists());
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+
+    std::fs::write(source.join("jeu.bin"), "le jeu").unwrap();
+    screen.click("import-models");
+    screen.rt.resolve_file_dialog(Some(source)).unwrap();
+    screen.says("engines", "sont prêtes");
+    screen.says("voix.bin", "prêt");
+    assert_eq!(screen.rt.find("download"), None);
+}
+
+#[test]
+fn an_adult_reads_a_signed_file_offline_before_it_replaces_a_game() {
+    let around = Around::new(Home::default());
+    let mut screen = Screen::among(around, &Credentials::memory(), adult, 2_400.0);
+    let file = screen.home.folder.path().join("jeu.mayoli");
+    std::fs::write(&file, "faux").unwrap();
+    let games = shelved(&screen.home);
+    screen.change(move |s| s.shelved(games, QUIZ.to_owned(), Ok(()), true));
+    screen.panel("tab-games");
+    screen.click("find-game");
+    screen.frame();
+    let official = "https://github.com/creolabshq/mayoli/tree/main/modules";
+    assert_eq!(screen.rt.take_url_requests(), [official]);
+    let import = |screen: &mut Screen| {
+        screen.click("import-game");
+        screen.rt.resolve_file_dialog(Some(file.clone())).unwrap();
+    };
+    import(&mut screen);
+    screen.says("message", "pas un jeu Mayoli");
+    std::fs::write(&file, signed("autre", 3, 1)).unwrap();
+    import(&mut screen);
+    screen.says("candidate", "Le jeu des élèves autre");
+    assert!(screen.words("candidate-author").contains("Version 3, par "));
+    assert!(screen.words("candidate-target").contains("compatible"));
+    screen.click("report");
+    screen.frame();
+    let report = "https://example.org/signaler";
+    assert_eq!(screen.rt.take_url_requests(), [report]);
+    while screen.inbox.try_recv().is_ok() {}
+    screen.click(&format!("questions+-{QUIZ}"));
+    let adjusted = match screen.next() {
+        Input::Manage(Change::Configure(id, settings)) if id == QUIZ => settings,
+        _ => panic!("the game was not adjusted"),
+    };
+    assert_eq!(adjusted.questions, 6);
+    screen.click("install");
+    let installed = match screen.next() {
+        Input::Manage(Change::Install(file)) => file,
+        _ => panic!("the game was not installed"),
+    };
+    assert_eq!(installed, signed("autre", 3, 1));
+    assert!(matches!(
+        screen.next(),
+        Input::Visibility(GameVisibility::Visible)
+    ));
+    let refused = Err(mayoli_modules::Error::Launch);
+    let games = shelved(&screen.home);
+    screen.change(move |s| s.shelved(games, QUIZ.to_owned(), refused, true));
+    screen.says("warning", "n’ont pas changé");
+}
+
+#[test]
+fn the_longest_settings_fit_in_every_system_keychain() {
+    let peer = Peer {
+        identity: Identity::parse(&"ff".repeat(32)).unwrap(),
+        network: Network::Tailscale,
+    };
+    let address = Address::parse(&"a".repeat(253), Network::Tailscale).unwrap();
+    let change = Planned::Install {
+        game: [255; 32],
+        replaces: Some([255; 32]),
+    };
+    let mut settings = Settings::default();
+    settings.host = Some((peer, address.clone()));
+    settings.guest = Some(peer);
+    settings.robot = Some(Robot {
+        identity: peer.identity,
+        address,
+        adult: true,
+        serves: Some(Network::Tailscale),
+    });
+    settings.planned = vec![change; MAX_PLANNED];
+    let store = Credentials::memory();
+    settings.save(&store).unwrap();
+    let stored = store.read_account("mayoli", "desktop").unwrap().unwrap();
+    assert!(stored.secret().len() <= 2_560, "{}", stored.secret().len());
 }

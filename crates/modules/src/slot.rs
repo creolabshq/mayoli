@@ -8,6 +8,7 @@ use mayoli_core::{
 
 use crate::{Answer, Block, Error, Game, Package, Registry, quiz};
 
+#[derive(Clone, Copy)]
 pub struct Limits {
     pub file: usize,
     pub storage: usize,
@@ -35,14 +36,15 @@ pub struct Slot<'a> {
     limits: Limits,
     registry: Registry,
     active: Option<Package<'a>>,
+    chosen: Option<QuizConfig>,
     pending: Option<Pending<'a>>,
     core: Core,
 }
 
-fn settings(package: &Package<'_>) -> QuizConfig {
+fn settings(package: &Package<'_>, chosen: Option<QuizConfig>) -> Option<QuizConfig> {
     match package.manifest().game {
-        Game::Quiz { settings, .. } => settings,
-        Game::Dialogue { .. } => QuizConfig::v1_preset(),
+        Game::Quiz { settings, .. } => Some(chosen.unwrap_or(settings)),
+        Game::Dialogue { .. } => None,
     }
 }
 
@@ -71,6 +73,7 @@ impl<'a> Slot<'a> {
             limits,
             registry,
             active: None,
+            chosen: None,
             pending: None,
             core: start(QuizConfig::v1_preset(), target, draw)?,
         })
@@ -90,10 +93,55 @@ impl<'a> Slot<'a> {
         let package = Package::open(bytes, limits.fuel > 0)?;
         package.check_target(target)?;
         let mut slot = Self::new(&package.manifest().id, target, draw, limits, registry)?;
-        slot.core = start(settings(&package), target, draw)?;
         slot.author = Some(package.author_key());
         slot.active = Some(package);
+        slot.apply_settings();
         Ok(slot)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn author(&self) -> Option<[u8; 32]> {
+        self.author
+    }
+
+    pub(crate) fn bind(&mut self, author: [u8; 32]) -> Result<(), Error> {
+        if *self.author.get_or_insert(author) != author {
+            return Err(Error::Author);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active = None;
+    }
+
+    pub fn settings(&self) -> Option<QuizConfig> {
+        settings(self.active()?, self.chosen)
+    }
+
+    pub fn configure(&mut self, settings: QuizConfig) {
+        self.chosen = Some(settings);
+    }
+
+    fn apply_settings(&mut self) {
+        if let Some(settings) = self.settings() {
+            self.core.configure(settings);
+        }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.pending.is_none() && self.core.is_idle()
+    }
+
+    pub fn can_launch(&self) -> bool {
+        self.core.can_launch()
+    }
+
+    pub fn adopt(&mut self, previous: &mut Self) -> bool {
+        self.is_idle() && previous.is_idle() && self.core.adopt(&mut previous.core)
     }
 
     pub fn block(&self) -> Option<Block<'_>> {
@@ -260,10 +308,8 @@ impl<'a> Slot<'a> {
             return Err(Error::Launch);
         }
         self.stop(&mut perform)?;
-        let launch = self
-            .core
-            .stage_replacement(settings(&candidate))
-            .ok_or(Error::Launch)?;
+        let settings = settings(&candidate, self.chosen).unwrap_or_else(|| self.core.config());
+        let launch = self.core.stage_replacement(settings).ok_or(Error::Launch)?;
         for &action in &launch.actions {
             let result = perform(&candidate, action);
             let feedback = Self::feedback(&mut self.core, action, result.is_ok())?;
@@ -423,6 +469,9 @@ impl<'a> Slot<'a> {
             )
         {
             return None;
+        }
+        if event == Event::WakeGesture {
+            self.apply_settings();
         }
         let game = &self.active.as_ref()?.manifest().game;
         let event = match (game, event) {

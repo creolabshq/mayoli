@@ -1,0 +1,655 @@
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use mayoli_core::{
+    AccessEvent, Action, ActionFailure, CODE_LIFETIME_MS, CodeId, Configuration, DeviceId, Event,
+    LinkFailure, MicState, Reauthenticated, Route, StepNotice, StepOutput, VoiceLink,
+};
+use mayoli_host::Error;
+use mayoli_host::link::control::{
+    Channel, Code, DECISION_LIMIT, Done, Identity, Network, PRESENCE_LIMIT, Purpose, Refusal,
+    Reply, Request, Shelved, Status, TRANSFER_LIMIT, deadlines,
+};
+use mayoli_host::link::{FRAME, Recording, StaticSecret, TargetLink};
+use mayoli_modules::{MAX_FILE_BYTES, Package, Registry, Shelf, Slot};
+
+type Outcome = Result<Done, Refusal>;
+
+pub trait Body {
+    fn perform(
+        &mut self,
+        package: &Package<'_>,
+        action: Action,
+    ) -> Result<(), mayoli_modules::Error>;
+    fn show_code(&mut self, code: Option<&Code>);
+    fn join(&mut self, network: &str, password: &str) -> Option<String>;
+    fn reduce_motion(&mut self, reduced: bool);
+    fn store_notices(&mut self, list: &[u8]) -> bool;
+}
+
+struct Shown {
+    purpose: Purpose,
+    id: CodeId,
+    code: Code,
+    device: DeviceId,
+    at_ms: u64,
+}
+
+struct Voice {
+    link: VoiceLink,
+    game: [u8; 32],
+    stream: Arc<TcpStream>,
+    target: Arc<Mutex<TargetLink>>,
+    ready: bool,
+    rehearsal: Option<Sender<Result<(), Refusal>>>,
+}
+
+pub struct Robot<B> {
+    pub body: B,
+    secret: StaticSecret,
+    shelf: Shelf<'static>,
+    registry: Registry,
+    now_ms: u64,
+    last_device: u16,
+    last_code: u32,
+    controllers: Vec<(DeviceId, Identity)>,
+    host: Option<(DeviceId, Identity)>,
+    shown: Option<Shown>,
+    asking: Option<(Shown, Identity)>,
+    voice: Option<Voice>,
+    trouble: Option<Error>,
+    home: bool,
+    reduced_motion: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn failed(error: mayoli_modules::Error) -> Refusal {
+    Refusal::Failed(error.to_string())
+}
+
+impl<B: Body> Robot<B> {
+    pub fn new(body: B, secret: StaticSecret, shelf: Shelf<'static>, registry: Registry) -> Self {
+        Self {
+            body,
+            secret,
+            shelf,
+            registry,
+            now_ms: 0,
+            last_device: 0,
+            last_code: 0,
+            controllers: Vec::new(),
+            host: None,
+            shown: None,
+            asking: None,
+            voice: None,
+            trouble: None,
+            home: false,
+            reduced_motion: false,
+        }
+    }
+
+    pub fn identity(&self) -> Identity {
+        Identity::of(&self.secret)
+    }
+
+    pub fn shelf(&self) -> &Shelf<'static> {
+        &self.shelf
+    }
+
+    pub fn tick(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.advance(Event::TimeAdvanced { now_ms });
+        let expired = |shown: &Shown| now_ms.saturating_sub(shown.at_ms) >= CODE_LIFETIME_MS;
+        if self.shown.as_ref().is_some_and(expired) {
+            self.shown = None;
+            self.body.show_code(None);
+        }
+        if self
+            .asking
+            .as_ref()
+            .is_some_and(|(shown, _)| expired(shown))
+        {
+            self.asking = None;
+        }
+    }
+
+    pub fn advance(&mut self, event: Event) {
+        if let Some(step) = self.shelf.handle(event) {
+            self.act(step);
+        }
+        self.review_voice();
+    }
+
+    fn act(&mut self, step: StepOutput) {
+        for &action in &step.actions {
+            let performed = self
+                .shelf
+                .current()
+                .active()
+                .is_some_and(|package| self.body.perform(package, action).is_ok());
+            let (action_id, reason) = match action {
+                Action::Speak { action_id, .. } => (action_id, ActionFailure::SpeechPlayback),
+                Action::SetIndicator { action_id, .. } => {
+                    (action_id, ActionFailure::IndicatorDisplay)
+                }
+                Action::OpenMic { action_id, .. } => (action_id, ActionFailure::MicrophoneCapture),
+                Action::HeadMotion { action_id, .. } => (action_id, ActionFailure::HeadActuator),
+                Action::CloseMic {
+                    listen_id: Some(listen_id),
+                } => {
+                    if let Some(after) = self.shelf.current_mut().mic_closed(listen_id) {
+                        self.act(after);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let event = if performed {
+                Event::ActionCompleted { action_id }
+            } else {
+                Event::ActionFailed { action_id, reason }
+            };
+            if let Some(step) = self.shelf.handle(event) {
+                self.act(step);
+            }
+        }
+    }
+
+    fn access(&mut self, event: AccessEvent) -> Result<(), Refusal> {
+        let step = self
+            .shelf
+            .handle(Event::Access(event))
+            .ok_or(Refusal::Denied)?;
+        let notice = step.notice;
+        self.act(step);
+        match notice {
+            None => Ok(()),
+            Some(StepNotice::ControllerLimitReached) => Err(Refusal::TooMany),
+            Some(_) => Err(Refusal::Denied),
+        }
+    }
+
+    fn configure(&mut self, by: Reauthenticated, change: Configuration) -> Result<(), Refusal> {
+        self.access(AccessEvent::Configure { by, change })
+    }
+
+    fn device(&mut self) -> DeviceId {
+        self.last_device += 1;
+        DeviceId(self.last_device)
+    }
+
+    fn show(&mut self, purpose: Purpose) -> Shown {
+        self.last_code += 1;
+        self.asking = None;
+        Shown {
+            purpose,
+            id: CodeId(self.last_code),
+            code: Code::random(),
+            device: self.device(),
+            at_ms: self.now_ms,
+        }
+    }
+
+    pub fn pairing_gesture(&mut self) {
+        let shown = self.show(Purpose::Pairing);
+        if self.access(AccessEvent::PairingGesture(shown.id)).is_ok() {
+            self.body.show_code(Some(&shown.code));
+            self.shown = Some(shown);
+        }
+    }
+
+    fn code_for(&self, purpose: Purpose) -> Option<Code> {
+        let shown = self.shown.as_ref()?;
+        (shown.purpose == purpose).then(|| shown.code.clone())
+    }
+
+    fn greet(&mut self, used: &Code, visitor: Identity) -> Outcome {
+        let shown = self.shown.take_if(|shown| shown.code == *used);
+        let shown = shown.ok_or(Refusal::Denied)?;
+        self.body.show_code(None);
+        if self.controller(visitor).is_some() {
+            return match shown.purpose {
+                Purpose::Pairing => Ok(Done::Applied),
+                _ => Err(Refusal::Denied),
+            };
+        }
+        if shown.purpose == Purpose::Invitation {
+            self.access(AccessEvent::HostConfirmed {
+                host: shown.device,
+                invitation: shown.id,
+            })?;
+            self.host = Some((shown.device, visitor));
+        } else if self.controllers.is_empty() {
+            self.pair(&shown, visitor, None)?;
+        } else {
+            self.asking = Some((shown, visitor));
+        }
+        Ok(Done::Applied)
+    }
+
+    fn pair(
+        &mut self,
+        shown: &Shown,
+        visitor: Identity,
+        approved_by: Option<Reauthenticated>,
+    ) -> Result<(), Refusal> {
+        self.access(AccessEvent::PairController {
+            device: shown.device,
+            code: shown.id,
+            approved_by,
+        })?;
+        self.controllers.push((shown.device, visitor));
+        Ok(())
+    }
+
+    fn controller(&self, identity: Identity) -> Option<DeviceId> {
+        let known = self
+            .controllers
+            .iter()
+            .find(|(_, other)| *other == identity);
+        known.map(|(device, _)| *device)
+    }
+
+    fn answer(&mut self, peer: Identity, request: Request, file: Vec<u8>) -> Reply {
+        let Some(device) = self.controller(peer) else {
+            return Reply {
+                outcome: Err(Refusal::Denied),
+                status: None,
+            };
+        };
+        let outcome = self.carry_out(Reauthenticated(device), request, file);
+        self.review_voice();
+        Reply {
+            outcome,
+            status: self.controller(peer).map(|_| self.status()),
+        }
+    }
+
+    fn carry_out(&mut self, by: Reauthenticated, request: Request, file: Vec<u8>) -> Outcome {
+        match request {
+            Request::Status | Request::Rehearse => {}
+            Request::JoinWifi { name, password } => {
+                let address = self.body.join(&name, &password).ok_or(Refusal::Wifi)?;
+                self.home = true;
+                return Ok(Done::Joined(address));
+            }
+            Request::Accept(identity) => {
+                let asking = self.asking.take_if(|(_, visitor)| *visitor == identity);
+                let (shown, visitor) = asking.ok_or(Refusal::Changed)?;
+                self.pair(&shown, visitor, Some(by))?;
+            }
+            Request::Dismiss(identity) => {
+                self.asking.take_if(|(_, visitor)| *visitor == identity);
+            }
+            Request::RemoveDevice(identity) => {
+                if let Some(device) = self.controller(identity) {
+                    self.configure(by, Configuration::RemoveController(device))?;
+                    self.controllers.retain(|(other, _)| *other != device);
+                    self.host.take_if(|(host, _)| *host == device);
+                }
+            }
+            Request::SelectHost(identity) => {
+                let device = self.controller(identity).ok_or(Refusal::Changed)?;
+                self.configure(by, Configuration::SelectHost(device))?;
+                self.host = Some((device, identity));
+            }
+            Request::InviteHost => {
+                let shown = self.show(Purpose::Invitation);
+                self.configure(
+                    by,
+                    Configuration::InviteHost {
+                        host: shown.device,
+                        invitation: shown.id,
+                    },
+                )?;
+                self.body.show_code(None);
+                let code = shown.code.clone();
+                self.shown = Some(shown);
+                return Ok(Done::Invited(code));
+            }
+            Request::Authorize {
+                host,
+                network,
+                revision,
+            } => {
+                let link = self.link_to(host, network).ok_or(Refusal::Changed)?;
+                if !self.shelf.access().allows(link) {
+                    self.configure(by, Configuration::Authorize { link, revision })?;
+                }
+            }
+            Request::Revoke { host, network } => {
+                if let Some(link) = self.link_to(host, network) {
+                    self.configure(by, Configuration::Revoke(link))?;
+                }
+            }
+            Request::RestoreProtection => self.advance(Event::ProtectionRestored),
+            Request::Install {
+                replaces,
+                interrupt,
+            } => self.install(by, replaces, interrupt, file)?,
+            Request::Remove {
+                id,
+                game,
+                interrupt,
+            } => {
+                let installed = self.installed(&id);
+                if installed.is_some_and(|installed| installed != game) {
+                    return Err(Refusal::Changed);
+                }
+                if installed.is_some() {
+                    self.may_interrupt(interrupt)?;
+                    let body = &mut self.body;
+                    self.shelf
+                        .remove(by, &id, |package, action| body.perform(package, action))
+                        .map_err(failed)?;
+                }
+            }
+            Request::PlayNext(id) => self.shelf.choose(&id).map_err(failed)?,
+            Request::Configure { id, settings } => {
+                let settings = settings.config().map_err(failed)?;
+                self.shelf.configure(&id, settings).map_err(failed)?;
+            }
+            Request::ReduceMotion(reduced) => {
+                self.reduced_motion = reduced;
+                self.body.reduce_motion(reduced);
+            }
+            Request::Notices => self.enforce(&file)?,
+        }
+        Ok(Done::Applied)
+    }
+
+    fn may_interrupt(&self, interrupt: bool) -> Result<(), Refusal> {
+        if self.shelf.is_playing() && !interrupt {
+            return Err(Refusal::Playing);
+        }
+        Ok(())
+    }
+
+    fn installed(&self, id: &str) -> Option<[u8; 32]> {
+        let package = self.shelf.slot(id).and_then(Slot::active);
+        package.map(Package::fingerprint)
+    }
+
+    fn install(
+        &mut self,
+        by: Reauthenticated,
+        replaces: Option<[u8; 32]>,
+        interrupt: bool,
+        file: Vec<u8>,
+    ) -> Result<(), Refusal> {
+        let candidate = Package::verify(&file).map_err(failed)?;
+        let installed = self.installed(&candidate.manifest().id);
+        if installed == Some(candidate.fingerprint()) {
+            return Ok(());
+        }
+        if installed != replaces {
+            return Err(Refusal::Changed);
+        }
+        self.shelf.prepare(&file).map_err(failed)?;
+        self.may_interrupt(interrupt)?;
+        let body = &mut self.body;
+        self.shelf
+            .install(by, file, |package, action| body.perform(package, action))
+            .map_err(failed)
+    }
+
+    fn enforce(&mut self, list: &[u8]) -> Result<(), Refusal> {
+        let next = match self.registry.apply(list) {
+            Err(mayoli_modules::Error::Version) => return Ok(()),
+            next => next.map_err(failed)?,
+        };
+        let stored = self.body.store_notices(list);
+        let body = &mut self.body;
+        self.shelf
+            .enforce(&next, |package, action| body.perform(package, action))
+            .map_err(failed)?;
+        if !stored {
+            return Err(failed(mayoli_modules::Error::Space));
+        }
+        self.registry = next;
+        Ok(())
+    }
+
+    fn link_to(&self, host: Identity, network: Network) -> Option<VoiceLink> {
+        let (device, identity) = self.host?;
+        (identity == host).then_some(VoiceLink {
+            host: device,
+            route: network.into(),
+        })
+    }
+
+    fn status(&self) -> Status {
+        let access = self.shelf.access();
+        let state = self.shelf.current().snapshot();
+        let host = self.host.map(|(_, identity)| identity);
+        let voice = self.voice.as_ref().filter(|voice| voice.ready);
+        Status {
+            home: self.home,
+            devices: self.controllers.iter().map(|(_, id)| *id).collect(),
+            asking: self.asking.as_ref().map(|(_, identity)| *identity),
+            host,
+            networks: [Network::Lan, Network::Tailscale]
+                .into_iter()
+                .filter(|&network| {
+                    host.and_then(|host| self.link_to(host, network))
+                        .is_some_and(|link| access.allows(link))
+                })
+                .collect(),
+            revision: access.revision(),
+            answering: voice.map(|voice| voice.link.route.into()),
+            trouble: self.trouble.map(|error| error.to_string()),
+            listening: state.mic == MicState::Open,
+            playing: self.shelf.is_playing(),
+            incident: state.incident.is_some(),
+            games: self.shelf.slots().filter_map(Shelved::of).collect(),
+            next: self.shelf.next().to_owned(),
+            reduced_motion: self.reduced_motion,
+            notices: self.registry.revision(),
+        }
+    }
+
+    fn invited(&self, route: Route) -> Option<(VoiceLink, Identity, [u8; 32])> {
+        let (host, identity) = self.host?;
+        let link = VoiceLink { host, route };
+        let game = self.installed(self.shelf.next())?;
+        (self.voice.is_none() && self.shelf.access().allows(link)).then_some((link, identity, game))
+    }
+
+    fn review_voice(&mut self) {
+        let next = self.installed(self.shelf.next());
+        let Some(voice) = &self.voice else { return };
+        let playing = self.shelf.is_playing();
+        if !self.shelf.access().allows(voice.link) || (!playing && next != Some(voice.game)) {
+            self.release_voice();
+        }
+    }
+
+    fn release_voice(&self) {
+        if let Some(voice) = &self.voice {
+            drop(voice.stream.shutdown(Shutdown::Both));
+        }
+    }
+
+    fn hear(&mut self, heard: Result<Event, Error>) -> bool {
+        let Some(voice) = &mut self.voice else {
+            return false;
+        };
+        let event = match heard {
+            Err(Error::Link) => return false,
+            Err(error) => {
+                self.trouble = Some(error);
+                if let Some(rehearsal) = voice.rehearsal.take() {
+                    drop(rehearsal.send(Err(Refusal::Failed(error.to_string()))));
+                }
+                if !std::mem::take(&mut voice.ready) {
+                    return true;
+                }
+                Event::LinkLost {
+                    link: voice.link,
+                    cause: LinkFailure::Disconnected,
+                }
+            }
+            Ok(event @ Event::HostReady(_)) => {
+                self.trouble = None;
+                voice.ready = true;
+                event
+            }
+            Ok(event) => {
+                if let Some(rehearsal) = voice.rehearsal.take() {
+                    let failure = match event {
+                        Event::HostProposal(_) => None,
+                        Event::HostOutOfMemory { .. } => Some(Error::OutOfMemory),
+                        _ => Some(Error::Malformed),
+                    };
+                    let result =
+                        failure.map_or(Ok(()), |error| Err(Refusal::Failed(error.to_string())));
+                    drop(rehearsal.send(result));
+                    return true;
+                }
+                event
+            }
+        };
+        self.advance(event);
+        true
+    }
+
+    fn lose_voice(&mut self) {
+        if let Some(voice) = self.voice.take() {
+            if voice.ready {
+                self.advance(Event::LinkLost {
+                    link: voice.link,
+                    cause: LinkFailure::Disconnected,
+                });
+            }
+        }
+    }
+}
+
+pub fn serve<B: Body>(robot: &Mutex<Robot<B>>, stream: TcpStream) -> Result<(), Error> {
+    deadlines(&stream, TRANSFER_LIMIT).map_err(|_| Error::Link)?;
+    match Purpose::hear(&stream)? {
+        Purpose::Control => control(robot, &stream),
+        Purpose::Voice(route) => voice(robot, stream, route),
+        purpose => meet(robot, &stream, purpose),
+    }
+}
+
+fn meet<B: Body>(
+    robot: &Mutex<Robot<B>>,
+    stream: &TcpStream,
+    purpose: Purpose,
+) -> Result<(), Error> {
+    let (secret, code) = {
+        let robot = lock(robot);
+        (robot.secret.clone(), robot.code_for(purpose))
+    };
+    let code = code.ok_or(Error::Link)?;
+    let mut channel = Channel::welcome(stream, purpose, &secret, &code)?;
+    let outcome = lock(robot).greet(&code, channel.peer());
+    let reply = Reply {
+        outcome,
+        status: None,
+    };
+    channel.send(&reply, &[])
+}
+
+fn control<B: Body>(robot: &Mutex<Robot<B>>, stream: &TcpStream) -> Result<(), Error> {
+    let secret = lock(robot).secret.clone();
+    let mut channel = Channel::answer(stream, &secret)?;
+    let peer = channel.peer();
+    loop {
+        let known = lock(robot).controller(peer).is_some();
+        let limit = if known { MAX_FILE_BYTES } else { 0 };
+        let (request, file) = channel.receive(limit)?;
+        let rehearsing = known && matches!(request, Request::Rehearse);
+        let mut reply = lock(robot).answer(peer, request, file);
+        if rehearsing {
+            reply.outcome = rehearse(robot).map(|()| Done::Applied);
+        }
+        channel.send(&reply, &[])?;
+    }
+}
+
+fn rehearse<B: Body>(robot: &Mutex<Robot<B>>) -> Result<(), Refusal> {
+    let (answered, answer) = channel();
+    let broken = |error: Error| Refusal::Failed(error.to_string());
+    let (action, recording, target, stream) = {
+        let mut robot = lock(robot);
+        if robot.shelf.is_playing() {
+            return Err(Refusal::Playing);
+        }
+        let trouble = robot.trouble.map_or(Refusal::NoHost, broken);
+        let next = robot.shelf.slot(robot.shelf.next());
+        let package = next.and_then(Slot::active).ok_or(Refusal::NoHost)?;
+        let Some(link) = robot.voice.as_ref().filter(|v| v.ready).map(|v| v.link) else {
+            return Err(trouble);
+        };
+        let capabilities = mayoli_core::TargetCapabilities::full_robot();
+        let (action, recording) =
+            Recording::rehearsal(package, link, capabilities).map_err(broken)?;
+        let voice = robot.voice.as_mut().ok_or(Refusal::NoHost)?;
+        voice.rehearsal = Some(answered);
+        (
+            action,
+            recording,
+            voice.target.clone(),
+            voice.stream.clone(),
+        )
+    };
+    let sent = lock(&target).send(action, "", &recording, &*stream);
+    let result = sent.map_err(broken).and_then(|()| {
+        answer
+            .recv_timeout(DECISION_LIMIT)
+            .unwrap_or(Err(Refusal::NoHost))
+    });
+    lock(robot).release_voice();
+    result
+}
+
+fn voice<B: Body>(robot: &Mutex<Robot<B>>, stream: TcpStream, route: Route) -> Result<(), Error> {
+    let (secret, invited) = {
+        let robot = lock(robot);
+        (robot.secret.clone(), robot.invited(route))
+    };
+    let (link, host, game) = invited.ok_or(Error::Link)?;
+    let broken = |_| Error::Link;
+    let mut hello = [0; 48];
+    (&stream).read_exact(&mut hello).map_err(broken)?;
+    let (waiting, answer) = TargetLink::accept(&secret, &host.key(), link, game, &hello)?;
+    (&stream).write_all(&answer).map_err(broken)?;
+    let mut confirmation = [0; 16];
+    (&stream).read_exact(&mut confirmation).map_err(broken)?;
+    let target = Arc::new(Mutex::new(waiting.finish(&confirmation)?));
+    stream
+        .set_read_timeout(Some(PRESENCE_LIMIT))
+        .map_err(broken)?;
+    let stream = Arc::new(stream);
+    {
+        let mut robot = lock(robot);
+        if robot.invited(route) != Some((link, host, game)) {
+            return Err(Error::Link);
+        }
+        robot.voice = Some(Voice {
+            link,
+            game,
+            stream: stream.clone(),
+            target: target.clone(),
+            ready: false,
+            rehearsal: None,
+        });
+    }
+    let mut frame = [0; FRAME];
+    while (&*stream).read_exact(&mut frame).is_ok() {
+        let heard = lock(&target).result(&frame);
+        if !lock(robot).hear(heard) {
+            break;
+        }
+    }
+    lock(robot).lose_voice();
+    Ok(())
+}

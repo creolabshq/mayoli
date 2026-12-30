@@ -6,6 +6,7 @@ exclude = ["apps/k151/firmware"]
 [workspace.dependencies]
 mayoli-core = { path = "crates/core", default-features = false }
 mayoli-host = { path = "crates/host", default-features = false }
+mayoli-k151 = { path = "apps/k151", default-features = false }
 mayoli-modules = { path = "crates/modules", default-features = false }
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["zeroize"] }
 llama-cpp-2 = { version = "=0.1.161", default-features = false }

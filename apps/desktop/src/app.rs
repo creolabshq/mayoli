@@ -1,23 +1,31 @@
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
 use mayoli_core::{
-    ActionId, CoreSnapshot, GameVisibility, ListeningIndicator, PhaseKind, TurnStageKind,
+    ActionId, CoreSnapshot, GameVisibility, ListeningIndicator, PhaseKind, Route, TurnStageKind,
 };
-use rune::credentials::Credentials;
+use mayoli_host::Error;
+use mayoli_host::link::control::Shelved;
+use rune::credentials::{CredentialError, Credentials};
 use rune::{
     App, AppHandle, AppSpec, Cx, El, Family, Icon, Key, KeyEvent, LiveRegion, PowerEvent,
-    PresentedOutcome, TextEdit, TextStyle, Tx, col, el, icon, row, text,
+    PresentedOutcome, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text,
 };
 
-use crate::line::{Dial, Door, OpenDoor, PORT, Trouble};
+use crate::engines::{Models, Preparation};
+use crate::library::Library;
+use crate::line::{Attendance, Dial, Door, OpenDoor, PORT, Place, Trouble};
+use crate::robot::Contact;
 use crate::settings::Settings;
 use crate::target::{Input, remote};
 
+mod companion;
 mod panel;
 
+use companion::Companion;
 use panel::Panel;
 
 pub mod palette {
@@ -50,6 +58,7 @@ const SUBTITLE: TextStyle = TextStyle::new(24.0, 600.0).family(Family::Named("Fr
 const BUTTON: TextStyle = TextStyle::new(20.0, 700.0);
 const BODY: TextStyle = TextStyle::new(16.0, 500.0);
 const SIZE: (f32, f32) = (560.0, 760.0);
+const LEAST_SIZE: (f32, f32) = (420.0, 640.0);
 
 static MIC_OFF: Icon = Icon::svg("mic-off", include_str!("../assets/signs/mic-off.svg"));
 static ATTENTIVE: Icon = Icon::svg("attentive", include_str!("../assets/signs/attentive.svg"));
@@ -62,8 +71,13 @@ pub struct Outside {
     pub inputs: Sender<Input>,
     pub integrated: Dial,
     pub open_door: Box<dyn Fn(Door) -> io::Result<OpenDoor>>,
+    pub attend: Box<dyn Fn(Contact, Route) -> Attendance>,
+    pub locate: Box<dyn Fn(&str) -> Place>,
     pub authenticate: fn(Answer),
     pub store: Credentials,
+    pub library: Arc<Library>,
+    pub models: Models,
+    pub load_engines: Arc<dyn Fn() -> Result<(), Error> + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -84,10 +98,23 @@ impl Window {
     }
 }
 
+struct Progress {
+    _work: Preparation,
+    ready: u64,
+    total: u64,
+}
+
 pub struct Mayoli {
     app: AppHandle<Self>,
     outside: Outside,
     store: Sender<StoreJob>,
+    settings: Settings,
+    companion: Companion,
+    games: Vec<Shelved>,
+    next: String,
+    engines: Option<Result<(), Error>>,
+    preparation: Option<Progress>,
+    rehearsing: bool,
     window: Window,
     reported: GameVisibility,
     state: Option<CoreSnapshot>,
@@ -107,7 +134,7 @@ pub fn app(outside: Outside) -> App<Mayoli> {
     let spec = AppSpec {
         fonts: FONTS,
         families: ("Nunito", "ui-monospace"),
-        min_size: Some((420.0, 640.0)),
+        min_size: Some(LEAST_SIZE),
         ..AppSpec::without_init("Mayoli", SIZE, view)
     };
     let app = App::new(spec);
@@ -119,6 +146,13 @@ pub fn app(outside: Outside) -> App<Mayoli> {
         app: handle,
         outside,
         store,
+        settings: Settings::default(),
+        companion: Companion::default(),
+        games: Vec::new(),
+        next: String::new(),
+        engines: None,
+        preparation: None,
+        rehearsing: false,
         window: Window::default(),
         reported: GameVisibility::Hidden,
         state: None,
@@ -147,14 +181,28 @@ impl Mayoli {
 
     fn open(&mut self) {
         self.seen(true);
-        self.with_store(Settings::load, |s, settings| match settings {
-            Ok(settings) => s.apply(settings.as_ref()),
-            Err(_) => {
-                s.apply(None);
+        self.load_engines();
+        self.with_store(Settings::load, |s, settings| {
+            let readable = settings.is_ok();
+            if let Ok(Some(settings)) = settings {
+                s.settings = settings;
+            }
+            s.apply();
+            s.follow_robot();
+            if !readable {
                 s.notice = Some(
                     "Les réglages sont illisibles. Mayoli joue avec cet ordinateur.".to_owned(),
                 );
             }
+        });
+    }
+
+    fn load_engines(&mut self) {
+        self.engines = None;
+        let (app, load) = (self.app.clone(), self.outside.load_engines.clone());
+        thread::spawn(move || {
+            let health = load();
+            app.update(move |s, _| s.engines = Some(health));
         });
     }
 
@@ -171,26 +219,59 @@ impl Mayoli {
         drop(self.store.send(Box::new(job)));
     }
 
+    fn change(
+        &self,
+        change: impl FnOnce(&mut Settings) + Send + 'static,
+        then: impl FnOnce(&mut Self) + Send + 'static,
+    ) {
+        let known = self.settings.clone();
+        let work = move |store: &Credentials| {
+            let mut settings = match Settings::load(store) {
+                Ok(Some(settings)) => settings,
+                Ok(None) | Err(CredentialError::Invalid) => known,
+                Err(error) => return Err(error),
+            };
+            change(&mut settings);
+            settings.save(store).map(|()| settings)
+        };
+        self.with_store(work, |s, saved| match saved {
+            Ok(settings) => {
+                let before = std::mem::replace(&mut s.settings, settings);
+                if before.robot != s.settings.robot {
+                    s.follow_robot();
+                }
+                then(s);
+            }
+            Err(_) => s.tell("Le trousseau du système a refusé l’enregistrement."),
+        });
+    }
+
+    fn tell(&mut self, message: impl Into<String>) {
+        match &mut self.panel {
+            Some(panel) => panel.message = message.into(),
+            None => self.notice = Some(message.into()),
+        }
+    }
+
     fn close(&mut self) {
         self.window.shown = false;
         self.send(Input::Visibility(GameVisibility::Closed));
     }
 
-    fn apply(&mut self, settings: Option<&Settings>) {
-        let integrated = &self.outside.integrated;
-        let dial = settings
-            .and_then(|settings| settings.remote_host(integrated.game))
-            .unwrap_or_else(|| integrated.clone());
+    fn apply(&mut self) {
+        let dial = self.settings.remote_host();
         self.trouble = None;
         self.notice = None;
-        self.send(Input::HostChosen(dial));
+        self.send(Input::HostChosen(
+            dial.unwrap_or_else(|| self.outside.integrated.clone()),
+        ));
         self.lent = None;
-        if let Some((settings, guest)) = settings.and_then(|s| Some((s, s.guest?))) {
+        if let Some(guest) = self.settings.guest {
             let lent = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).and_then(|listener| {
                 (self.outside.open_door)(Door {
                     listener,
                     link: remote(guest.network.into()),
-                    secret: settings.secret(),
+                    secret: self.settings.secret(),
                     target: guest.identity.key(),
                 })
             });
@@ -293,6 +374,29 @@ impl Mayoli {
         std::mem::replace(&mut self.trouble, trouble) != trouble
     }
 
+    pub fn shelved(
+        &mut self,
+        games: Vec<Shelved>,
+        next: String,
+        change: Result<(), mayoli_modules::Error>,
+        kept: bool,
+    ) {
+        (self.games, self.next) = (games, next);
+        if let Err(error) = change {
+            self.tell(format!("{error}. Les jeux installés n’ont pas changé."));
+        } else if !kept {
+            self.tell("Cet ordinateur n’a pas pu enregistrer le choix des jeux.");
+        }
+    }
+
+    pub fn rehearsed(&mut self, result: Result<(), Trouble>) {
+        self.rehearsing = false;
+        self.tell(match result {
+            Ok(()) => "L’hôte a compris la phrase d’essai.".to_owned(),
+            Err(trouble) => format!("{trouble}."),
+        });
+    }
+
     pub fn mic_opened(&mut self, open: bool) -> bool {
         std::mem::replace(&mut self.mic_refused, !open) == open
     }
@@ -318,7 +422,7 @@ impl Mayoli {
             .or_else(|| self.trouble.map(|trouble| format!("{trouble}.")))
     }
 
-    fn game(&self) -> El {
+    fn game(&self, (width, height): (f32, f32)) -> El {
         let (sign, label) = match self.sign {
             ListeningIndicator::MicOff => (&MIC_OFF, "Micro coupé"),
             ListeningIndicator::Attentive => (&ATTENTIVE, "Mayoli écoute"),
@@ -332,26 +436,33 @@ impl Mayoli {
             ) => "Reprendre le jeu",
             Some(_) => "Mayoli",
         };
+        let title = match self.games.first() {
+            Some(game) => game.title.as_str(),
+            None => "Aucun jeu installé",
+        };
+        let face = (height - 400.0)
+            .min((width - 48.0) * 0.75)
+            .clamp(90.0, 300.0);
         let character = el_button("character", gesture, INK)
             .described_by("sign")
             .default_button()
-            .size(400.0, 300.0)
+            .size(face / 0.75, face)
             .radius(40.0)
             .fill(FACE)
             .on_press(|s: &mut Self| s.send(Input::Tap))
-            .child(icon(sign, 360.0));
+            .child(icon(sign, face * 1.2));
         let stop = button("stop", "Arrêter", |s, _| s.send(Input::Stop))
             .gap(12.0)
             .child(el().size(20.0, 20.0).radius(4.0).fill(PAPER))
             .min_h(64.0)
             .min_w(220.0);
-        col()
+        let game = col()
             .key("game")
             .w_full()
-            .h_full()
+            .grow(1.0)
             .center()
             .gap(24.0)
-            .child(heading("Les bébés animaux"))
+            .child(heading(title))
             .child(character)
             .child(text(label).key("sign").font(SUBTITLE).color(INK))
             .child(stop)
@@ -363,11 +474,18 @@ impl Mayoli {
             )
             .child(quiet_button("adult", "Réglages de l’adulte", |s, _| {
                 s.ask_adult();
-            }))
+            }));
+        col()
+            .key("play")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec::default())
+            .child(game)
     }
 }
 
-fn view(s: &Mayoli, _: &mut Cx<Mayoli>) -> El {
+fn view(s: &Mayoli, cx: &mut Cx<Mayoli>) -> El {
+    cx.zoom(cx.system_text_scale());
     let page = col()
         .key("window")
         .w_full()
@@ -376,14 +494,14 @@ fn view(s: &Mayoli, _: &mut Cx<Mayoli>) -> El {
         .py(24.0)
         .fill(PAPER);
     page.child(match &s.panel {
-        Some(panel) => panel.view(),
-        None => s.game(),
+        Some(panel) => panel.view(s),
+        None => s.game(cx.window_size()),
     })
 }
 
-fn el_button(key: &'static str, label: impl Into<String>, ring: rune::Color) -> El {
+fn el_button(key: impl Into<String>, label: impl Into<String>, ring: rune::Color) -> El {
     row()
-        .key(key)
+        .key(key.into())
         .role("button")
         .label(label)
         .focusable(true)
@@ -393,40 +511,47 @@ fn el_button(key: &'static str, label: impl Into<String>, ring: rune::Color) -> 
 
 fn button(
     key: &'static str,
-    label: &'static str,
+    label: impl Into<String>,
     press: impl Fn(&mut Mayoli, &mut Tx) + 'static,
 ) -> El {
-    el_button(key, label, INK)
+    let label = label.into();
+    el_button(key, label.clone(), INK)
         .min_h(48.0)
         .px(24.0)
         .radius(16.0)
         .fill(INK)
         .on_press(press)
-        .child(text(label).font(BUTTON).color(PAPER))
+        .child(text(label).font(BUTTON).color(PAPER).wrap().shrink())
 }
 
 fn quiet_button(
-    key: &'static str,
-    label: &'static str,
+    key: impl Into<String>,
+    label: impl Into<String>,
     press: impl Fn(&mut Mayoli, &mut Tx) + 'static,
 ) -> El {
-    el_button(key, label, INK)
+    let label = label.into();
+    el_button(key, label.clone(), INK)
         .min_h(44.0)
         .px(16.0)
         .radius(12.0)
         .border(2.0, EDGE)
         .on_press(press)
-        .child(text(label).font(BODY).color(INK))
+        .child(text(label).font(BODY).color(INK).wrap().shrink())
 }
 
-fn heading(title: &'static str) -> El {
+fn heading(title: &str) -> El {
     text(title)
         .key("title")
         .role("heading")
         .font(TITLE)
         .color(INK)
+        .wrap()
 }
 
 fn paragraph(words: impl Into<String>) -> El {
-    text(words.into()).font(BODY).color(QUIET_INK).wrap()
+    text(words.into())
+        .font(BODY)
+        .color(QUIET_INK)
+        .wrap()
+        .shrink()
 }

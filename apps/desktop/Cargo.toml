@@ -23,6 +23,12 @@ serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 zeroize = { workspace = true, features = ["serde", "std"] }
 
+[dev-dependencies]
+ed25519-dalek.workspace = true
+mayoli-k151 = { workspace = true, features = ["link"] }
+sha2.workspace = true
+tempfile.workspace = true
+
 [[test]]
 name = "seam3"
 path = "tests/seam3/main.rs"

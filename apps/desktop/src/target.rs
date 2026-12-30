@@ -5,21 +5,16 @@ use std::time::Duration;
 
 use mayoli_core::{
     AccessEvent, Action, ActionFailure, ActionId, CodeId, Configuration, CoreSnapshot, DeviceId,
-    DrawStrategy, Event, GameVisibility, ListenId, ListeningIndicator, PhaseKind, Reauthenticated,
-    RequestAttempt, Route, StepNotice, StepOutput, TargetCapabilities, VoiceLink,
+    Event, GameVisibility, LinkFailure, ListenId, ListeningIndicator, PhaseKind, Reauthenticated,
+    RequestAttempt, Route, SpokenPrompt, StepNotice, StepOutput, VoiceLink,
 };
 use mayoli_host::link::Recording;
-use mayoli_modules::{Error, Gesture, Limits, Package, Registry, Slot, Target as Platform};
+use mayoli_modules::quiz::Settings;
+use mayoli_modules::{Error, Gesture, Package, Shelf, Slot};
 
 use crate::ear::{Capture, Hearing};
 use crate::line::Dial;
 
-pub const GAME: &[u8] = include_bytes!("../../../modules/bebes-animaux/quiz.mayoli");
-const LIMITS: Limits = Limits {
-    file: 16 << 20,
-    storage: 32 << 20,
-    fuel: 0,
-};
 const THIS_COMPUTER: DeviceId = DeviceId(1);
 const OTHER_COMPUTER: DeviceId = DeviceId(2);
 pub const INTEGRATED: VoiceLink = VoiceLink {
@@ -27,6 +22,7 @@ pub const INTEGRATED: VoiceLink = VoiceLink {
     route: Route::Lan,
 };
 const DECISION_LIMIT_MS: u64 = 60_000;
+const LAUNCH_STEP_LIMIT: Duration = Duration::from_secs(20);
 
 pub fn remote(route: Route) -> VoiceLink {
     VoiceLink {
@@ -48,6 +44,17 @@ pub enum Input {
     HostChosen(Dial),
     Authenticated(VoiceLink),
     Host(Event),
+    Manage(Change),
+    Rehearse,
+    Rehearsed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    Install(Vec<u8>),
+    Remove(String),
+    PlayNext(String),
+    Configure(String, Settings),
 }
 
 pub trait Devices {
@@ -60,10 +67,12 @@ pub trait Devices {
     fn lose_mic(&mut self);
     fn close_mic(&mut self) -> Option<Capture>;
     fn leave_host(&mut self);
-    fn dial(&mut self, dial: Dial);
+    fn dial(&mut self, dial: Dial, game: [u8; 32]);
+    fn rehearse(&mut self, dial: Option<(Dial, [u8; 32])>);
     fn ask(&mut self, action: Action, computed: String, recording: Arc<Recording>);
     fn hang_up(&mut self);
     fn publish(&mut self, state: CoreSnapshot, step: &StepOutput);
+    fn shelved(&mut self, shelf: &Shelf<'static>, change: Result<(), Error>);
 }
 
 struct Asked {
@@ -73,12 +82,14 @@ struct Asked {
 }
 
 pub struct Target<D> {
-    slot: Slot<'static>,
+    shelf: Shelf<'static>,
     devices: D,
     inbox: Receiver<Input>,
     waiting: VecDeque<Input>,
+    changes: VecDeque<Change>,
     last_code: u32,
-    chosen: Option<VoiceLink>,
+    chosen: Option<Dial>,
+    dialled: Option<[u8; 32]>,
     capture: Option<Capture>,
     recording: Option<Arc<Recording>>,
     asked: Option<Asked>,
@@ -86,15 +97,16 @@ pub struct Target<D> {
 }
 
 impl<D: Devices> Target<D> {
-    pub fn new(devices: D, inbox: Receiver<Input>, draw: DrawStrategy) -> Result<Self, Error> {
-        let registry = Registry::new(Package::verify(GAME)?.author_key(), Platform::Desktop);
+    pub fn new(devices: D, inbox: Receiver<Input>, shelf: Shelf<'static>) -> Self {
         let mut target = Self {
-            slot: Slot::restore(GAME, TargetCapabilities::desktop(), draw, LIMITS, registry)?,
+            shelf,
             devices,
             inbox,
             waiting: VecDeque::new(),
+            changes: VecDeque::new(),
             last_code: 0,
             chosen: None,
+            dialled: None,
             capture: None,
             recording: None,
             asked: None,
@@ -107,11 +119,20 @@ impl<D: Devices> Target<D> {
             code,
             approved_by: None,
         });
-        Ok(target)
+        target.devices.shelved(&target.shelf, Ok(()));
+        target
+    }
+
+    fn slot(&self) -> &Slot<'static> {
+        self.shelf.current()
     }
 
     pub fn snapshot(&self) -> CoreSnapshot {
-        self.slot.snapshot()
+        self.slot().snapshot()
+    }
+
+    pub fn shelf(&self) -> &Shelf<'static> {
+        &self.shelf
     }
 
     pub fn devices(&mut self) -> &mut D {
@@ -126,7 +147,7 @@ impl<D: Devices> Target<D> {
         self.advance(Event::TimeAdvanced {
             now_ms: self.devices.now_ms(),
         });
-        match input {
+        let open = match input {
             Ok(input) => self.receive(input),
             Err(RecvTimeoutError::Timeout) => {
                 self.check_decision_deadline();
@@ -135,6 +156,77 @@ impl<D: Devices> Target<D> {
             Err(RecvTimeoutError::Disconnected) => {
                 self.receive(Input::Visibility(GameVisibility::Closed))
             }
+        };
+        if open {
+            self.apply_changes();
+            self.name_game();
+        }
+        open
+    }
+
+    fn name_game(&mut self) {
+        let game = self.slot().active().map(Package::fingerprint);
+        if game == self.dialled {
+            return;
+        }
+        self.devices.leave_host();
+        self.dialled = game;
+        self.devices.shelved(&self.shelf, Ok(()));
+        if let Some((dial, game)) = self.chosen.clone().zip(game) {
+            self.devices.dial(dial, game);
+        }
+    }
+
+    fn rehearse(&mut self) {
+        let free = self.slot().is_idle();
+        let dial = self.chosen.clone().zip(self.dialled).filter(|_| free);
+        if let Some((dial, _)) = &dial {
+            let link = dial.link;
+            self.devices.leave_host();
+            self.advance(Event::LinkLost {
+                link,
+                cause: LinkFailure::Disconnected,
+            });
+        }
+        self.devices.rehearse(dial);
+    }
+
+    fn apply_changes(&mut self) {
+        while let Some(change) = self.changes.front() {
+            let ends_the_game = match change {
+                Change::Install(_) => true,
+                Change::Remove(id) => self.slot().id() == id,
+                Change::PlayNext(_) | Change::Configure(..) => false,
+            };
+            let launches = matches!(change, Change::Install(_));
+            if ends_the_game && !self.slot().is_idle() {
+                self.advance(Event::StopGesture);
+            }
+            if (ends_the_game && !self.slot().is_idle()) || (launches && !self.slot().can_launch())
+            {
+                return;
+            }
+            let Some(change) = self.changes.pop_front() else {
+                return;
+            };
+            let result = self.apply(change);
+            self.devices.shelved(&self.shelf, result);
+        }
+    }
+
+    fn apply(&mut self, change: Change) -> Result<(), Error> {
+        let by = Reauthenticated(THIS_COMPUTER);
+        let mut launch = Launch {
+            devices: &mut self.devices,
+            inbox: &self.inbox,
+            waiting: &mut self.waiting,
+        };
+        let perform = |package: &Package<'_>, action| launch.perform(package, action);
+        match change {
+            Change::PlayNext(id) => self.shelf.choose(&id),
+            Change::Configure(id, settings) => self.shelf.configure(&id, settings.config()?),
+            Change::Install(file) => self.shelf.install(by, file, perform),
+            Change::Remove(id) => self.shelf.remove(by, &id, perform),
         }
     }
 
@@ -163,7 +255,7 @@ impl<D: Devices> Target<D> {
                 self.advance(Event::SilenceTimeout { listen_id });
             }
             Input::MicLost(action_id) => {
-                let lost = self.slot.handle(Event::ActionFailed {
+                let lost = self.shelf.handle(Event::ActionFailed {
                     action_id,
                     reason: ActionFailure::MicrophoneCapture,
                 });
@@ -179,16 +271,19 @@ impl<D: Devices> Target<D> {
                 self.waiting.extend(self.inbox.try_iter());
                 self.waiting
                     .retain(|input| !matches!(input, Input::Authenticated(_) | Input::Host(_)));
-                self.chosen = Some(dial.link);
-                self.devices.dial(dial);
+                self.chosen = Some(dial);
+                self.dialled = None;
             }
+            Input::Manage(change) => self.changes.push_back(change),
+            Input::Rehearse => self.rehearse(),
+            Input::Rehearsed => self.dialled = None,
             Input::Authenticated(link) => {
-                if self.chosen == Some(link) {
+                if self.chosen.as_ref().is_some_and(|dial| dial.link == link) {
                     self.authorize(link);
                 }
             }
             Input::Host(event) => {
-                if let Some(step) = self.slot.handle(event) {
+                if let Some(step) = self.shelf.handle(event) {
                     let ignored = matches!(
                         step.notice,
                         Some(
@@ -224,7 +319,7 @@ impl<D: Devices> Target<D> {
     }
 
     fn authorize(&mut self, link: VoiceLink) {
-        if self.slot.access().allows(link) || self.slot.snapshot().incident.is_some() {
+        if self.shelf.access().allows(link) || self.snapshot().incident.is_some() {
             return;
         }
         if link.host == THIS_COMPUTER {
@@ -242,7 +337,7 @@ impl<D: Devices> Target<D> {
         }
         self.configure(Configuration::Authorize {
             link,
-            revision: self.slot.access().revision(),
+            revision: self.shelf.access().revision(),
         });
     }
 
@@ -260,13 +355,13 @@ impl<D: Devices> Target<D> {
     }
 
     fn advance(&mut self, event: Event) {
-        if let Some(step) = self.slot.handle(event) {
+        if let Some(step) = self.shelf.handle(event) {
             self.perform(step);
         }
     }
 
     fn perform(&mut self, step: StepOutput) {
-        self.devices.publish(self.slot.snapshot(), &step);
+        self.devices.publish(self.snapshot(), &step);
         if let Some(recording) = &self.recording {
             recording.handle(&step);
         }
@@ -284,11 +379,8 @@ impl<D: Devices> Target<D> {
                     indicator,
                 } => self.devices.show(action_id, indicator),
                 Action::Speak { action_id, prompt } => {
-                    let clips = self.slot.active().and_then(|package| {
-                        let clips = package.playback(prompt, Gesture::Character).ok()?;
-                        Some(clips.collect::<Vec<_>>())
-                    });
-                    match clips {
+                    let package = self.shelf.current().active();
+                    match package.and_then(|package| clips(package, prompt)) {
                         Some(clips) => self.devices.play(action_id, &clips),
                         None => self.finish(action_id, Some(ActionFailure::SpeechPlayback)),
                     }
@@ -299,7 +391,7 @@ impl<D: Devices> Target<D> {
                     listen_id,
                     ..
                 } => {
-                    let open = self.slot.access().allows(destination)
+                    let open = self.shelf.access().allows(destination)
                         && self.devices.open_mic(action_id, listen_id);
                     let failure = (!open).then_some(ActionFailure::MicrophoneCapture);
                     self.finish(action_id, failure);
@@ -323,10 +415,12 @@ impl<D: Devices> Target<D> {
                 Action::Express(_) | Action::AlertAdult(_) => {}
             }
         }
-        if let Some(after) = closed.and_then(|listen_id| self.slot.mic_closed(listen_id)) {
+        if let Some(after) =
+            closed.and_then(|listen_id| self.shelf.current_mut().mic_closed(listen_id))
+        {
             self.perform(after);
         }
-        if self.host_engaged && self.slot.snapshot().phase == PhaseKind::Resting {
+        if self.host_engaged && self.snapshot().phase == PhaseKind::Resting {
             self.release_host();
         }
     }
@@ -344,7 +438,7 @@ impl<D: Devices> Target<D> {
     ) {
         if let Some((samples, clipped)) = self.capture.take().and_then(Capture::for_host) {
             self.recording = self
-                .slot
+                .slot()
                 .active_core()
                 .and_then(|core| Recording::new(core, listen_id, samples, clipped).ok())
                 .map(Arc::new);
@@ -365,7 +459,7 @@ impl<D: Devices> Target<D> {
         self.host_engaged = true;
         let computed = match action {
             Action::RequestHostTurn(request) => {
-                self.slot.compute(&request.context).unwrap_or_default()
+                self.slot().compute(&request.context).unwrap_or_default()
             }
             _ => String::new(),
         };
@@ -383,5 +477,67 @@ impl<D: Devices> Target<D> {
     fn release_host(&mut self) {
         self.host_engaged = false;
         self.devices.hang_up();
+    }
+}
+
+fn clips<'a>(package: &'a Package<'_>, prompt: SpokenPrompt) -> Option<Vec<&'a [u8]>> {
+    let clips = package.playback(prompt, Gesture::Character).ok()?;
+    Some(clips.collect())
+}
+
+struct Launch<'a, D> {
+    devices: &'a mut D,
+    inbox: &'a Receiver<Input>,
+    waiting: &'a mut VecDeque<Input>,
+}
+
+impl<D: Devices> Launch<'_, D> {
+    fn perform(&mut self, package: &Package<'_>, action: Action) -> Result<(), Error> {
+        let action_id = match action {
+            Action::SetIndicator {
+                action_id,
+                indicator,
+            } => {
+                self.devices.show(action_id, indicator);
+                action_id
+            }
+            Action::Speak { action_id, prompt } => {
+                let clips = clips(package, prompt).ok_or(Error::Launch)?;
+                self.devices.play(action_id, &clips);
+                action_id
+            }
+            Action::CloseMic { .. } => {
+                self.devices.lose_mic();
+                return Ok(());
+            }
+            Action::StopSpeech => {
+                self.devices.silence();
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        loop {
+            let input = self
+                .inbox
+                .recv_timeout(LAUNCH_STEP_LIMIT)
+                .map_err(|_| Error::Launch)?;
+            let abandoned = match input {
+                Input::Done {
+                    action_id: done,
+                    failure,
+                } if done == action_id => {
+                    self.devices.spoken(action_id);
+                    return failure.map_or(Ok(()), |_| Err(Error::Launch));
+                }
+                Input::Stop => true,
+                Input::Visibility(visibility) => visibility != GameVisibility::Visible,
+                _ => false,
+            };
+            self.waiting.push_back(input);
+            if abandoned && matches!(action, Action::Speak { .. }) {
+                self.devices.silence();
+                return Err(Error::Launch);
+            }
+        }
     }
 }

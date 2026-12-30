@@ -1083,14 +1083,18 @@ name = "mayoli-desktop"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "ed25519-dalek",
  "mayoli-core",
  "mayoli-host",
+ "mayoli-k151",
  "mayoli-modules",
  "robius-authentication",
  "rubato",
  "rune",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "zeroize",
 ]
 
@@ -1102,6 +1106,7 @@ dependencies = [
  "llama-cpp-2",
  "mayoli-core",
  "mayoli-modules",
+ "serde",
  "serde_json",
  "sha2",
  "snow",
@@ -1116,6 +1121,8 @@ name = "mayoli-k151"
 version = "0.1.0"
 dependencies = [
  "mayoli-core",
+ "mayoli-host",
+ "mayoli-modules",
 ]
 
 [[package]]

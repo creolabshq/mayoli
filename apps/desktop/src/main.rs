@@ -1,21 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::env;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::ExitCode;
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-use mayoli_core::GameVisibility;
+use mayoli_core::{DrawStrategy, GameVisibility};
 use mayoli_desktop::app::{Answer, Outside, app};
-use mayoli_desktop::line::{Dial, Door, Place, Service};
-use mayoli_desktop::target::{GAME, INTEGRATED, Input};
-use mayoli_desktop::{engines, session};
-use mayoli_host::Error;
+use mayoli_desktop::engines::{self, Engines, Models};
+use mayoli_desktop::library::{self, Library};
+use mayoli_desktop::line::{Dial, Door, Place, Service, attend};
+use mayoli_desktop::session;
+use mayoli_desktop::target::{INTEGRATED, Input};
 use mayoli_host::link::{PublicKey, StaticSecret};
-use mayoli_modules::Package;
+use mayoli_host::{Error, models};
 use robius_authentication::{AndroidText, Context, PolicyBuilder, Text, WindowsText};
 use rune::credentials::Credentials;
 
@@ -35,8 +37,8 @@ fn authenticate(answer: Answer) {
             subtitle: None,
             description: None,
         },
-        apple: "ouvrir les réglages de l’adulte",
-        windows: WindowsText::new_truncated("Mayoli", "Ouvrir les réglages de l’adulte"),
+        apple: "changer les réglages de l’adulte",
+        windows: WindowsText::new_truncated("Mayoli", "Changer les réglages de l’adulte"),
     };
     let asked = PolicyBuilder::new()
         .action_ids([POLKIT_ACTION])
@@ -52,21 +54,21 @@ fn authenticate(answer: Answer) {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let game = Package::verify(GAME).map_err(|error| format!("{error:?}"))?;
-    let fingerprint = game.fingerprint();
-    let service = Arc::new(Service {
-        engines: OnceLock::new(),
-        game,
-    });
-    let loading = service.clone();
-    thread::spawn(move || {
-        loading.engines.get_or_init(|| {
+    let home = env::home_dir().ok_or("home")?;
+    let models = Models {
+        folder: home.join(engines::MODELS),
+        needed: &[models::WHISPER, models::SILERO, models::LUTH],
+    };
+    let library = Arc::new(Library::open(home.join(library::FOLDER), library::RECALLS)?);
+    let shelf = library.shelf(DrawStrategy::Seeded(RandomState::new().hash_one(0)))?;
+    let service = Arc::new(Service::<_, _>::new(library.clone()));
+    let (loading, folder) = (service.clone(), models.folder.clone());
+    let load_engines = move || {
+        loading.load(|| -> Result<Engines, Error> {
             let program = env::current_exe().map_err(|_| Error::Engine)?;
-            let programs = program.parent().ok_or(Error::Engine)?;
-            let home = env::home_dir().ok_or(Error::InvalidModel)?;
-            engines::load(programs, &home.join(engines::MODELS))
-        });
-    });
+            engines::load(program.parent().ok_or(Error::Engine)?, &folder)
+        })
+    };
     let (host, target) = (StaticSecret::random(), StaticSecret::random());
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let integrated = Dial {
@@ -74,8 +76,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         link: INTEGRATED,
         secret: target.clone(),
         host: PublicKey::from(&host),
-        game: fingerprint,
     };
+    let visiting = service.clone();
     let open_door = move |door: Door| -> io::Result<_> { door.open(service.clone()) };
     let _integrated_door = open_door(Door {
         listener,
@@ -88,16 +90,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         inputs: inputs.clone(),
         integrated,
         open_door: Box::new(open_door),
+        attend: Box::new(move |contact, route| attend(contact, route, visiting.clone())),
+        locate: Box::new(|address| Place::Other(address.to_owned())),
         authenticate,
         store: Credentials::system(),
+        library: library.clone(),
+        models,
+        load_engines: Arc::new(load_engines),
     });
-    let session = session::start(app.handle(), inputs.clone(), inbox);
+    let session = session::start(app.handle(), inputs.clone(), inbox, library, shelf);
     let ran = app.try_run();
     drop(inputs.send(Input::Visibility(GameVisibility::Closed)));
-    session
-        .join()
-        .map_err(|_| "session")?
-        .map_err(|error| format!("{error:?}"))?;
+    session.join().map_err(|_| "session")?;
     Ok(ran?)
 }
 

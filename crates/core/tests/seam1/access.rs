@@ -1,7 +1,7 @@
 use mayoli_core::{
-    AccessEvent, Action, CodeId, Configuration, DeviceId, Event, HOST_NOT_READY, MicState,
-    OFFER_GAME, PhaseKind, Reauthenticated, Route, SpokenPrompt, StepNotice, TargetCapabilities,
-    VoiceLink,
+    AccessEvent, Action, CodeId, Configuration, DeviceId, Event, HOST_NOT_READY, HintPolicy,
+    MicState, OFFER_GAME, PhaseKind, QuizConfig, Reauthenticated, Route, SpokenPrompt, StepNotice,
+    TargetCapabilities, VoiceLink,
 };
 
 use crate::{CONTROLLER, LAN, SimulatedTarget, TAILSCALE, configure};
@@ -267,4 +267,55 @@ fn a_doubtful_identity_during_the_first_connection_blocks_only_the_chosen_host()
     );
     refused(&mut target, Event::HostReady(LAN));
     assert_eq!(target.snapshot().mic, MicState::Off);
+}
+
+#[test]
+fn a_controller_can_be_removed_and_the_last_one_never_locks_the_adult_out() {
+    let mut target = SimulatedTarget::v1_robot();
+    let remove = |device| configure(CONTROLLER, Configuration::RemoveController(device));
+    refused(&mut target, remove(CONTROLLER));
+    refused(&mut target, remove(SECOND));
+    target.step(Event::Access(AccessEvent::PairingGesture(CodeId(3))));
+    target.step(pair(SECOND, CodeId(3), Some(Reauthenticated(CONTROLLER))));
+    target.boot_and_start_quiz();
+    let revision = target.core.access().revision();
+
+    target.step(configure(
+        SECOND,
+        Configuration::RemoveController(CONTROLLER),
+    ));
+    assert!(!target.core.access().controllers().contains(&CONTROLLER));
+    assert_eq!(target.core.access().host(), None);
+    assert!(!target.core.access().allows(LAN));
+    assert!(target.core.access().revision() > revision);
+    assert_eq!(target.snapshot().phase, PhaseKind::Resting);
+    assert_eq!(target.snapshot().mic, MicState::Off);
+    refused(
+        &mut target,
+        configure(CONTROLLER, Configuration::SelectHost(CONTROLLER)),
+    );
+}
+
+#[test]
+fn another_game_takes_over_access_and_identifiers_only_at_rest() {
+    let mut target = SimulatedTarget::v1_robot();
+    let mut next = SimulatedTarget::unpaired(TargetCapabilities::full_robot());
+    target.boot_and_start_quiz();
+    let heard = target.active_listen_id();
+    assert!(!next.core.adopt(&mut target.core));
+    assert_eq!(target.active_listen_id(), heard);
+
+    target.step(Event::StopGesture);
+    target.settle_adapter();
+    let old = QuizConfig::v1_preset();
+    let config = QuizConfig::new(3, old.difficulty(), 1, 1, HintPolicy::Disabled).unwrap();
+    next.core.configure(config);
+    assert!(next.core.adopt(&mut target.core));
+    assert!(target.core.access().controllers().is_empty());
+    assert!(next.core.access().allows(LAN));
+    next.boot_and_start_quiz();
+    assert!(next.active_listen_id() > heard);
+    assert_eq!(next.snapshot().total_questions, 3);
+    next.core.configure(old);
+    assert_eq!(next.core.config(), config);
 }

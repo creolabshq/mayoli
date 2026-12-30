@@ -3,6 +3,8 @@
 mod budget;
 pub mod display;
 mod host;
+#[cfg(feature = "link")]
+pub mod robot;
 mod servo;
 
 pub use budget::{Budget, Heap, Sample, Trial};

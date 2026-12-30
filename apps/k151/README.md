@@ -30,6 +30,20 @@ de pause simulée peut attendre la fermeture du micro. `StopSending` et
 ses moteurs vocaux restent sur l’hôte. Les essais réseau avec un hôte
 authentifié relèvent de [#57](https://github.com/creolabshq/mayoli/issues/57).
 
+## Liaison avec les appareils de la maison
+
+L’option `link` ajoute `src/robot.rs`, le côté robot de la [liaison de réglage](../../crates/host/README.md#control-channel-to-the-robot).
+La [mini-app](../desktop/README.md) l’utilise dans ses tests avec le vrai chiffrement. Le firmware ne l’active pas encore.
+`Robot` tient les droits, le code affiché, l’hôte et les jeux. Appelez `tick` avec l’heure depuis le démarrage, `advance`
+pour chaque événement local et `serve` pour chaque connexion. Implémentez `Body` pour l’écran, le son, le Wi-Fi et la NVS.
+
+[#57](https://github.com/creolabshq/mayoli/issues/57) doit encore ajouter :
+
+- l’enregistrement de l’identité, des appareils autorisés, des accords, des jeux et de la liste de rappels. `Robot` les garde en mémoire vive ;
+- le son et l’affichage réels. `Body::perform` doit aujourd’hui terminer l’action avant de répondre ;
+- la capture du micro vers l’hôte et l’heure du cœur pendant un silence ;
+- le point d’accès Wi-Fi temporaire, son mot de passe et l’affichage du code.
+
 ## Compiler sans robot
 
 Depuis la racine, `cargo test -p mayoli-k151` exerce le banc et le rendu 320 × 240.

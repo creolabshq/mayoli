@@ -1,20 +1,19 @@
 pub mod link;
+pub mod models;
 mod module;
 #[cfg(feature = "native")]
 pub mod native;
 
+pub use models::Model;
 pub use module::Module;
 
 use mayoli_core::{
     Action, BatchRejection, Command, EffectBatch, HostProposal, HostTurnRequest, PhaseKind, Verdict,
 };
 use std::fmt::{self, Write};
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use zeroize::{Zeroize, Zeroizing};
-
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -63,26 +62,6 @@ impl Text {
         let mut text = Self::default();
         text.write_str(value).map_err(|_| Error::OutOfMemory)?;
         Ok(text.0)
-    }
-}
-
-pub struct Model {
-    pub size: u64,
-    pub sha256: [u8; 32],
-}
-
-impl Model {
-    pub fn verify(&self, mut source: impl Read) -> Result<(), Error> {
-        let mut hash = Sha256::new();
-        let size = std::io::copy(
-            &mut source.by_ref().take(self.size.saturating_add(1)),
-            &mut hash,
-        )
-        .map_err(|_| Error::InvalidModel)?;
-        if size != self.size || hash.finalize()[..] != self.sha256 {
-            return Err(Error::InvalidModel);
-        }
-        Ok(())
     }
 }
 

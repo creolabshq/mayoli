@@ -1,8 +1,9 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use mayoli_core::Route;
-use mayoli_host::link::{PublicKey, StaticSecret};
+use mayoli_host::link::StaticSecret;
+use mayoli_host::link::control::Request;
+pub use mayoli_host::link::control::{Identity, Network};
 use rune::credentials::{CredentialError, Credentials};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -13,58 +14,7 @@ use crate::target::remote;
 const SERVICE: &str = "mayoli";
 const ACCOUNT: &str = "desktop";
 const LONGEST_ADDRESS: usize = 253;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Network {
-    Lan,
-    Tailscale,
-}
-
-impl From<Network> for Route {
-    fn from(network: Network) -> Self {
-        match network {
-            Network::Lan => Self::Lan,
-            Network::Tailscale => Self::Tailscale,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Identity([u8; 32]);
-
-impl Identity {
-    pub fn key(self) -> PublicKey {
-        self.0.into()
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        let digits: Vec<_> = text
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .map(|c| c.to_digit(16))
-            .collect::<Option<_>>()?;
-        let bytes: Vec<_> = digits
-            .chunks(2)
-            .map(|pair| pair.iter().fold(0, |byte, digit| byte << 4 | *digit as u8))
-            .collect();
-        (digits.len() == 64).then_some(())?;
-        bytes.try_into().ok().map(Self)
-    }
-}
-
-impl fmt::Display for Identity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, pair) in self.0.chunks(2).enumerate() {
-            if index > 0 {
-                f.write_str(" ")?;
-            }
-            for byte in pair {
-                write!(f, "{byte:02x}")?;
-            }
-        }
-        Ok(())
-    }
-}
+pub const MAX_PLANNED: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address(String);
@@ -82,6 +32,10 @@ impl Address {
             && !wrong_network;
         usable.then(|| Self(name.to_owned()))
     }
+
+    pub fn private(text: &str) -> Option<Self> {
+        Self::parse(text, Network::Lan).or_else(|| Self::parse(text, Network::Tailscale))
+    }
 }
 
 impl fmt::Display for Address {
@@ -96,11 +50,81 @@ pub struct Peer {
     pub network: Network,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Robot {
+    pub identity: Identity,
+    pub address: Address,
+    pub adult: bool,
+    pub serves: Option<Network>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Planned {
+    RemoveDevice(Identity),
+    Revoke {
+        host: Identity,
+        network: Network,
+    },
+    Install {
+        game: [u8; 32],
+        replaces: Option<[u8; 32]>,
+    },
+    Remove {
+        id: String,
+        game: [u8; 32],
+    },
+}
+
+impl Planned {
+    pub fn file(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Install { game, .. } => Some(*game),
+            _ => None,
+        }
+    }
+
+    pub fn ends_a_game(&self) -> bool {
+        matches!(self, Self::Install { .. } | Self::Remove { .. })
+    }
+
+    pub fn installed(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Install { replaces, .. } => *replaces,
+            Self::Remove { game, .. } => Some(*game),
+            _ => None,
+        }
+    }
+
+    pub fn supersedes(&self, other: &Self) -> bool {
+        self == other || self.installed().is_some() && self.installed() == other.installed()
+    }
+
+    pub fn request(&self, interrupt: bool) -> Request {
+        match self.clone() {
+            Self::RemoveDevice(identity) => Request::RemoveDevice(identity),
+            Self::Revoke { host, network } => Request::Revoke { host, network },
+            Self::Install { replaces, .. } => Request::Install {
+                replaces,
+                interrupt,
+            },
+            Self::Remove { id, game } => Request::Remove {
+                id,
+                game,
+                interrupt,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     secret: Zeroizing<[u8; 32]>,
     pub host: Option<(Peer, Address)>,
     pub guest: Option<Peer>,
+    #[serde(default)]
+    pub robot: Option<Robot>,
+    #[serde(default)]
+    pub planned: Vec<Planned>,
 }
 
 impl Default for Settings {
@@ -109,6 +133,8 @@ impl Default for Settings {
             secret: Zeroizing::new(StaticSecret::random().to_bytes()),
             host: None,
             guest: None,
+            robot: None,
+            planned: Vec::new(),
         }
     }
 }
@@ -136,17 +162,16 @@ impl Settings {
     }
 
     pub fn identity(&self) -> Identity {
-        Identity(PublicKey::from(&self.secret()).to_bytes())
+        Identity::of(&self.secret())
     }
 
-    pub fn remote_host(&self, game: [u8; 32]) -> Option<Dial> {
+    pub fn remote_host(&self) -> Option<Dial> {
         let (peer, address) = self.host.as_ref()?;
         Some(Dial {
             place: Place::Other(address.to_string()),
             link: remote(peer.network.into()),
             secret: self.secret(),
             host: peer.identity.key(),
-            game,
         })
     }
 }

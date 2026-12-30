@@ -1,0 +1,61 @@
+use std::io::Read;
+
+use sha2::{Digest, Sha256};
+
+use crate::Error;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Model {
+    pub name: &'static str,
+    pub url: &'static str,
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
+impl Model {
+    pub fn verify(&self, mut source: impl Read) -> Result<(), Error> {
+        let mut hash = Sha256::new();
+        let size = std::io::copy(
+            &mut source.by_ref().take(self.size.saturating_add(1)),
+            &mut hash,
+        )
+        .map_err(|_| Error::InvalidModel)?;
+        if size != self.size || hash.finalize()[..] != self.sha256 {
+            return Err(Error::InvalidModel);
+        }
+        Ok(())
+    }
+}
+
+pub const WHISPER: Model = Model {
+    name: "ggml-small.bin",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.bin",
+    size: 487601967,
+    sha256: [
+        0x1b, 0xe3, 0xa9, 0xb2, 0x06, 0x38, 0x67, 0xb9, 0x37, 0xe6, 0x4e, 0x2e, 0xc7, 0x48, 0x33,
+        0x64, 0xa7, 0x99, 0x17, 0xe1, 0x57, 0xfa, 0x98, 0xc5, 0xd9, 0x4b, 0x5c, 0x1f, 0xff, 0xea,
+        0x98, 0x7b,
+    ],
+};
+
+pub const SILERO: Model = Model {
+    name: "ggml-silero-v6.2.0.bin",
+    url: "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin",
+    size: 885098,
+    sha256: [
+        0x2a, 0xa2, 0x69, 0xb7, 0x85, 0xee, 0xb5, 0x3a, 0x82, 0x98, 0x3a, 0x20, 0x50, 0x1d, 0xdf,
+        0x7c, 0x1d, 0x9c, 0x48, 0xe3, 0x3a, 0xb6, 0x3a, 0x41, 0x39, 0x1a, 0xc6, 0xc9, 0xf7, 0xfb,
+        0x69, 0x87,
+    ],
+};
+
+pub const LUTH: Model = Model {
+    name: "Luth-2-2B-Q4_K_M.gguf",
+    url: "https://huggingface.co/kurakurai/Luth-2-2B-GGUF/resolve/40262cdf6c48fc1703c0f4f134ce78053f01777c/Luth-2-2B-Q4_K_M.gguf",
+    size: 1274397920,
+    sha256: [
+        0xc2, 0x20, 0x9d, 0xf7, 0x2b, 0x47, 0xfe, 0x4c, 0x5d, 0xe4, 0xe5, 0x6e, 0xed, 0xa8, 0x92,
+        0x81, 0x4b, 0x1f, 0xe3, 0x1a, 0xa4, 0xde, 0x6b, 0x5f, 0x8a, 0x17, 0xb3, 0x59, 0x0b, 0x0b,
+        0x62, 0x7d,
+    ],
+};
