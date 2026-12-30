@@ -7,7 +7,7 @@ use mayoli_core::{
 };
 use mayoli_modules::MAX_COMPUTED_BYTES;
 
-use super::{Error, HEADER, MAX_SAMPLES, Recording};
+use super::{Error, Fingerprint, HEADER, MAX_SAMPLES, Recording};
 
 const _: () = assert!(HEADER >= 11 + 3 * mayoli_core::MAX_EFFECTS_PER_BATCH);
 const MALFORMED: u8 = u8::MAX;
@@ -51,6 +51,12 @@ const CAPABILITIES: &[Capability] = &[
     Capability::VoiceInput,
     Capability::ListeningIndicator,
     Capability::HeadMotion,
+];
+const UNREADY: &[Error] = &[
+    Error::Busy,
+    Error::InvalidModel,
+    Error::OutOfMemory,
+    Error::Engine,
 ];
 
 fn tag<T: PartialEq>(items: &[T], value: T) -> Result<u8, Error> {
@@ -98,6 +104,28 @@ fn envelope(buf: &[u8; HEADER]) -> Result<(ListenId, RequestAttempt), Error> {
     let id = ListenId::new(NonZeroU64::new(raw).ok_or(Error::Link)?);
     let attempt = item(&[RequestAttempt::Initial, RequestAttempt::Retry], buf[8])?;
     Ok((id, attempt))
+}
+
+pub(super) fn write_presence(game: Result<Fingerprint, Error>) -> Result<[u8; HEADER], Error> {
+    let mut buf = [0; HEADER];
+    match game {
+        Ok(game) => buf[9..41].copy_from_slice(&game),
+        Err(error) => buf[8] = tag(UNREADY, error)? + 1,
+    }
+    Ok(buf)
+}
+
+pub(super) fn presence(buf: &[u8; HEADER]) -> Result<Option<Result<Fingerprint, Error>>, Error> {
+    if buf[..8] != [0; 8] {
+        return Ok(None);
+    }
+    if buf[41..].iter().any(|byte| *byte != 0) {
+        return Err(Error::Link);
+    }
+    Ok(Some(match buf[8] {
+        0 => Ok(buf[9..41].try_into().map_err(|_| Error::Link)?),
+        code => Err(item(UNREADY, code - 1)?),
+    }))
 }
 
 pub(super) fn write_request(

@@ -26,6 +26,7 @@ pub enum Error {
     InvalidInput,
     Malformed,
     Link,
+    Game,
 }
 
 impl fmt::Display for Error {
@@ -39,6 +40,7 @@ impl fmt::Display for Error {
             Self::InvalidInput => "Entrée du tour invalide",
             Self::Malformed => "Décision illisible",
             Self::Link => "Échec de la liaison chiffrée",
+            Self::Game => "L’hôte n’a pas le même jeu",
         })
     }
 }

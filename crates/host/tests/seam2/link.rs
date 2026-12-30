@@ -352,3 +352,35 @@ fn pause_commands_retry_on_the_authenticated_link_without_a_quiz_turn() {
     assert_eq!(after.score, before.score);
     assert_eq!(after.attempts_used, before.attempts_used);
 }
+
+#[test]
+fn an_authenticated_presence_confirms_the_host_only_for_the_same_game() {
+    let (mut host, mut target) = connect(LAN);
+    let game = [7; 32];
+    let unselected = host.presence(Ok(game)).unwrap();
+    assert_eq!(target.result(&unselected), Err(Error::Game));
+    target.select(game);
+    for _ in 0..2 {
+        let frame = host.presence(Ok(game)).unwrap();
+        assert_eq!(target.result(&frame), Ok(Event::HostReady(LAN)));
+        assert_eq!(target.result(&frame), Err(Error::Link));
+    }
+    let other = host.presence(Ok([8; 32])).unwrap();
+    assert_eq!(target.result(&other), Err(Error::Game));
+}
+
+#[test]
+fn a_host_that_cannot_play_reports_why() {
+    let (mut host, mut target) = connect(LAN);
+    target.select([7; 32]);
+    for error in [
+        Error::Busy,
+        Error::InvalidModel,
+        Error::OutOfMemory,
+        Error::Engine,
+    ] {
+        let frame = host.presence(Err(error)).unwrap();
+        assert_eq!(target.result(&frame), Err(error));
+    }
+    assert_eq!(host.presence(Err(Error::Link)), Err(Error::InvalidInput));
+}

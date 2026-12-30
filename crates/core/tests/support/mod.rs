@@ -4,12 +4,67 @@ pub mod voice;
 pub use voice::{CONTROLLER, LAN, TAILSCALE, configure};
 
 use mayoli_core::{
-    Action, ActionId, Core, CoreSnapshot, DeviceId, DrawStrategy, Effect, EffectBatch, Event,
-    GameVisibility, HostProposal, HostTurnRequest, ListenId, ListenMode, ListeningIndicator,
-    MicState, PhaseKind, QuestionId, QuizConfig, ReplyId, RequestAttempt, SpokenPrompt, StepNotice,
-    StepOutput, TargetCapabilities, TurnStageKind, Verdict, VoiceLink, ask_question,
+    Action, ActionId, Command, Core, CoreSnapshot, DeviceId, DrawStrategy, Effect, EffectBatch,
+    Event, GameVisibility, HostProposal, HostTurnRequest, ListenId, ListenMode, ListeningIndicator,
+    MicState, PhaseKind, QuestionId, QuizConfig, Reaction, ReplyId, RequestAttempt, SpokenPrompt,
+    StepNotice, StepOutput, TargetCapabilities, TurnStageKind, Verdict, VoiceLink, ask_question,
     confirm_correct, give_hint, reply_text, reveal_after_errors, reveal_skipped,
 };
+
+pub type Effects = fn(Option<QuestionId>) -> Vec<Effect>;
+
+pub const REFERENCE_QUIZ: [(Verdict, Effects); 8] = [
+    (Verdict::WrongAnswer, wrong_then_hint),
+    (Verdict::CorrectAnswer, |question| {
+        let mut effects = correct(question);
+        effects.insert(3, Effect::Express(Reaction::Joy));
+        effects
+    }),
+    (Verdict::CorrectAnswer, correct),
+    (Verdict::Command(Command::Skip), |question| {
+        vec![
+            Effect::Speak {
+                reply: reveal_skip(question.expect("skipped question")),
+            },
+            Effect::AdvanceQuestion,
+        ]
+    }),
+    (Verdict::WrongAnswer, wrong_then_hint),
+    (Verdict::WrongAnswer, |question| {
+        vec![
+            Effect::ConsumeAttempt { count: 1 },
+            Effect::Speak {
+                reply: reveal_err(question.expect("failed question")),
+            },
+            Effect::AdvanceQuestion,
+        ]
+    }),
+    (Verdict::CorrectAnswer, correct),
+    (Verdict::AcceptReplay, |_| {
+        vec![Effect::RestartGameWithoutInstructions]
+    }),
+];
+
+fn wrong_then_hint(question: Option<QuestionId>) -> Vec<Effect> {
+    vec![
+        Effect::ConsumeAttempt { count: 1 },
+        Effect::ConsumeHint { count: 1 },
+        Effect::Speak {
+            reply: hint(question.expect("missed question")),
+        },
+    ]
+}
+
+fn correct(question: Option<QuestionId>) -> Vec<Effect> {
+    vec![
+        Effect::ConsumeAttempt { count: 1 },
+        Effect::AwardPoints { points: 1 },
+        Effect::Speak {
+            reply: confirm(question.expect("answered question")),
+        },
+        Effect::AdvanceQuestion,
+    ]
+}
 
 pub struct SimulatedTarget {
     pub core: Core,

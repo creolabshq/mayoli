@@ -10,7 +10,9 @@ use mayoli_core::{
     WAKE_INVITATION, reply_text,
 };
 
-use crate::{SimulatedTarget, ask, confirm, hint, proposal, reveal_err, reveal_skip};
+use crate::{
+    REFERENCE_QUIZ, SimulatedTarget, ask, confirm, hint, proposal, reveal_err, reveal_skip,
+};
 
 #[test]
 fn complete_five_question_quiz_and_replay_with_fresh_animals() {
@@ -295,78 +297,11 @@ fn k151_and_desktop_produce_identical_snapshots_and_actions_before_adaptation() 
     for target in [&mut robot, &mut desktop] {
         target.trace.clear();
         target.boot_and_start_quiz();
-        let q0 = target.snapshot().current_question.expect("q0");
-        target.submit_turn(
-            Verdict::WrongAnswer,
-            &[
-                Effect::ConsumeAttempt { count: 1 },
-                Effect::ConsumeHint { count: 1 },
-                Effect::Speak { reply: hint(q0) },
-            ],
-        );
-        target.submit_turn(
-            Verdict::CorrectAnswer,
-            &[
-                Effect::ConsumeAttempt { count: 1 },
-                Effect::AwardPoints { points: 1 },
-                Effect::Speak { reply: confirm(q0) },
-                Effect::Express(Reaction::Joy),
-                Effect::AdvanceQuestion,
-            ],
-        );
-        let q1 = target.snapshot().current_question.expect("q1");
-        target.submit_turn(
-            Verdict::CorrectAnswer,
-            &[
-                Effect::ConsumeAttempt { count: 1 },
-                Effect::AwardPoints { points: 1 },
-                Effect::Speak { reply: confirm(q1) },
-                Effect::AdvanceQuestion,
-            ],
-        );
-        let q2 = target.snapshot().current_question.expect("q2");
-        target.submit_turn(
-            Verdict::Command(Command::Skip),
-            &[
-                Effect::Speak {
-                    reply: reveal_skip(q2),
-                },
-                Effect::AdvanceQuestion,
-            ],
-        );
-        let q3 = target.snapshot().current_question.expect("q3");
-        target.submit_turn(
-            Verdict::WrongAnswer,
-            &[
-                Effect::ConsumeAttempt { count: 1 },
-                Effect::ConsumeHint { count: 1 },
-                Effect::Speak { reply: hint(q3) },
-            ],
-        );
-        target.submit_turn(
-            Verdict::WrongAnswer,
-            &[
-                Effect::ConsumeAttempt { count: 1 },
-                Effect::Speak {
-                    reply: reveal_err(q3),
-                },
-                Effect::AdvanceQuestion,
-            ],
-        );
-        let q4 = target.snapshot().current_question.expect("q4");
-        target.submit_turn(
-            Verdict::CorrectAnswer,
-            &[
-                Effect::ConsumeAttempt { count: 1 },
-                Effect::AwardPoints { points: 1 },
-                Effect::Speak { reply: confirm(q4) },
-                Effect::AdvanceQuestion,
-            ],
-        );
-        target.submit_turn(
-            Verdict::AcceptReplay,
-            &[Effect::RestartGameWithoutInstructions],
-        );
+        for (verdict, effects) in REFERENCE_QUIZ {
+            let question = target.snapshot().current_question;
+            target.submit_turn(verdict, &effects(question));
+        }
+        assert_eq!(target.snapshot().score, 0);
     }
 
     assert_eq!(robot.trace.len(), desktop.trace.len());
