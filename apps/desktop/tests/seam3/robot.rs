@@ -595,6 +595,7 @@ fn a_recall_that_cannot_stop_its_game_is_never_lifted_and_retries_alone() {
         house.robot().shelf().current().snapshot().mic,
         MicState::Off
     );
+    assert!(!send(3, None));
     assert!(send(3, Some(GAME)));
     assert!(!send(4, None));
     assert!(send(4, Some(GAME)));

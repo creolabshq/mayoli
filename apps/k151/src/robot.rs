@@ -54,7 +54,7 @@ pub struct Robot<B> {
     secret: StaticSecret,
     shelf: Shelf<'static>,
     registry: Registry,
-    unfinished: Option<Registry>,
+    unfinished: Option<Vec<u8>>,
     mic_stuck: bool,
     now_ms: u64,
     last_device: u16,
@@ -447,7 +447,8 @@ impl<B: Body> Robot<B> {
             next => next.map_err(failed)?,
         };
         if self.unfinished.as_ref().is_some_and(|unfinished| {
-            next.revision() != unfinished.revision() && unfinished.apply(list).is_err()
+            let pending = self.registry.apply(unfinished);
+            unfinished != list && pending.and_then(|pending| pending.apply(list)).is_err()
         }) {
             return Err(Refusal::Failed(UNFINISHED.to_owned()));
         }
@@ -458,7 +459,7 @@ impl<B: Body> Robot<B> {
             .enforce(&next, |package, action| body.perform(package, action))
             .and(stored.then_some(()).ok_or(mayoli_modules::Error::Space));
         if let Err(refusal) = self.settle(enforced) {
-            self.unfinished = Some(next);
+            self.unfinished = Some(list.to_vec());
             return Err(refusal);
         }
         (self.registry, self.unfinished) = (next, None);
