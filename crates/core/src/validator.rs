@@ -367,6 +367,7 @@ fn validate_offer_play(
             })
         }
         Verdict::CorrectAnswer
+        | Verdict::Dialogue(_)
         | Verdict::WrongAnswer
         | Verdict::AcceptReplay
         | Verdict::DeclineReplay
@@ -486,6 +487,7 @@ fn validate_offer_replay(
             })
         }
         Verdict::AcceptPlay
+        | Verdict::Dialogue(_)
         | Verdict::DeclinePlay
         | Verdict::CorrectAnswer
         | Verdict::WrongAnswer
@@ -543,6 +545,7 @@ fn validate_paused(
             })
         }
         Verdict::AskClarification
+        | Verdict::Dialogue(_)
         | Verdict::AskRepeatUnclear
         | Verdict::AcceptPlay
         | Verdict::DeclinePlay
@@ -903,6 +906,7 @@ fn validate_in_question(
             })
         }
         Verdict::AcceptPlay
+        | Verdict::Dialogue(_)
         | Verdict::DeclinePlay
         | Verdict::AcceptReplay
         | Verdict::DeclineReplay

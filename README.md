@@ -1,5 +1,8 @@
 # mayoli
 
+Le premier jeu signé, [Les bébés animaux](modules/bebes-animaux/README.md), est un quiz vocal en français dès 5 ans.
+Le [guide de création hors ligne](crates/modules/README.md) explique comment vérifier un fichier ou signer son propre jeu.
+
 Le [banc StackChan K151](apps/k151/README.md) réutilise le cœur Rust du jeu.
 Avant toute écriture sur un robot, vérifier le [retour au firmware officiel et la sauvegarde de la calibration](apps/k151/RECOVERY.md).
 

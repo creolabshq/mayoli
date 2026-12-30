@@ -106,6 +106,11 @@ impl Access {
     }
 
     #[must_use]
+    pub fn can_configure(&self, by: Reauthenticated) -> bool {
+        self.controllers.contains(&by.0)
+    }
+
+    #[must_use]
     pub fn host(&self) -> Option<DeviceId> {
         self.host
     }
@@ -189,7 +194,7 @@ impl Access {
                 code,
                 approved_by,
             } => {
-                let approved = approved_by.is_some_and(|by| self.controllers.contains(&by.0));
+                let approved = approved_by.is_some_and(|by| self.can_configure(by));
                 if self.controllers.contains(&device) || (!self.controllers.is_empty() && !approved)
                 {
                     return Err(StepNotice::AccessDenied);
@@ -200,7 +205,7 @@ impl Access {
                     .map_err(|_| StepNotice::ControllerLimitReached)?;
             }
             AccessEvent::Configure { by, change } => {
-                if !self.controllers.contains(&by.0) {
+                if !self.can_configure(by) {
                     return Err(StepNotice::AccessDenied);
                 }
                 self.configure(change, now_ms)?;

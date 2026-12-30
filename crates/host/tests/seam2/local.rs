@@ -10,7 +10,7 @@ fn models() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/models"))
 }
 
-fn judge() -> Luth {
+pub(super) fn judge() -> Luth {
     Luth::load(env!("CARGO_BIN_EXE_mayoli-luth"), models()).unwrap()
 }
 
@@ -47,10 +47,16 @@ fn only_direct_resume_and_stop_commands_leave_pause() {
 }
 
 #[test]
-fn quiz_fr() {
+fn quiz_fr() -> Result<(), Error> {
+    check_quiz(Module::quiz)
+}
+
+pub(super) fn check_quiz(
+    build: impl Fn(mayoli_core::TurnContext) -> Result<Module, Error>,
+) -> Result<(), Error> {
     use Verdict::*;
-    let host = Host::new(speech(false), judge());
-    let mut game = host.start().unwrap();
+    let host = Host::new(NoSpeech, judge());
+    let mut game = host.start()?;
     let mut report = Report::default();
     for (sentence, expected, reply) in [
         ("Un chiot… non, un chaton", CorrectAnswer, None),
@@ -95,32 +101,29 @@ fn quiz_fr() {
         ("Attends", Command(mayoli_core::Command::Pause), None),
     ] {
         let (mut target, request) = question();
-        let module = Module::quiz(request.context).unwrap();
-        let p = game
-            .turn(
-                request,
-                &module,
-                Input::text(&mut sentence.to_owned()),
-                &Cancel::default(),
-            )
-            .unwrap();
+        let module = build(request.context)?;
+        let p = game.turn(
+            request,
+            &module,
+            Input::text(&mut sentence.to_owned()),
+            &Cancel::default(),
+        )?;
         report.check(&mut target, p, Some(expected), reply);
         if expected == AskRepeatUnclear {
             target.settle_adapter();
             let next = capture(&mut target);
             assert!(next.context.awaiting_confirmation);
-            let confirmation = game
-                .turn(
-                    next,
-                    &Module::quiz(next.context).unwrap(),
-                    Input::text(&mut "Oui, je propose un château".to_owned()),
-                    &Cancel::default(),
-                )
-                .unwrap();
+            let confirmation = game.turn(
+                next,
+                &build(next.context)?,
+                Input::text(&mut "Oui, je propose un château".to_owned()),
+                &Cancel::default(),
+            )?;
             report.check(&mut target, confirmation, Some(WrongAnswer), None);
         }
     }
     assert_eq!((report.verdict, report.effects), (0, 0), "{report:?}");
+    Ok(())
 }
 
 struct Observed<'a> {
@@ -298,6 +301,7 @@ fn written_rules_change_the_order_and_finish_condition() {
             previous_rejection: None,
             context: TurnContext {
                 phase: PhaseKind::InQuestion,
+                dialogue_turn: None,
                 current_question: question,
                 question_index: u8::from(stage != Start),
                 total_questions: 2,

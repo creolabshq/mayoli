@@ -6,12 +6,23 @@
 
 ## Rust workspace
 
-The host workspace uses edition 2024 and resolver 3. `rust-toolchain.toml` selects `stable` with `rustfmt`, `clippy`, and `riscv32imac-unknown-none-elf`. CI also checks the core and the native voice engines on Rust 1.85.0.
+The host workspace uses edition 2024 and resolver 3. `rust-toolchain.toml` selects `stable` with `rustfmt`, `clippy`, and `riscv32imac-unknown-none-elf`. CI also checks both `no_std` libraries and the native voice engines on Rust 1.85.0.
 
 - `crates/core` (`mayoli-core`): `#![no_std]`, zero-allocation, zero-dependency shared game core. Owns official game state (`Core`), validates every host `EffectBatch` atomically before applying it once, and emits platform-agnostic `Action`s. Keep hardware drivers, clocks, RNG syscalls, UI crates, and AI models out of `crates/core`.
-- `crates/host` (`mayoli-host`) runs a French voice turn locally. Share one `Host` across connections and hold its `Game` for the whole game. Bind each connection to the approved `VoiceLink`. Pass `HostTurnRequest` and the active module to `Game::turn`. Pass `Action::RequestPauseCommand` to `Game::pause_command` without any quiz context. Only the judge chooses a verdict and effects. Feed the resulting event to `Core::handle`. See [the adapter contract and model setup](crates/host/README.md) for #54 and #58.
+- `crates/modules` (`mayoli-modules`) verifies and activates signed games with `no_std` and `alloc`. The default `cli` feature also builds the offline author tool `mayoli-module`. Disable default features on embedded targets.
+- `crates/host` (`mayoli-host`) runs a French voice turn locally. Share one `Host` across connections and hold its `Game` for the whole game. Bind each connection to the approved `VoiceLink`. Use `Module::from_package` with the verified game and the current request context for `Game::turn`. Pass `Action::RequestPauseCommand` to `Game::pause_command` without any quiz context. Feed the result to `Slot::handle` for signed games or `Core::handle` for a standalone core. See [the adapter contract and model setup](crates/host/README.md) for #54 and #58.
 - `apps/k151` (`mayoli-k151`) exercises the shared core with a simulated host. Keep its board interface, fixed signs, calibration checks, measurements and tests portable. Keep Xtensa-only crates in `[workspace] exclude`. `apps/k151/firmware` has its own Cargo workspace, configuration and lockfiles. It owns the ESP-IDF FFI and the drivers in `board/`.
-- Future additions follow `#48` with `apps/desktop` (Rune desktop app & robotless mini-app sharing `mayoli-core`) and `modules/` (signed game folders).
+- The planned Rune desktop app and robotless mini-app in `apps/desktop` will share the core and signed game libraries (#48).
+
+## Signed games
+
+- Keep one adult sheet and one signed file per official game under `modules/<id>/`. Only [Les bébés animaux](modules/bebes-animaux/README.md) belongs there in V1. The two direct-import test files stay under `crates/modules/tests/echo/`. Never commit signing seeds.
+- The [author guide](crates/modules/README.md) describes contract 1. A `.mayoli` file starts with an Ed25519 signature over all following bytes, then `MAYOLI01`, a 32-byte author key, UTF-8 JSON and one mono 8 kHz unsigned PCM clip per reply in manifest order. Each JSON or PCM block starts with a little-endian u32 length. Git must preserve the exact bytes.
+- For #52 use `Package::fingerprint()` (SHA-256 of the whole file) for recalls. Check policy on install and launch, including bundled files. Contract 1 accepts no executable code. Keep Wasm isolated from drivers and the host verdict.
+- Keep turn formatting in `mayoli_modules::instructions`. The verifier counts bytes with the same formatter that the host uses. Check every turn against `MAX_TURN_BYTES` before activation and keep prompt templates in LF format.
+- For #54 send access, time, visibility and host events through `Slot::handle` from startup, even before installation and during shutdown. Follow the core rules below. Report `Visible` before installing on desktop. Use `Package::playback` with `Gesture::Character` and reserve `quiz::DIALOGUE_REPLIES` for system messages. Both peers must select the same verified file. For dialogue, the judge chooses a word, uncertainty or stop. The target follows the signed transitions and rejects extra effects. Bind direct calls to `Slot::answer` to the authenticated source, listen ID and attempt. Keep raw audio and transcripts out of the core.
+- When `handle` or `answer` returns `CloseMic`, complete or cancel any pending open for that listen ID and close the microphone. Only then call `Slot::mic_closed(listen_id)` and process the returned actions. Only use `Slot::active_core()` for `Recording::new` after that confirmation. Closing the same listen ID again must be safe. Process `StopSending`, `ClearExchange` and alerts immediately, even if closing fails. Use `stop` to abort the turn or retry a failed shutdown, including cleanup of a failed first launch.
+- For #55 keep one `Slot` per game ID across updates. Inspect with `Package::verify` and `Slot::prepare`. Recheck adult rights, target and exact file at execution. Stage separately, then pass a `Reauthenticated` controller to `install` or `remove` after consent. Voice access alone grants no configuration rights. Acknowledge each action only after it finishes. Keep the active file and author binding in target storage. Commit the persistent selection only after successful activation. Supply measured limits in bytes. The simulated limits are not K151 measurements.
 
 ## Verification commands
 
@@ -20,14 +31,16 @@ Run all checks after your last edit (in parallel worktrees, Cargo isolates `targ
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo check -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf
-cargo clippy -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf -- -D warnings
+cargo check-nostd
+cargo lint-nostd
 cargo test --workspace
-cargo +1.85.0 check --locked -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf
+cargo test -p mayoli-modules --no-default-features
+cargo run -p mayoli-modules -- verify modules/bebes-animaux/quiz.mayoli
+cargo +1.85.0 check-nostd --locked
 cargo +1.85.0 test --locked --workspace
 ```
 
-Aliases in `.cargo/config.toml`: `cargo lint`, `cargo check-nostd`, `cargo lint-nostd`.
+The `check-nostd` and `lint-nostd` aliases check both libraries without default features on `riscv32imac-unknown-none-elf`. To print both executable hashes, run `cargo test -p mayoli-modules --test seam1 same_binaries -- --nocapture`.
 
 ### Couture 2
 
@@ -64,5 +77,5 @@ Keep the simulated device, pairing and voice grant in `apps/k151/src/host.rs`. N
 - **Access.** A new core has no grants. Adapters authenticate devices, verify one-time codes and mutual host confirmation, and supply local gestures and system reauthentication. Adapters allocate a stable local `DeviceId` per authenticated device and strictly increasing `CodeId` values for pairing and host invitations across the core's lifetime. Never pass a secret or trust an ID from a network payload. The core rejects reused code IDs, zero and `u32::MAX`. It accepts one pending code for two minutes and up to four configuration devices. Bind each voice grant to the selected host, route and `Access::revision()` shown at approval.
 - **Voice.** Use `TargetLink::voice_link()` for authenticated host presence and link loss. Bind each capture to its `ListenId` with `Recording::new` after the core accepts `SpeechCaptured`. Forward each subsequent `StepOutput` to `Recording::handle` before queuing work so `StopSending` and `ClearExchange` interrupt sends and erase audio. Close a blocked stream from the adapter. `RequestPauseCommand` accepts only resume and stop. On `AlertAdult`, keep voice disabled until local verification of all corrections (`ProtectionRestored`) and fresh consent.
 - **Safety & lints:** root `Cargo.toml` enforces `unsafe_code = "forbid"`, `unused_must_use = "deny"`, `let_underscore_must_use = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `dbg_macro = "deny"`, and `overflow-checks = true` in release. Keep `crates/core` strictly `#![forbid(unsafe_code)]`; confine any future OS/FFI `unsafe` to a dedicated platform crate.
-- **Tests** use one integration-test binary per crate. Reuse `crates/core/tests/support` for simulated targets in `seam1` and `seam2`. Test observable behavior through the public interfaces.
-- **Shared dependencies** belong in `[workspace.dependencies]` with `default-features = false` for portable builds. Reuse `snow` (Noise KK), `x25519-dalek`, `sha2` and `zeroize`. Use `opt-level = 3` per crypto crate in development. The optional `native` feature uses `whisper-rs` for Whisper and Silero and `llama-cpp-2` for Luth in separate desktop processes. Keep engine bindings out of the core. Prefer `ed25519-dalek` for signatures, `cpal`/`rubato` for microphone adapters and `anomalyco/rune` pinned to a single matching `rev` across dependencies and `[patch.crates-io]` with the `accessibility` feature enabled.
+- **Tests** use one integration-test binary per crate. Reuse `crates/core/tests/support` for simulated targets, pairing and grants, and `crates/modules/tests/support` for signed game sessions. Test observable behavior through the public interfaces.
+- **Shared dependencies** belong in `[workspace.dependencies]` with `default-features = false` for portable builds. Reuse `ed25519-dalek`, `snow` (Noise KK), `x25519-dalek`, `sha2` and `zeroize`. Use `opt-level = 3` per crypto crate in development. The optional `native` feature uses `whisper-rs` for Whisper and Silero and `llama-cpp-2` for Luth in separate desktop processes. Keep engine bindings out of the core. Prefer `cpal`/`rubato` for microphone adapters and `anomalyco/rune` pinned to a single matching `rev` across dependencies and `[patch.crates-io]` with the `accessibility` feature enabled.

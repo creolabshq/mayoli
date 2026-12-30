@@ -1,7 +1,7 @@
 use mayoli_core::{
     Action, ActionFailure, ActionId, Command, Core, Effect, Event, ListeningIndicator, MicState,
-    PhaseKind, QUESTION_CAT, RequestAttempt, STOP_ACK, SpokenPrompt, StepNotice, StepOutput,
-    TRY_AGAIN_AFTER_FAILURE, TurnStageKind, Verdict,
+    PhaseKind, QUESTION_CAT, ReplyId, RequestAttempt, STOP_ACK, SpokenPrompt, StepNotice,
+    StepOutput, TRY_AGAIN_AFTER_FAILURE, TurnStageKind, Verdict,
 };
 
 use crate::{SimulatedTarget, ask, confirm, proposal};
@@ -25,6 +25,18 @@ fn acknowledge_mic_off(core: &mut Core, output: &StepOutput) {
     let done = core.handle(Event::ActionCompleted { action_id });
     assert!(done.notice.is_none());
     assert!(done.actions.is_empty());
+}
+
+#[test]
+fn dialogue_arms_listening_after_its_prompt() {
+    let mut target = SimulatedTarget::v1_robot();
+    let output = target.core.start_dialogue(ReplyId(30));
+    target.observe(output);
+    assert_eq!(target.snapshot().mic, MicState::Off);
+    target.settle_adapter();
+    assert_eq!(target.spoken, [SpokenPrompt::Reply(ReplyId(30))]);
+    assert_eq!(target.snapshot().phase, PhaseKind::Dialogue);
+    assert_eq!(target.snapshot().stage, TurnStageKind::Listening);
 }
 
 #[test]

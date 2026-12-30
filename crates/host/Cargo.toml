@@ -15,6 +15,7 @@ native = ["dep:llama-cpp-2", "dep:whisper-rs"]
 
 [dependencies]
 mayoli-core.workspace = true
+mayoli-modules.workspace = true
 sha2.workspace = true
 snow.workspace = true
 zeroize.workspace = true

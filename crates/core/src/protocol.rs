@@ -102,6 +102,7 @@ pub enum PhaseKind {
     OfferPlay,
     ExplainingRules,
     InQuestion,
+    Dialogue,
     Paused,
     OfferReplay,
 }
@@ -136,6 +137,7 @@ pub enum MicState {
 pub enum ListenMode {
     OfferPlay,
     QuizAnswer,
+    Dialogue,
     PauseCommandsOnly,
     OfferReplay,
 }
@@ -173,6 +175,13 @@ pub enum Command {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DialogueAnswer {
+    Word(u8),
+    Unclear,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Verdict {
     AcceptPlay,
     DeclinePlay,
@@ -184,6 +193,7 @@ pub enum Verdict {
     AcceptReplay,
     DeclineReplay,
     Command(Command),
+    Dialogue(DialogueAnswer),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -216,6 +226,7 @@ pub struct HostProposal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnContext {
     pub phase: PhaseKind,
+    pub dialogue_turn: Option<u8>,
     pub current_question: Option<QuestionId>,
     pub question_index: u8,
     pub total_questions: u8,

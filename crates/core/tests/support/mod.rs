@@ -1,30 +1,15 @@
 use std::collections::VecDeque;
 
+pub mod voice;
+pub use voice::{CONTROLLER, LAN, TAILSCALE, configure};
+
 use mayoli_core::{
-    AccessEvent, Action, ActionId, CodeId, Configuration, Core, CoreSnapshot, DeviceId,
-    DrawStrategy, Effect, EffectBatch, Event, GameVisibility, HostProposal, HostTurnRequest,
-    ListenId, ListenMode, ListeningIndicator, MicState, PhaseKind, QuestionId, QuizConfig,
-    Reauthenticated, ReplyId, RequestAttempt, Route, SpokenPrompt, StepNotice, StepOutput,
-    TargetCapabilities, TurnStageKind, Verdict, VoiceLink, ask_question, confirm_correct,
-    give_hint, reply_text, reveal_after_errors, reveal_skipped,
+    Action, ActionId, Core, CoreSnapshot, DeviceId, DrawStrategy, Effect, EffectBatch, Event,
+    GameVisibility, HostProposal, HostTurnRequest, ListenId, ListenMode, ListeningIndicator,
+    MicState, PhaseKind, QuestionId, QuizConfig, ReplyId, RequestAttempt, SpokenPrompt, StepNotice,
+    StepOutput, TargetCapabilities, TurnStageKind, Verdict, VoiceLink, ask_question,
+    confirm_correct, give_hint, reply_text, reveal_after_errors, reveal_skipped,
 };
-
-pub const CONTROLLER: DeviceId = DeviceId(1);
-pub const LAN: VoiceLink = VoiceLink {
-    host: CONTROLLER,
-    route: Route::Lan,
-};
-pub const TAILSCALE: VoiceLink = VoiceLink {
-    route: Route::Tailscale,
-    ..LAN
-};
-
-pub fn configure(by: DeviceId, change: Configuration) -> Event {
-    Event::Access(AccessEvent::Configure {
-        by: Reauthenticated(by),
-        change,
-    })
-}
 
 pub struct SimulatedTarget {
     pub core: Core,
@@ -67,13 +52,7 @@ impl SimulatedTarget {
     }
 
     pub fn grant(&self, by: DeviceId, link: VoiceLink) -> Event {
-        configure(
-            by,
-            Configuration::Authorize {
-                link,
-                revision: self.core.access().revision(),
-            },
-        )
+        voice::grant(self.core.access(), by, link)
     }
 
     pub fn connect(&mut self, link: VoiceLink) {
@@ -82,14 +61,9 @@ impl SimulatedTarget {
     }
 
     pub fn configure_voice(&mut self, link: VoiceLink) {
-        let code = CodeId(2);
-        self.step(Event::Access(AccessEvent::PairingGesture(code)));
-        self.step(Event::Access(AccessEvent::PairController {
-            device: CONTROLLER,
-            code,
-            approved_by: None,
-        }));
-        self.step(configure(CONTROLLER, Configuration::SelectHost(link.host)));
+        for event in voice::pair_and_select(link.host) {
+            self.step(event);
+        }
         self.step(self.grant(CONTROLLER, link));
     }
 
@@ -131,6 +105,11 @@ impl SimulatedTarget {
             self.remove_pending(action_id);
         }
         let output = self.core.handle(event);
+        self.observe(output);
+        output
+    }
+
+    pub fn observe(&mut self, output: StepOutput) {
         let snapshot = self.core.snapshot();
         self.assert_invariants(&snapshot, &output);
         if let Some(notice) = output.notice {
@@ -140,7 +119,10 @@ impl SimulatedTarget {
             match *action {
                 Action::Speak { action_id, prompt } => {
                     if let SpokenPrompt::Reply(reply) = prompt {
-                        assert!(reply_text(reply).is_some(), "missing text for {reply:?}");
+                        assert!(
+                            snapshot.phase == PhaseKind::Dialogue || reply_text(reply).is_some(),
+                            "missing text for {reply:?}"
+                        );
                     }
                     self.spoken.push(prompt);
                     self.pending_speech = Some(action_id);
@@ -199,7 +181,6 @@ impl SimulatedTarget {
             }
         }
         self.trace.push((snapshot, output));
-        output
     }
 
     pub fn step(&mut self, event: Event) {
@@ -274,7 +255,10 @@ impl SimulatedTarget {
                     PhaseKind::Paused => {
                         assert_eq!(snapshot.indicator, ListeningIndicator::PausedListening);
                     }
-                    PhaseKind::OfferPlay | PhaseKind::InQuestion | PhaseKind::OfferReplay => {
+                    PhaseKind::OfferPlay
+                    | PhaseKind::InQuestion
+                    | PhaseKind::Dialogue
+                    | PhaseKind::OfferReplay => {
                         assert_eq!(snapshot.indicator, ListeningIndicator::Attentive);
                     }
                     _ => panic!("listening in unexpected phase: {:?}", snapshot.phase),
@@ -298,6 +282,7 @@ impl SimulatedTarget {
                 match snapshot.phase {
                     PhaseKind::OfferPlay => assert_eq!(mode, ListenMode::OfferPlay),
                     PhaseKind::InQuestion => assert_eq!(mode, ListenMode::QuizAnswer),
+                    PhaseKind::Dialogue => assert_eq!(mode, ListenMode::Dialogue),
                     PhaseKind::Paused => assert_eq!(mode, ListenMode::PauseCommandsOnly),
                     PhaseKind::OfferReplay => assert_eq!(mode, ListenMode::OfferReplay),
                     other => panic!("OpenMic emitted in invalid phase {other:?}"),

@@ -1,4 +1,5 @@
 mod continuity;
+mod dialogue;
 
 use crate::access::{Access, VoiceLink};
 use crate::collections::FixedList;
@@ -16,9 +17,12 @@ use crate::replies::{
 use crate::validator::{BatchTransition, ValidatedBatch, ValidationPhase, validate_proposal};
 use continuity::{Connection, Interruption};
 
+pub use dialogue::DialogueStep;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoreSnapshot {
     pub phase: PhaseKind,
+    pub dialogue_turn: Option<u8>,
     pub connected: Option<VoiceLink>,
     pub incident: Option<CriticalIncident>,
     pub stage: TurnStageKind,
@@ -134,6 +138,7 @@ enum State {
     Booting,
     SpeakingWakeInvitation {
         speech_action: ActionId,
+        replacement: Option<QuizConfig>,
     },
     SpeakingClosing {
         speech_action: ActionId,
@@ -148,6 +153,11 @@ enum State {
     },
     InQuestion {
         progress: QuizProgress,
+        stage: TurnStage,
+    },
+    Dialogue {
+        turn: u8,
+        prompt: ReplyId,
         stage: TurnStage,
     },
     Paused {
@@ -169,6 +179,7 @@ impl State {
             Self::ExplainingRules { stage, .. } | Self::InQuestion { stage, .. } => {
                 Some((stage, ListenMode::QuizAnswer))
             }
+            Self::Dialogue { stage, .. } => Some((stage, ListenMode::Dialogue)),
             Self::Paused { stage, .. } => Some((stage, ListenMode::PauseCommandsOnly)),
             Self::OfferReplay { stage, .. } => Some((stage, ListenMode::OfferReplay)),
             Self::Booting
@@ -183,6 +194,7 @@ impl State {
             Self::OfferPlay { stage }
             | Self::ExplainingRules { stage, .. }
             | Self::InQuestion { stage, .. }
+            | Self::Dialogue { stage, .. }
             | Self::Paused { stage, .. }
             | Self::OfferReplay { stage, .. } => *stage = next,
             Self::Booting
@@ -252,6 +264,21 @@ impl Core {
     }
 
     #[must_use]
+    pub fn can_launch(&self) -> bool {
+        self.game_visible && self.access.incident.is_none()
+    }
+
+    pub fn stage_replacement(&mut self, config: QuizConfig) -> Option<StepOutput> {
+        if !self.can_launch()
+            || self.pending_mic_off_indicator.is_some()
+            || !matches!(self.state, State::Resting | State::Booting)
+        {
+            return None;
+        }
+        Some(self.invite(Some(config)))
+    }
+
+    #[must_use]
     pub fn capabilities(&self) -> TargetCapabilities {
         self.capabilities
     }
@@ -306,11 +333,16 @@ impl Core {
             | State::SpeakingWakeInvitation { .. }
             | State::SpeakingClosing { .. }
             | State::Resting
-            | State::OfferPlay { .. } => (None, 0, 0, 0, 0, 0, 0, 0, false),
+            | State::OfferPlay { .. }
+            | State::Dialogue { .. } => (None, 0, 0, 0, 0, 0, 0, 0, false),
         };
 
         CoreSnapshot {
             phase,
+            dialogue_turn: match self.state {
+                State::Dialogue { turn, .. } => Some(turn),
+                _ => None,
+            },
             connected: self.connection.ready(),
             incident: self.access.incident,
             stage,
@@ -346,7 +378,7 @@ impl Core {
             }
             Event::LinkLost { link, cause } => self.on_link_lost(link, cause),
             Event::GameVisibility(visibility) => self.on_game_visibility(visibility),
-            Event::WakeGesture => self.on_wake_gesture(),
+            Event::WakeGesture => self.on_wake_gesture(None),
             Event::StopGesture => self.on_stop_gesture(),
             Event::ActionCompleted { action_id } => self.on_action_completed(action_id),
             Event::ActionFailed { action_id, reason } => self.on_action_failed(action_id, reason),
@@ -387,6 +419,7 @@ impl Core {
             State::OfferPlay { .. } => PhaseKind::OfferPlay,
             State::ExplainingRules { .. } => PhaseKind::ExplainingRules,
             State::InQuestion { .. } => PhaseKind::InQuestion,
+            State::Dialogue { .. } => PhaseKind::Dialogue,
             State::Paused { .. } => PhaseKind::Paused,
             State::OfferReplay { .. } => PhaseKind::OfferReplay,
         };
@@ -411,17 +444,20 @@ impl Core {
     }
 
     fn on_ready(&mut self) -> StepOutput {
-        if self.access.incident.is_some()
-            || !self.game_visible
-            || self.wake_invitation_spoken
-            || self.state != State::Booting
-        {
+        if !self.can_launch() || self.wake_invitation_spoken || self.state != State::Booting {
             return StepOutput::empty();
         }
+        self.invite(None)
+    }
+
+    fn invite(&mut self, replacement: Option<QuizConfig>) -> StepOutput {
         let mut output = StepOutput::empty();
         self.emit_indicator(&mut output, ListeningIndicator::MicOff);
         let speech_action = self.emit_speak(&mut output, SpokenPrompt::Reply(WAKE_INVITATION));
-        self.state = State::SpeakingWakeInvitation { speech_action };
+        self.state = State::SpeakingWakeInvitation {
+            speech_action,
+            replacement,
+        };
         output
     }
 
@@ -466,7 +502,14 @@ impl Core {
 
         let mut output = StepOutput::empty();
         match self.state {
-            State::SpeakingWakeInvitation { speech_action } if speech_action == action_id => {
+            State::SpeakingWakeInvitation {
+                speech_action,
+                replacement,
+            } if speech_action == action_id => {
+                if let Some(config) = replacement {
+                    self.config = config;
+                    self.reset_history();
+                }
                 self.wake_invitation_spoken = true;
                 self.state = State::Resting;
                 return output;
@@ -526,8 +569,13 @@ impl Core {
 
         let mut output = StepOutput::empty();
         match self.state {
-            State::SpeakingWakeInvitation { speech_action } if speech_action == action_id => {
-                self.state = State::Booting;
+            State::SpeakingWakeInvitation { speech_action, .. } if speech_action == action_id => {
+                output.push_action(Action::StopSpeech);
+                self.state = if self.wake_invitation_spoken {
+                    State::Resting
+                } else {
+                    State::Booting
+                };
                 return output;
             }
             State::SpeakingClosing { speech_action } if speech_action == action_id => {
@@ -667,7 +715,7 @@ impl Core {
         self.emit_indicator(&mut output, ListeningIndicator::MicOff);
 
         match self.state {
-            State::OfferPlay { .. } | State::OfferReplay { .. } => {
+            State::OfferPlay { .. } | State::OfferReplay { .. } | State::Dialogue { .. } => {
                 self.state = State::Resting;
             }
             State::InQuestion { mut progress, .. } => {
@@ -690,18 +738,12 @@ impl Core {
     }
 
     fn on_host_proposal(&mut self, proposal: HostProposal) -> StepOutput {
-        let (expected_attempt, mic_was_open) =
-            match self.check_host_envelope(proposal.listen_id, proposal.attempt) {
+        let mic_was_open =
+            match self.check_host_response(proposal.source, proposal.listen_id, proposal.attempt) {
                 Ok(info) => info,
                 Err(notice) => return StepOutput::with_notice(notice),
             };
 
-        if !self
-            .connection
-            .confirm_presence(proposal.source, self.now_ms)
-        {
-            return StepOutput::with_notice(StepNotice::AccessDenied);
-        }
         let Some(validation_phase) = self.validation_phase() else {
             return StepOutput::with_notice(StepNotice::IgnoredStaleListenId(proposal.listen_id));
         };
@@ -723,7 +765,7 @@ impl Core {
             Err(reason) => self.handle_rejected_turn(
                 proposal.source,
                 proposal.listen_id,
-                expected_attempt,
+                proposal.attempt,
                 mic_was_open,
                 reason,
             ),
@@ -736,24 +778,21 @@ impl Core {
         listen_id: ListenId,
         attempt: RequestAttempt,
     ) -> StepOutput {
-        let (expected_attempt, mic_was_open) = match self.check_host_envelope(listen_id, attempt) {
+        let mic_was_open = match self.check_host_response(source, listen_id, attempt) {
             Ok(info) => info,
             Err(notice) => return StepOutput::with_notice(notice),
         };
-        if !self.connection.confirm_presence(source, self.now_ms) {
-            return StepOutput::with_notice(StepNotice::AccessDenied);
-        }
         self.handle_rejected_turn(
             source,
             listen_id,
-            expected_attempt,
+            attempt,
             mic_was_open,
             BatchRejection::MalformedProposal,
         )
     }
 
     fn on_host_timeout(&mut self, listen_id: ListenId, attempt: RequestAttempt) -> StepOutput {
-        let (_expected_attempt, mic_was_open) = match self.check_host_envelope(listen_id, attempt) {
+        let mic_was_open = match self.check_host_envelope(listen_id, attempt) {
             Ok(info) => info,
             Err(notice) => return StepOutput::with_notice(notice),
         };
@@ -762,11 +801,24 @@ impl Core {
         output
     }
 
+    fn check_host_response(
+        &mut self,
+        source: VoiceLink,
+        listen_id: ListenId,
+        attempt: RequestAttempt,
+    ) -> Result<bool, StepNotice> {
+        let open = self.check_host_envelope(listen_id, attempt)?;
+        if !self.connection.confirm_presence(source, self.now_ms) {
+            return Err(StepNotice::AccessDenied);
+        }
+        Ok(open)
+    }
+
     fn check_host_envelope(
         &self,
         listen_id: ListenId,
         attempt: RequestAttempt,
-    ) -> Result<(RequestAttempt, bool), StepNotice> {
+    ) -> Result<bool, StepNotice> {
         let Some((stage, _)) = self.state.turn_stage_and_mode() else {
             return Err(StepNotice::IgnoredStaleListenId(listen_id));
         };
@@ -798,7 +850,7 @@ impl Core {
                 expected: expected_attempt,
             });
         }
-        Ok((expected_attempt, mic_was_open))
+        Ok(mic_was_open)
     }
 
     fn handle_rejected_turn(
@@ -832,7 +884,7 @@ impl Core {
         output
     }
 
-    fn enter_retry_gesture_after_failure(
+    fn finish_exchange(
         &mut self,
         listen_id: ListenId,
         mic_was_open: bool,
@@ -847,6 +899,15 @@ impl Core {
         output.push_action(Action::ClearExchange {
             listen_id: Some(listen_id),
         });
+    }
+
+    fn enter_retry_gesture_after_failure(
+        &mut self,
+        listen_id: ListenId,
+        mic_was_open: bool,
+        output: &mut StepOutput,
+    ) {
+        self.finish_exchange(listen_id, mic_was_open, output);
         let speech_action = self.emit_speak(output, SpokenPrompt::Reply(TRY_AGAIN_AFTER_FAILURE));
         self.state
             .set_turn_stage(TurnStage::WaitingForRetryGesture {
@@ -980,6 +1041,7 @@ impl Core {
                 }
                 State::Paused { .. }
                 | State::Booting
+                | State::Dialogue { .. }
                 | State::SpeakingWakeInvitation { .. }
                 | State::SpeakingClosing { .. }
                 | State::Resting
@@ -1208,6 +1270,7 @@ impl Core {
                 hints_used: progress.hints_used,
             }),
             State::Booting
+            | State::Dialogue { .. }
             | State::SpeakingWakeInvitation { .. }
             | State::SpeakingClosing { .. }
             | State::Resting
@@ -1225,6 +1288,7 @@ impl Core {
         };
         TurnContext {
             phase: snapshot.phase,
+            dialogue_turn: snapshot.dialogue_turn,
             current_question: snapshot.current_question,
             question_index: snapshot.question_index,
             total_questions: snapshot.total_questions,
@@ -1270,9 +1334,10 @@ impl Core {
 const fn listening_indicator_for(mode: ListenMode) -> ListeningIndicator {
     match mode {
         ListenMode::PauseCommandsOnly => ListeningIndicator::PausedListening,
-        ListenMode::OfferPlay | ListenMode::QuizAnswer | ListenMode::OfferReplay => {
-            ListeningIndicator::Attentive
-        }
+        ListenMode::OfferPlay
+        | ListenMode::QuizAnswer
+        | ListenMode::Dialogue
+        | ListenMode::OfferReplay => ListeningIndicator::Attentive,
     }
 }
 

@@ -126,11 +126,15 @@ impl Core {
         output
     }
 
-    fn clear_game(&mut self) -> StepOutput {
-        self.connection = Connection::Offline;
+    pub(super) fn reset_history(&mut self) {
         self.games_completed = 0;
         self.rounds_started = 0;
         self.previous_round_mask = 0;
+    }
+
+    fn clear_game(&mut self) -> StepOutput {
+        self.connection = Connection::Offline;
+        self.reset_history();
         let mut output = self.on_stop_gesture();
         if !output.actions.contains(&Action::StopSending) {
             output.push_action(Action::StopSending);
@@ -138,9 +142,9 @@ impl Core {
         output
     }
 
-    pub(super) fn on_wake_gesture(&mut self) -> StepOutput {
+    pub(super) fn on_wake_gesture(&mut self, dialogue: Option<ReplyId>) -> StepOutput {
         let mut output = StepOutput::empty();
-        if self.access.incident.is_some() || !self.game_visible {
+        if !self.can_launch() {
             return output;
         }
         let Some((stage, _)) = self.state.turn_stage_and_mode() else {
@@ -153,18 +157,26 @@ impl Core {
             self.wake_invitation_spoken = true;
             self.emit_indicator(&mut output, ListeningIndicator::MicOff);
             if self.connection.ready().is_some() {
-                self.start_offer_play(None, &mut output);
-            } else {
-                let speech_action =
-                    self.emit_speak(&mut output, SpokenPrompt::Reply(HOST_NOT_READY));
-                self.state = State::OfferPlay {
-                    stage: TurnStage::Interrupted {
-                        reason: Interruption::AwaitingHost,
-                        speech_action: Some(speech_action),
-                        pending_reply: None,
-                    },
-                };
+                match dialogue {
+                    Some(prompt) => self.play_turn(0, prompt, &mut output),
+                    None => self.start_offer_play(None, &mut output),
+                }
+                return output;
             }
+            let speech_action = self.emit_speak(&mut output, SpokenPrompt::Reply(HOST_NOT_READY));
+            let stage = TurnStage::Interrupted {
+                reason: Interruption::AwaitingHost,
+                speech_action: Some(speech_action),
+                pending_reply: None,
+            };
+            self.state = match dialogue {
+                Some(prompt) => State::Dialogue {
+                    turn: 0,
+                    prompt,
+                    stage,
+                },
+                None => State::OfferPlay { stage },
+            };
             return output;
         };
         if self.connection.ready().is_none() {
@@ -288,7 +300,7 @@ impl Core {
                 pending_reply,
             });
         } else {
-            self.start_offer_play(None, &mut output);
+            self.resume_turn(None, &mut output);
         }
         output
     }
@@ -365,6 +377,7 @@ impl Core {
     fn resume_turn(&mut self, pending_reply: Option<ReplyId>, output: &mut StepOutput) {
         match self.state {
             State::OfferPlay { .. } => self.start_offer_play(pending_reply, output),
+            State::Dialogue { turn, prompt, .. } => self.play_turn(turn, prompt, output),
             State::ExplainingRules { progress, .. } => self.explain_rules(progress, output),
             State::InQuestion { progress, .. } => {
                 self.ask_current_question(progress, pending_reply, false, output)

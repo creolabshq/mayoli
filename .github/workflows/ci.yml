@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust workspace & no_std core
+    name: Rust workspace & no_std libraries
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,12 +22,14 @@ jobs:
           targets: riscv32imac-unknown-none-elf
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Test modules without the author CLI
+        run: cargo test -p mayoli-modules --no-default-features
       - name: Clippy workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Check no_std core (bare-metal target)
-        run: cargo check -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf
-      - name: Clippy no_std core (bare-metal target)
-        run: cargo clippy -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf -- -D warnings
+      - name: Check no_std libraries (bare-metal target)
+        run: cargo check-nostd
+      - name: Clippy no_std libraries (bare-metal target)
+        run: cargo lint-nostd
       - name: Run workspace tests
         run: cargo test --workspace
   msrv:
@@ -38,7 +40,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.85.0
         with:
           targets: riscv32imac-unknown-none-elf
-      - name: Check MSRV no_std core
-        run: cargo +1.85.0 check --locked -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf
+      - name: Check MSRV no_std libraries
+        run: cargo +1.85.0 check-nostd --locked
       - name: Check MSRV native voice engines
         run: cargo +1.85.0 check --locked -p mayoli-host --features native --all-targets

@@ -1,9 +1,9 @@
 use std::num::NonZeroU64;
 
 use mayoli_core::{
-    Action, BatchRejection as Reject, Capability, Command, Effect, EffectBatch, Event, HeadMotion,
-    HostProposal, HostTurnRequest, ListenId, PhaseKind, QuestionId, Reaction, ReplyId,
-    RequestAttempt, TargetCapabilities, TurnContext, Verdict, VoiceLink,
+    Action, BatchRejection as Reject, Capability, Command, DialogueAnswer, Effect, EffectBatch,
+    Event, HeadMotion, HostProposal, HostTurnRequest, ListenId, PhaseKind, QuestionId, Reaction,
+    ReplyId, RequestAttempt, TargetCapabilities, TurnContext, Verdict, VoiceLink,
 };
 
 use super::{Error, HEADER, Recording};
@@ -11,12 +11,14 @@ use super::{Error, HEADER, Recording};
 const _: () = assert!(HEADER >= 11 + 3 * mayoli_core::MAX_EFFECTS_PER_BATCH);
 const MALFORMED: u8 = u8::MAX;
 const OUT_OF_MEMORY: u8 = u8::MAX - 1;
+const DIALOGUE: u8 = u8::MAX - 2;
 
 const PHASES: &[PhaseKind] = &[
     PhaseKind::OfferPlay,
     PhaseKind::InQuestion,
     PhaseKind::Paused,
     PhaseKind::OfferReplay,
+    PhaseKind::Dialogue,
 ];
 const VERDICTS: &[Verdict] = &[
     Verdict::AcceptPlay,
@@ -164,6 +166,10 @@ pub(super) fn write_request(
     buf[35..37].copy_from_slice(&b.to_le_bytes());
     buf[37..39].copy_from_slice(&d.to_le_bytes());
     buf[39] = u8::from(caps.requires_visible_window);
+    if (c.phase == PhaseKind::Dialogue) != c.dialogue_turn.is_some() {
+        return Err(Error::InvalidInput);
+    }
+    buf[40] = c.dialogue_turn.unwrap_or(0);
     Ok(())
 }
 
@@ -191,6 +197,7 @@ pub(super) fn request(
     }
     let context = TurnContext {
         phase,
+        dialogue_turn: (phase == PhaseKind::Dialogue).then_some(buf[40]),
         current_question: flag(buf[15])?
             .then_some(QuestionId(u16::from_le_bytes([buf[16], buf[17]]))),
         score: u16::from_le_bytes([buf[18], buf[19]]),
@@ -278,6 +285,23 @@ pub(super) fn write_reply(
     {
         return Err(Error::InvalidInput);
     }
+    if let Action::RequestHostTurn(request) = action {
+        if request.context.phase == PhaseKind::Dialogue {
+            let Verdict::Dialogue(answer) = p.verdict else {
+                return Err(Error::InvalidInput);
+            };
+            if !p.effects.is_empty() {
+                return Err(Error::InvalidInput);
+            }
+            buf[9] = DIALOGUE;
+            buf[10] = match answer {
+                DialogueAnswer::Unclear => 0,
+                DialogueAnswer::Stop => 1,
+                DialogueAnswer::Word(index) => index.checked_add(2).ok_or(Error::InvalidInput)?,
+            };
+            return Ok(());
+        }
+    }
     buf[9] = tag(VERDICTS, p.verdict)?;
     buf[10] = p.effects.len() as u8;
     for (dst, effect) in buf[11..].chunks_exact_mut(3).zip(&p.effects) {
@@ -322,6 +346,23 @@ pub(super) fn reply(buf: &[u8; HEADER], source: VoiceLink) -> Result<Event, Erro
             listen_id,
             attempt,
         });
+    }
+    if buf[9] == DIALOGUE {
+        if buf[11..].iter().any(|byte| *byte != 0) {
+            return Err(Error::Link);
+        }
+        let answer = match buf[10] {
+            0 => DialogueAnswer::Unclear,
+            1 => DialogueAnswer::Stop,
+            word => DialogueAnswer::Word(word - 2),
+        };
+        return Ok(Event::HostProposal(HostProposal {
+            source,
+            listen_id,
+            attempt,
+            verdict: Verdict::Dialogue(answer),
+            effects: EffectBatch::new(),
+        }));
     }
     let verdict = item(VERDICTS, buf[9])?;
     let mut effects = EffectBatch::new();

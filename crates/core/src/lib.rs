@@ -15,13 +15,13 @@ pub use access::{
 };
 pub use collections::{CapacityExceeded, FixedList, FixedListIter};
 pub use ids::{ActionId, ListenId, QuestionId, ReplyId};
-pub use machine::{Core, CoreSnapshot};
+pub use machine::{Core, CoreSnapshot, DialogueStep};
 pub use protocol::{
-    Action, ActionFailure, BatchRejection, Capability, Command, CriticalIncident, Effect,
-    EffectBatch, Event, GameVisibility, HeadMotion, HostProposal, HostTurnRequest, LinkFailure,
-    ListenMode, ListeningIndicator, MAX_EFFECTS_PER_BATCH, MAX_STEP_ACTIONS, MicState, PhaseKind,
-    Reaction, RequestAttempt, StartError, StepNotice, StepOutput, TargetCapabilities, TurnContext,
-    TurnStageKind, Verdict,
+    Action, ActionFailure, BatchRejection, Capability, Command, CriticalIncident, DialogueAnswer,
+    Effect, EffectBatch, Event, GameVisibility, HeadMotion, HostProposal, HostTurnRequest,
+    LinkFailure, ListenMode, ListeningIndicator, MAX_EFFECTS_PER_BATCH, MAX_STEP_ACTIONS, MicState,
+    PhaseKind, Reaction, RequestAttempt, StartError, StepNotice, StepOutput, TargetCapabilities,
+    TurnContext, TurnStageKind, Verdict,
 };
 pub use quiz::{
     BABY_ANIMALS_CATALOG, ConfigError, Difficulty, DrawStrategy, HintPolicy, MAX_QUESTIONS,

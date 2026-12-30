@@ -25,6 +25,10 @@ fn a_truncated_or_modified_model_never_reaches_an_engine() {
 
 #[path = "../../../core/tests/support/mod.rs"]
 pub mod support;
+use support::voice;
+#[path = "../../../modules/tests/support/mod.rs"]
+pub mod games;
+mod signed;
 
 use mayoli_core::{
     ASK_REPEAT_UNCLEAR, Action, Command, Effect, Event, HostTurnRequest, PhaseKind, Verdict,
