@@ -396,10 +396,11 @@ fn a_voice_waits_until_the_host_confirms_its_game_again_after_a_release() {
     ));
     line.release();
     assert_eq!(first.read(&mut [0]).unwrap(), 0);
+    drop(first);
     let (mut second, mut link) = call(&listener, &host, &target);
     line.ask(action, String::new(), recording);
     second
-        .set_read_timeout(Some(Duration::from_millis(500)))
+        .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
     assert!(second.read(&mut [0]).is_err());
     let presence = link.presence(Ok(package().fingerprint())).unwrap();
