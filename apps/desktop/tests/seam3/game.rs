@@ -104,10 +104,10 @@ impl Devices for Simulated {
         });
     }
 
-    fn ask(&mut self, action: Action, recording: Arc<Recording>) {
+    fn ask(&mut self, action: Action, computed: String, recording: Arc<Recording>) {
         assert_eq!(self.mic, None);
         if let Some(line) = &self.line {
-            line.ask(action, recording.clone());
+            line.ask(action, computed, recording.clone());
         }
         self.asked.push((action, recording));
     }
@@ -407,7 +407,7 @@ fn leaving_while_the_host_decides_erases_the_recording_and_ignores_the_late_answ
     assert_eq!(Arc::strong_count(&recording), 2);
     game.send(Input::Visibility(GameVisibility::Hidden));
     assert_eq!(Arc::strong_count(&recording), 1);
-    let sent = encrypted_link().send(action, &recording, Vec::new());
+    let sent = encrypted_link().send(action, "", &recording, Vec::new());
     assert_eq!(sent, Err(Error::Interrupted));
     assert_eq!(game.target.devices().hung_up, 1);
     game.send(Input::Host(Event::HostProposal(HostProposal {

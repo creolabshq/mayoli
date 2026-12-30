@@ -74,6 +74,12 @@ pub struct Reply {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Compute,
+    Reply(u16),
+}
+
 pub(crate) fn text(value: &str) -> bool {
     !value.trim().is_empty() && !value.contains(char::is_control)
 }
@@ -81,7 +87,7 @@ pub(crate) fn text(value: &str) -> bool {
 impl Manifest {
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let manifest: Self = serde_json::from_slice(bytes).map_err(|_| Error::Manifest)?;
-        if manifest.contract != 1 {
+        if !matches!(manifest.contract, 1 | 2) {
             return Err(Error::Contract);
         }
         let id = &manifest.id;
@@ -130,17 +136,17 @@ impl Manifest {
                 return Err(Error::Reply(reply.id));
             }
         }
+        let computes = manifest.computes();
         match &manifest.game {
             Game::Quiz { animals, .. } => {
                 quiz::check_animals(animals)?;
-                Instructions::check(Instructions::offer(Some(&manifest.rules)))?;
+                Instructions::check(Instructions::offer(Some(&manifest.rules)), computes)?;
                 for animal in animals {
                     for confirming in [false, true] {
-                        Instructions::check(Instructions::signed_question(
-                            animal,
-                            &manifest.rules,
-                            confirming,
-                        ))?;
+                        Instructions::check(
+                            Instructions::signed_question(animal, &manifest.rules, confirming),
+                            computes,
+                        )?;
                     }
                 }
                 for id in quiz::replies() {
@@ -164,7 +170,10 @@ impl Manifest {
                         return Err(Error::Reply(turn.prompt));
                     }
                     let prompt = manifest.reply_text(turn.prompt)?;
-                    Instructions::check(Instructions::dialogue(&manifest.rules, prompt, words))?;
+                    Instructions::check(
+                        Instructions::dialogue(&manifest.rules, prompt, words),
+                        computes,
+                    )?;
                     if turn.next.len() != words.len()
                         || turn
                             .next
@@ -178,6 +187,17 @@ impl Manifest {
             }
         }
         Ok(manifest)
+    }
+
+    pub fn computes(&self) -> bool {
+        self.contract == 2
+    }
+
+    pub fn parts(&self) -> impl Iterator<Item = Part> {
+        self.computes()
+            .then_some(Part::Compute)
+            .into_iter()
+            .chain(self.replies.iter().map(|reply| Part::Reply(reply.id)))
     }
 
     pub fn reply_text(&self, id: u16) -> Result<&str, Error> {

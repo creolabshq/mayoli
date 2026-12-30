@@ -82,9 +82,9 @@ impl Devices for Computer {
         }));
     }
 
-    fn ask(&mut self, action: Action, recording: Arc<Recording>) {
+    fn ask(&mut self, action: Action, computed: String, recording: Arc<Recording>) {
         if let Some(line) = &self.line {
-            line.ask(action, recording);
+            line.ask(action, computed, recording);
         }
     }
 

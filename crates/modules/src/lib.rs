@@ -2,16 +2,20 @@
 
 extern crate alloc;
 
+mod compute;
 pub mod instructions;
 mod manifest;
 mod package;
 pub mod quiz;
+mod registry;
 mod slot;
 
-pub use manifest::{Capabilities, Game, Manifest, Motion, Reply, Required, Turn};
+pub use compute::{MAX_COMPUTED_BYTES, MAX_WASM_BYTES};
+pub use manifest::{Capabilities, Game, Manifest, Motion, Part, Reply, Required, Turn};
 pub use mayoli_core::DialogueAnswer as Answer;
 pub use package::{MAX_CLIP_BYTES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, Package, pack};
 pub use quiz::Gesture;
+pub use registry::{Block, Compatible, MAX_NOTICES_BYTES, Registry, Target, sign_notices};
 pub use slot::{Limits, Slot};
 
 use core::fmt;
@@ -28,6 +32,10 @@ pub enum Error {
     Manifest,
     Missing(Capability),
     Reply(u16),
+    Compute,
+    Notices,
+    Recalled,
+    Incompatible,
     Resources,
     Space,
     AccessDenied,

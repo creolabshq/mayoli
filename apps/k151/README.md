@@ -254,7 +254,14 @@ identifiant de carte, audio, SSID ou image mémoire.
   de mémoire linéaire, **5 ms** par appel et **1 Kio** de sortie uniquement
   s’il reste 32 Kio internes, un bloc DMA de 8 Kio, 512 Kio libres en PSRAM
   et un bloc PSRAM de 256 Kio. Sinon le banc propose zéro pour Wasm.
-  Mesurer aussi la pile et le coût de l’interpréteur quand il sera intégré.
+  Pour [#57](https://github.com/creolabshq/mayoli/issues/57), convertir les
+  5 ms en `Limits::fuel` avec le programme le plus lent mesuré sur la carte.
+  Compter la création de la page mémoire, que `fuel` ne limite pas. Passer
+  `fuel: 0` quand le banc propose zéro. Mesurer aussi la pile et le coût de
+  l’interpréteur. Sur un Linux 32 bits, le pire programme de 8 Kio essayé
+  demande 420 Kio à la vérification et en garde 350 tant que le jeu est chargé.
+  Une mise à jour cumule le jeu actif et le candidat. Les 512 Kio ci-dessus
+  ne suffisent donc pas dans le pire cas.
 - Retenir le plus petit budget des essais valides. Refaire les deux séries
   avec deux paquets et l’interpréteur à la limite. Réduire les plafonds si
   l’audio perd des blocs, si la mémoire manque ou si l’arrêt prend du retard.

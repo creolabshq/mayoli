@@ -169,14 +169,15 @@ impl Line {
         line
     }
 
-    pub fn ask(&self, action: Action, recording: Arc<Recording>) {
+    pub fn ask(&self, action: Action, computed: String, recording: Arc<Recording>) {
         let (link, shared) = (self.link, self.shared.clone());
         thread::spawn(move || {
             let Some(connection) = wait_for_connection(&shared.current) else {
                 shared.report(lost(link, LinkFailure::Disconnected));
                 return;
             };
-            let sent = lock(&connection.link).send(action, &recording, &*connection.stream);
+            let sent =
+                lock(&connection.link).send(action, &computed, &recording, &*connection.stream);
             if sent.is_err_and(|error| error != Error::Interrupted) {
                 hang_up(&connection.stream);
             }
@@ -527,7 +528,7 @@ fn decide<S: Transcriber, J: Judge>(
     let action = turn.capture.action;
     match action {
         Action::RequestHostTurn(request) => {
-            let module = Module::from_package(package, request.context)?;
+            let module = Module::from_package(package, request.context, &turn.capture.computed)?;
             game.turn(request, &module, turn.capture.input(), &turn.cancel)
         }
         _ => game.pause_command(action, turn.capture.input(), &turn.cancel),

@@ -9,7 +9,7 @@ use mayoli_core::{
     PhaseKind, Reauthenticated, RequestAttempt, Route, StepOutput, TargetCapabilities, VoiceLink,
 };
 use mayoli_host::link::Recording;
-use mayoli_modules::{Error, Gesture, Limits, Package, Slot};
+use mayoli_modules::{Error, Gesture, Limits, Package, Registry, Slot, Target as Platform};
 
 use crate::ear::{Capture, Hearing};
 use crate::line::Dial;
@@ -19,6 +19,7 @@ const GAME_ID: &str = "bebes-animaux";
 const LIMITS: Limits = Limits {
     file: 16 << 20,
     storage: 32 << 20,
+    fuel: 0,
 };
 const THIS_COMPUTER: DeviceId = DeviceId(1);
 const OTHER_COMPUTER: DeviceId = DeviceId(2);
@@ -60,7 +61,7 @@ pub trait Devices {
     fn close_mic(&mut self) -> Option<Capture>;
     fn leave_host(&mut self);
     fn dial(&mut self, dial: Dial);
-    fn ask(&mut self, action: Action, recording: Arc<Recording>);
+    fn ask(&mut self, action: Action, computed: String, recording: Arc<Recording>);
     fn hang_up(&mut self);
     fn publish(&mut self, state: CoreSnapshot, step: &StepOutput);
 }
@@ -86,8 +87,15 @@ pub struct Target<D> {
 
 impl<D: Devices> Target<D> {
     pub fn new(devices: D, inbox: Receiver<Input>, draw: DrawStrategy) -> Result<Self, Error> {
+        let registry = Registry::new(Package::verify(GAME)?.author_key(), Platform::Desktop);
         let mut target = Self {
-            slot: Slot::new(GAME_ID, TargetCapabilities::desktop(), draw, LIMITS)?,
+            slot: Slot::new(
+                GAME_ID,
+                TargetCapabilities::desktop(),
+                draw,
+                LIMITS,
+                registry,
+            )?,
             devices,
             inbox,
             waiting: VecDeque::new(),
@@ -369,7 +377,13 @@ impl<D: Devices> Target<D> {
             attempt,
         });
         self.host_engaged = true;
-        self.devices.ask(action, recording.clone());
+        let computed = match action {
+            Action::RequestHostTurn(request) => {
+                self.slot.compute(&request.context).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        self.devices.ask(action, computed, recording.clone());
     }
 
     fn forget_exchange(&mut self) {

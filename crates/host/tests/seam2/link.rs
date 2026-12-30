@@ -56,7 +56,37 @@ fn a_different_device_or_route_never_receives_audio() {
         let (_, mut target) = connect(other);
         let mut bytes = Vec::new();
         assert_eq!(
-            target.send(Action::RequestHostTurn(request), &recording, &mut bytes),
+            target.send(Action::RequestHostTurn(request), "", &recording, &mut bytes),
+            Err(Error::InvalidInput)
+        );
+        assert!(bytes.is_empty());
+    }
+}
+
+#[test]
+fn calculated_data_is_bounded_and_never_joins_a_pause_command() {
+    let (_, mut target) = connect(LAN);
+    let (core, request) = question();
+    let recording = Recording::new(&core.core, request.listen_id, vec![1].into(), false).unwrap();
+    let (paused, pause) = paused();
+    let command = Recording::new(
+        &paused.core,
+        paused.active_listen_id(),
+        vec![1].into(),
+        false,
+    )
+    .unwrap();
+    for (action, computed, recording) in [
+        (
+            Action::RequestHostTurn(request),
+            "a".repeat(mayoli_modules::MAX_COMPUTED_BYTES + 1),
+            &recording,
+        ),
+        (pause, "tour 1".to_owned(), &command),
+    ] {
+        let mut bytes = Vec::new();
+        assert_eq!(
+            target.send(action, &computed, recording, &mut bytes),
             Err(Error::InvalidInput)
         );
         assert!(bytes.is_empty());
@@ -99,7 +129,7 @@ fn a_pause_deadline_interrupts_the_current_write_and_cancels_the_queue() {
     );
     for _ in 0..2 {
         assert_eq!(
-            target.send(action, &recording, &mut stream),
+            target.send(action, "", &recording, &mut stream),
             Err(Error::Interrupted)
         );
         assert_eq!(stream.1, 2);
@@ -118,7 +148,7 @@ fn host_memory_failure_interrupts_only_the_matching_turn() {
     let recording =
         Recording::new(&core.core, request.listen_id, vec![42; 16].into(), false).unwrap();
     let mut bytes = Vec::new();
-    target.send(action, &recording, &mut bytes).unwrap();
+    target.send(action, "", &recording, &mut bytes).unwrap();
     let mut audio = host.receive(bytes.as_slice()).unwrap();
     let Action::RequestHostTurn(turn) = audio.action else {
         panic!("expected quiz turn")
@@ -177,7 +207,7 @@ fn a_relay_sees_only_ciphertext_and_cannot_replay_or_modify_a_turn() {
     )
     .unwrap();
     target
-        .send(Action::RequestHostTurn(request), &recording, &mut relay)
+        .send(Action::RequestHostTurn(request), "", &recording, &mut relay)
         .unwrap();
     assert!(!relay.windows(16).any(|s| s == [0x23; 16]));
     let audio = host.receive(relay.as_slice()).unwrap();
@@ -235,7 +265,7 @@ fn a_relay_sees_only_ciphertext_and_cannot_replay_or_modify_a_turn() {
     assert!(rejected.notice.is_some());
     let retry = Action::RequestHostTurn(core.host_requests.pop().unwrap());
     let mut next = Vec::new();
-    target.send(retry, &recording, &mut next).unwrap();
+    target.send(retry, "", &recording, &mut next).unwrap();
     let retried = host.receive(next.as_slice()).unwrap();
     let Action::RequestHostTurn(turn) = retried.action else {
         panic!("expected retry")
@@ -251,7 +281,7 @@ fn a_relay_sees_only_ciphertext_and_cannot_replay_or_modify_a_turn() {
     reply[3] ^= 0x80;
     assert_eq!(target.result(&reply), Err(Error::Link));
     let mut next = Vec::new();
-    target.send(retry, &recording, &mut next).unwrap();
+    target.send(retry, "", &recording, &mut next).unwrap();
     *next.last_mut().unwrap() ^= 1;
     assert!(matches!(host.receive(next.as_slice()), Err(Error::Link)));
 }
@@ -270,7 +300,7 @@ fn pause_commands_retry_on_the_authenticated_link_without_a_quiz_turn() {
     .unwrap();
     for choice in [255, 0] {
         let mut bytes = Vec::new();
-        target.send(action, &recording, &mut bytes).unwrap();
+        target.send(action, "", &recording, &mut bytes).unwrap();
         let mut audio = host.receive(bytes.as_slice()).unwrap();
         let judge = Host::new(
             Heard {
@@ -310,7 +340,7 @@ fn pause_commands_retry_on_the_authenticated_link_without_a_quiz_turn() {
         } else {
             assert!(step.notice.is_none());
             assert_eq!(
-                target.send(action, &recording, &mut Vec::new()),
+                target.send(action, "", &recording, &mut Vec::new()),
                 Err(Error::Interrupted)
             );
             core.settle_adapter();
