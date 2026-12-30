@@ -27,7 +27,7 @@ pub struct Simulated {
     pub clock: Rc<Cell<u64>>,
     pub holds_speech: bool,
     pub sign: Option<ListeningIndicator>,
-    pub held: Option<ActionId>,
+    pub speaking: Option<ActionId>,
     pub played: Vec<Vec<u8>>,
     pub silenced: usize,
     pub mic: Option<ListenId>,
@@ -67,15 +67,19 @@ impl Devices for Simulated {
     fn play(&mut self, action_id: ActionId, clips: &[&[u8]]) {
         assert_eq!(self.mic, None);
         self.played.push(clips.concat());
-        if self.holds_speech {
-            self.held = Some(action_id);
-        } else {
+        self.speaking = Some(action_id);
+        if !self.holds_speech {
             self.done(action_id);
         }
     }
 
     fn silence(&mut self) {
         self.silenced += 1;
+        self.speaking = None;
+    }
+
+    fn spoken(&mut self, action_id: ActionId) {
+        self.speaking.take_if(|speaking| *speaking == action_id);
     }
 
     fn open_mic(&mut self, action_id: ActionId, listen_id: ListenId) -> bool {
@@ -149,7 +153,7 @@ impl Game {
             clock: clock.clone(),
             holds_speech: false,
             sign: None,
-            held: None,
+            speaking: None,
             played: Vec::new(),
             silenced: 0,
             mic: None,
@@ -220,7 +224,7 @@ impl Game {
         self.target.snapshot()
     }
 
-    fn say(&mut self) -> HostTurnRequest {
+    pub fn say(&mut self) -> HostTurnRequest {
         let listen_id = self.state().active_listen_id.unwrap();
         self.send(Input::Heard(listen_id, Hearing::Speech));
         match self.target.devices().asked.last().unwrap().0 {
@@ -323,6 +327,7 @@ fn clip(id: ReplyId) -> Vec<u8> {
 fn a_gesture_on_the_character_wakes_and_resumes_with_adapted_replies() {
     let mut game = Game::open();
     assert_eq!(game.target.devices().played, [clip(quiz::CHARACTER_WAKE)]);
+    assert_eq!(game.target.devices().speaking, None);
     assert_eq!(game.state().phase, PhaseKind::Resting);
     game.start_quiz();
     game.answer(
@@ -442,11 +447,21 @@ fn leaving_while_the_host_decides_erases_the_recording_and_ignores_the_late_answ
 fn a_connected_host_that_never_decides_waits_for_a_gesture() {
     let mut game = Game::open();
     game.start_quiz();
-    game.say();
+    let request = game.say();
+    let malformed = Event::HostMalformed {
+        source: request.destination,
+        listen_id: request.listen_id,
+        attempt: request.attempt,
+    };
+    game.send(Input::Host(malformed));
+    let (action, recording) = game.target.devices().asked.pop().unwrap();
+    game.send(Input::Host(malformed));
     game.wait(59_999);
     assert_eq!(game.state().stage, TurnStageKind::AwaitingHost);
     game.wait(1);
     assert_eq!(game.target.devices().hung_up, 1);
+    let sent = encrypted_link().send(action, "", &recording, Vec::new());
+    assert_eq!(sent, Err(Error::Interrupted));
     for _ in 0..3 {
         game.send(Input::Host(Event::HostReady(INTEGRATED)));
         assert_eq!(game.state().stage, TurnStageKind::WaitingForRetryGesture);
@@ -528,7 +543,7 @@ fn a_failed_microphone_or_loudspeaker_never_leaves_the_mic_open() {
     let mut game = Game::open();
     game.target.devices().holds_speech = true;
     game.send(Input::Tap);
-    let action_id = game.target.devices().held.take().unwrap();
+    let action_id = game.target.devices().speaking.unwrap();
     game.target.devices().holds_speech = false;
     game.send(Input::Done {
         action_id,

@@ -118,6 +118,7 @@ impl Dial {
         Ok(Connection {
             stream: Arc::new(stream),
             link: Arc::new(Mutex::new(link)),
+            confirmed: Arc::default(),
         })
     }
 }
@@ -126,6 +127,7 @@ impl Dial {
 struct Connection {
     stream: Arc<TcpStream>,
     link: Arc<Mutex<TargetLink>>,
+    confirmed: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -173,7 +175,7 @@ impl Line {
     pub fn ask(&self, action: Action, computed: String, recording: Arc<Recording>) {
         let (link, shared) = (self.link, self.shared.clone());
         thread::spawn(move || {
-            let Some(connection) = wait_for_connection(&shared.current) else {
+            let Some(connection) = wait_for_host(&shared.current) else {
                 shared.report(lost(link, LinkFailure::Disconnected));
                 return;
             };
@@ -201,11 +203,16 @@ impl Drop for Line {
     }
 }
 
-fn wait_for_connection(current: &Mutex<Current>) -> Option<Connection> {
+fn wait_for_host(current: &Mutex<Current>) -> Option<Connection> {
     for _ in 0..TRANSFER_LIMIT.as_millis() / POLL.as_millis() {
         let current = lock(current);
-        if current.closed || current.connection.is_some() {
-            return current.connection.clone();
+        if current.closed {
+            return None;
+        }
+        let connection = current.connection.clone();
+        let confirmed = connection.filter(|c| c.confirmed.load(Ordering::Acquire));
+        if confirmed.is_some() {
+            return confirmed;
         }
         drop(current);
         thread::sleep(POLL);
@@ -282,12 +289,16 @@ fn listen(
         let result = lock(&connection.link).result(&frame);
         let input = match result {
             Ok(event) => {
-                *present |= event == Event::HostReady(link);
+                if event == Event::HostReady(link) {
+                    *present = true;
+                    connection.confirmed.store(true, Ordering::Release);
+                }
                 health(Ok(()));
                 Input::Host(event)
             }
             Err(Error::Link) => return LinkFailure::Disconnected,
             Err(error) => {
+                connection.confirmed.store(false, Ordering::Release);
                 health(Err(Trouble::Host(error)));
                 if !std::mem::take(present) {
                     continue;

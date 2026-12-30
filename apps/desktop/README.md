@@ -44,7 +44,7 @@ Le système demande d’abord l’identité de l’adulte : Touch ID ou mot de p
 sudo install -Dm644 apps/desktop/linux/ch.creolabs.mayoli.policy /usr/share/polkit-1/actions/ch.creolabs.mayoli.policy
 ```
 
-Les réglages restent dans le trousseau du système. Ils se ferment quand la fenêtre disparaît.
+Les réglages restent dans le trousseau du système. Ils se ferment quand la fenêtre disparaît. Si Mayoli ne peut pas les lire, il joue avec cet ordinateur et affiche un avertissement.
 
 ### Choisir l’ordinateur qui comprend la voix
 

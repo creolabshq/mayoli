@@ -6,7 +6,7 @@ use std::time::Duration;
 use mayoli_core::{
     AccessEvent, Action, ActionFailure, ActionId, CodeId, Configuration, CoreSnapshot, DeviceId,
     DrawStrategy, Event, GameVisibility, ListenId, ListeningIndicator, PhaseKind, Reauthenticated,
-    RequestAttempt, Route, StepOutput, TargetCapabilities, VoiceLink,
+    RequestAttempt, Route, StepNotice, StepOutput, TargetCapabilities, VoiceLink,
 };
 use mayoli_host::link::Recording;
 use mayoli_modules::{Error, Gesture, Limits, Package, Registry, Slot, Target as Platform};
@@ -55,6 +55,7 @@ pub trait Devices {
     fn show(&mut self, action_id: ActionId, indicator: ListeningIndicator);
     fn play(&mut self, action_id: ActionId, clips: &[&[u8]]);
     fn silence(&mut self);
+    fn spoken(&mut self, action_id: ActionId);
     fn open_mic(&mut self, action_id: ActionId, listen_id: ListenId) -> bool;
     fn lose_mic(&mut self);
     fn close_mic(&mut self) -> Option<Capture>;
@@ -148,14 +149,13 @@ impl<D: Devices> Target<D> {
                 }
                 self.advance(Event::Ready);
             }
-            Input::Done {
-                action_id,
-                failure: None,
-            } => self.advance(Event::ActionCompleted { action_id }),
-            Input::Done {
-                action_id,
-                failure: Some(reason),
-            } => self.advance(Event::ActionFailed { action_id, reason }),
+            Input::Done { action_id, failure } => {
+                self.devices.spoken(action_id);
+                self.advance(match failure {
+                    None => Event::ActionCompleted { action_id },
+                    Some(reason) => Event::ActionFailed { action_id, reason },
+                });
+            }
             Input::Heard(listen_id, Hearing::Speech) => {
                 self.advance(Event::SpeechCaptured { listen_id });
             }
@@ -188,10 +188,20 @@ impl<D: Devices> Target<D> {
                 }
             }
             Input::Host(event) => {
-                if !matches!(event, Event::HostReady(_)) {
-                    self.asked = None;
+                if let Some(step) = self.slot.handle(event) {
+                    let ignored = matches!(
+                        step.notice,
+                        Some(
+                            StepNotice::AccessDenied
+                                | StepNotice::IgnoredStaleListenId(_)
+                                | StepNotice::IgnoredStaleAttempt { .. }
+                        )
+                    );
+                    if !ignored && !matches!(event, Event::HostReady(_)) {
+                        self.asked = None;
+                    }
+                    self.perform(step);
                 }
-                self.advance(event);
             }
         }
         true
@@ -245,7 +255,6 @@ impl<D: Devices> Target<D> {
         }) = self.asked.as_ref()
             && now_ms.saturating_sub(at_ms) >= DECISION_LIMIT_MS
         {
-            self.forget_exchange();
             self.advance(Event::HostTimeout { listen_id, attempt });
         }
     }

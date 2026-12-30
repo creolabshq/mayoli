@@ -69,13 +69,18 @@ pub struct Outside {
 #[derive(Default)]
 struct Window {
     shown: bool,
-    locked: bool,
+    screen_locked: bool,
+    session_left: bool,
     asleep: bool,
 }
 
 impl Window {
+    fn locked(&self) -> bool {
+        self.screen_locked || self.session_left || self.asleep
+    }
+
     fn away(&self) -> bool {
-        self.locked || self.asleep || !self.shown
+        self.locked() || !self.shown
     }
 }
 
@@ -144,7 +149,12 @@ impl Mayoli {
         self.seen(true);
         self.with_store(Settings::load, |s, settings| match settings {
             Ok(settings) => s.apply(settings.as_ref()),
-            Err(_) => s.notice = Some("Les réglages sont illisibles.".to_owned()),
+            Err(_) => {
+                s.apply(None);
+                s.notice = Some(
+                    "Les réglages sont illisibles. Mayoli joue avec cet ordinateur.".to_owned(),
+                );
+            }
         });
     }
 
@@ -201,8 +211,10 @@ impl Mayoli {
 
     pub fn power(&mut self, event: PowerEvent) {
         match event {
-            PowerEvent::ScreenLocked | PowerEvent::SessionInactive => self.window.locked = true,
-            PowerEvent::ScreenUnlocked | PowerEvent::SessionActive => self.window.locked = false,
+            PowerEvent::ScreenLocked => self.window.screen_locked = true,
+            PowerEvent::ScreenUnlocked => self.window.screen_locked = false,
+            PowerEvent::SessionInactive => self.window.session_left = true,
+            PowerEvent::SessionActive => self.window.session_left = false,
             PowerEvent::WillSleep => self.window.asleep = true,
             PowerEvent::DidWake { .. } => self.window.asleep = false,
             _ => return,
@@ -216,7 +228,7 @@ impl Mayoli {
             self.adult_request += 1;
             self.panel = None;
         }
-        let visibility = if self.window.locked || self.window.asleep {
+        let visibility = if self.window.locked() {
             GameVisibility::Locked
         } else if away || self.panel.is_some() {
             GameVisibility::Hidden

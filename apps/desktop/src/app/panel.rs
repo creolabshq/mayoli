@@ -1,4 +1,4 @@
-use rune::credentials::Credentials;
+use rune::credentials::{CredentialError, Credentials};
 use rune::privacy::{Permission, PermissionStatus, open_privacy_settings, request, status};
 use rune::{El, LiveRegion, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
@@ -33,6 +33,8 @@ const GUESTS: [(Option<Network>, &str, &str); 3] = [
     ),
 ];
 
+const UNREADABLE: &str =
+    "Les réglages enregistrés sont illisibles. Enregistrez pour les remplacer.";
 const NOT_SAVED: &str = "Le trousseau du système a refusé l’enregistrement.";
 const LEAVES_HOME: &str =
     "La voix peut quitter la maison. Elle reste chiffrée entre les deux ordinateurs.";
@@ -69,18 +71,20 @@ impl Mayoli {
     }
 
     fn open_panel(&self, request: u64) {
-        let load = |store: &Credentials| match Settings::load(store)? {
-            Some(settings) => Ok(settings),
-            None => {
+        let load = |store: &Credentials| match Settings::load(store) {
+            Ok(Some(settings)) => Ok((settings, None)),
+            Ok(None) => {
                 let settings = Settings::default();
-                settings.save(store).map(|()| settings)
+                settings.save(store).map(|()| (settings, None))
             }
+            Err(CredentialError::Invalid) => Ok((Settings::default(), Some(UNREADABLE))),
+            Err(error) => Err(error),
         };
         self.with_store(load, move |s, settings| match settings {
             _ if s.adult_request != request => {}
-            Ok(settings) => {
+            Ok((settings, message)) => {
                 s.notice = None;
-                s.panel = Some(Panel::new(settings));
+                s.panel = Some(Panel::new(settings, message));
                 s.report_visibility();
             }
             Err(_) => {
@@ -143,7 +147,7 @@ impl Mayoli {
 }
 
 impl Panel {
-    fn new(settings: Settings) -> Self {
+    fn new(settings: Settings, message: Option<&'static str>) -> Self {
         let (host, address) = settings.host.clone().unzip();
         Self {
             host: host.map(|peer| peer.network),
@@ -152,7 +156,7 @@ impl Panel {
             host_identity: identity_text(host),
             guest_identity: identity_text(settings.guest),
             mic: status(Permission::Microphone),
-            message: None,
+            message,
             settings,
         }
     }

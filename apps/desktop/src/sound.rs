@@ -57,7 +57,7 @@ struct Listening {
 
 pub struct Sound {
     inputs: Sender<Input>,
-    speech: Option<Stream>,
+    speech: Option<(ActionId, Stream)>,
     mic: Option<Listening>,
 }
 
@@ -78,7 +78,9 @@ impl Sound {
     }
 
     pub fn play(&mut self, action_id: ActionId, clips: &[&[u8]]) -> bool {
-        self.speech = self.speak(action_id, clips);
+        self.speech = self
+            .speak(action_id, clips)
+            .map(|stream| (action_id, stream));
         let open = self.speech.is_some();
         if !open {
             drop(self.inputs.send(Input::Done {
@@ -145,6 +147,10 @@ impl Sound {
 
     pub fn silence(&mut self) {
         self.speech = None;
+    }
+
+    pub fn spoken(&mut self, action_id: ActionId) {
+        drop(self.speech.take_if(|(speech, _)| *speech == action_id));
     }
 
     pub fn open_mic(&mut self, action_id: ActionId, listen_id: ListenId) -> bool {

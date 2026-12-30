@@ -10,7 +10,7 @@ use mayoli_core::{
     CoreSnapshot, CriticalIncident, DrawStrategy, GameVisibility, ListeningIndicator, MicState,
     PhaseKind, QUESTION_CAT, QUESTION_DOG, Route, TurnStageKind, VoiceLink,
 };
-use mayoli_desktop::line::{Dial, Door, OpenDoor, Place, Service, Trouble, route_of};
+use mayoli_desktop::line::{Dial, Door, Line, OpenDoor, Place, Service, Trouble, route_of};
 use mayoli_desktop::target::{GAME, INTEGRATED, Input, remote};
 use mayoli_host::link::{HostLink, PublicKey, StaticSecret};
 use mayoli_host::{Cancel, Error, Host, Judge, Transcriber, Transcript};
@@ -30,13 +30,17 @@ impl Transcriber for Ears {
     }
 }
 
-struct Judgement(Receiver<u8>);
+struct Judgement {
+    asked: Sender<()>,
+    choices: Receiver<u8>,
+}
 
 impl Judge for Judgement {
     fn choose(&mut self, _: &str, _: &str, _: u8, cancel: &Cancel) -> Result<u8, Error> {
+        self.asked.send(()).unwrap_or_default();
         loop {
             cancel.check()?;
-            if let Ok(choice) = self.0.recv_timeout(Duration::from_millis(5)) {
+            if let Ok(choice) = self.choices.recv_timeout(Duration::from_millis(5)) {
                 return Ok(choice);
             }
         }
@@ -118,6 +122,7 @@ impl<S: Transcriber + Send + 'static, J: Judge + Send + 'static> Computer<S, J> 
 struct Scripted {
     computer: Computer<Ears, Judgement>,
     choices: Sender<u8>,
+    asked: Receiver<()>,
 }
 
 impl Deref for Scripted {
@@ -136,15 +141,27 @@ impl DerefMut for Scripted {
 
 impl Scripted {
     fn new(link: VoiceLink) -> Self {
-        let (choices, judgements) = channel();
+        let (choices, made) = channel();
+        let (asking, asked) = channel();
+        let judge = Judgement {
+            asked: asking,
+            choices: made,
+        };
         Self {
-            computer: Computer::new(link, Host::new(Ears, Judgement(judgements))),
+            computer: Computer::new(link, Host::new(Ears, judge)),
             choices,
+            asked,
         }
     }
 
-    fn answer(&self, game: &mut Game, choice: u8, reached: impl Fn(&CoreSnapshot) -> bool) {
+    fn hear(&self, game: &mut Game) {
         game.speak();
+        game.until(|state| state.stage == TurnStageKind::AwaitingHost);
+        self.asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    fn answer(&self, game: &mut Game, choice: u8, reached: impl Fn(&CoreSnapshot) -> bool) {
+        self.hear(game);
         self.choices.send(choice).unwrap();
         game.until(|state| reached(state) && state.stage == TurnStageKind::Listening);
     }
@@ -252,9 +269,7 @@ fn leaving_the_game_interrupts_the_engines_and_the_next_turn_still_works() {
     let mut game = visible();
     choose(&mut game, computer.dial());
     computer.start_quiz(&mut game);
-    game.speak();
-    game.until(|state| state.stage == TurnStageKind::AwaitingHost);
-    thread::sleep(Duration::from_millis(100));
+    computer.hear(&mut game);
     for visibility in [GameVisibility::Hidden, GameVisibility::Visible] {
         game.inputs.send(Input::Visibility(visibility)).unwrap();
     }
@@ -333,6 +348,65 @@ fn choosing_another_host_ends_the_game_in_progress() {
     second.start_quiz(&mut game);
 }
 
+fn call(
+    listener: &TcpListener,
+    host: &StaticSecret,
+    target: &StaticSecret,
+) -> (TcpStream, HostLink) {
+    listener.set_nonblocking(true).unwrap();
+    let accepted = (0..500).find_map(|_| {
+        thread::sleep(Duration::from_millis(10));
+        listener.accept().ok()
+    });
+    let (mut stream, _) = accepted.unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (waiting, hello) = HostLink::initiate(host, &PublicKey::from(target), INTEGRATED).unwrap();
+    stream.write_all(&hello).unwrap();
+    let mut answer = [0; 48];
+    stream.read_exact(&mut answer).unwrap();
+    let (link, confirmation) = waiting.finish(&answer).unwrap();
+    stream.write_all(&confirmation).unwrap();
+    (stream, link)
+}
+
+#[test]
+fn a_voice_waits_until_the_host_confirms_its_game_again_after_a_release() {
+    let (host, target) = (StaticSecret::random(), StaticSecret::random());
+    let listener = listen((Ipv4Addr::LOCALHOST, 0).into());
+    let dial = Dial {
+        place: Place::ThisComputer(listener.local_addr().unwrap()),
+        link: INTEGRATED,
+        secret: target.clone(),
+        host: PublicKey::from(&host),
+        game: package().fingerprint(),
+    };
+    let mut game = Game::open();
+    game.start_quiz();
+    game.say();
+    let (action, recording) = game.target.devices().asked.pop().unwrap();
+    let (inputs, inbox) = channel();
+    let line = Line::open(dial, inputs, |_| {});
+    let (mut first, _) = call(&listener, &host, &target);
+    assert!(matches!(
+        inbox.recv_timeout(Duration::from_secs(5)),
+        Ok(Input::Authenticated(INTEGRATED))
+    ));
+    line.release();
+    assert_eq!(first.read(&mut [0]).unwrap(), 0);
+    let (mut second, mut link) = call(&listener, &host, &target);
+    line.ask(action, String::new(), recording);
+    second
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    assert!(second.read(&mut [0]).is_err());
+    let presence = link.presence(Ok(package().fingerprint())).unwrap();
+    second.write_all(&presence).unwrap();
+    assert_eq!(second.read(&mut [0]).unwrap(), 1);
+}
+
 #[test]
 fn a_silent_host_loses_the_link_even_without_a_closed_connection() {
     let host = StaticSecret::random();
@@ -347,14 +421,7 @@ fn a_silent_host_loses_the_link_even_without_a_closed_connection() {
     };
     let mut game = visible();
     choose(&mut game, dial);
-    let (mut stream, _) = listener.accept().unwrap();
-    let (waiting, hello) =
-        HostLink::initiate(&host, &PublicKey::from(&target), INTEGRATED).unwrap();
-    stream.write_all(&hello).unwrap();
-    let mut answer = [0; 48];
-    stream.read_exact(&mut answer).unwrap();
-    let (mut link, confirmation) = waiting.finish(&answer).unwrap();
-    stream.write_all(&confirmation).unwrap();
+    let (mut stream, mut link) = call(&listener, &host, &target);
     let presence = link.presence(Ok(package().fingerprint())).unwrap();
     stream.write_all(&presence).unwrap();
     game.until(|state| state.connected == Some(INTEGRATED));

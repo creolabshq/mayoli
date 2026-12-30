@@ -36,4 +36,5 @@ fn a_synthetic_voice_plays_offline_with_the_integrated_engines() {
     let first = game.state().active_listen_id;
     game.until(|state| state.stage == TurnStageKind::Listening && state.active_listen_id != first);
     assert_eq!(game.state().connected, Some(INTEGRATED));
+    assert_eq!(game.state().attempts_used, 0);
 }

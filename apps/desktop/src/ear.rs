@@ -21,6 +21,13 @@ pub enum Hearing {
     Silence,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Waiting,
+    Speaking,
+    Finished,
+}
+
 pub struct Ear {
     capture: Capture,
     frame: usize,
@@ -28,8 +35,7 @@ pub struct Ear {
     noise: f32,
     loud: usize,
     quiet: usize,
-    speaking: bool,
-    done: bool,
+    stage: Stage,
 }
 
 pub struct Capture {
@@ -51,14 +57,13 @@ impl Ear {
             noise: LOUDEST_FIRST_NOISE,
             loud: 0,
             quiet: 0,
-            speaking: false,
-            done: false,
+            stage: Stage::Waiting,
         }
     }
 
     pub fn hear(&mut self, samples: impl IntoIterator<Item = f32>) -> Option<Hearing> {
         for sample in samples {
-            if self.done {
+            if self.stage == Stage::Finished {
                 return None;
             }
             self.capture.clipped |= sample.abs() >= 1.0;
@@ -66,7 +71,6 @@ impl Ear {
             if self.capture.samples.len() - self.measured == self.frame {
                 let heard = self.measure();
                 if heard.is_some() {
-                    self.done = heard == Some(Hearing::Speech);
                     return heard;
                 }
             }
@@ -86,20 +90,25 @@ impl Ear {
             self.loud = 0;
             self.quiet += 1;
         }
-        if self.speaking {
-            let full = self.measured + self.frame > self.capture.rate * LONGEST_SECONDS;
-            self.capture.clipped |= full;
-            return (full || self.quiet >= TRAILING_SILENCE).then_some(Hearing::Speech);
-        }
-        if self.loud >= ONSET {
-            self.speaking = true;
-            return None;
-        }
-        self.capture.keep_last(self.frame * (LEAD_IN + ONSET));
-        self.measured = self.capture.samples.len();
-        if self.quiet >= NO_ANSWER {
-            self.quiet = 0;
-            return Some(Hearing::Silence);
+        match self.stage {
+            Stage::Waiting if self.loud >= ONSET => self.stage = Stage::Speaking,
+            Stage::Waiting => {
+                self.capture.keep_last(self.frame * (LEAD_IN + ONSET));
+                self.measured = self.capture.samples.len();
+                if self.quiet >= NO_ANSWER {
+                    self.quiet = 0;
+                    return Some(Hearing::Silence);
+                }
+            }
+            Stage::Speaking => {
+                let full = self.measured + self.frame > self.capture.rate * LONGEST_SECONDS;
+                self.capture.clipped |= full;
+                if full || self.quiet >= TRAILING_SILENCE {
+                    self.stage = Stage::Finished;
+                    return Some(Hearing::Speech);
+                }
+            }
+            Stage::Finished => {}
         }
         None
     }

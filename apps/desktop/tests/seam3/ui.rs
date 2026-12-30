@@ -290,6 +290,19 @@ fn hiding_minimizing_locking_or_sleeping_leaves_the_game_until_the_window_return
             Input::Visibility(GameVisibility::Visible)
         ));
     }
+    for (event, visibility) in [
+        (PowerEvent::ScreenLocked, Some(GameVisibility::Locked)),
+        (PowerEvent::SessionInactive, None),
+        (PowerEvent::SessionActive, None),
+        (PowerEvent::ScreenUnlocked, Some(GameVisibility::Visible)),
+    ] {
+        screen.change(move |s| s.power(event));
+        let reported = screen.inbox.try_recv().ok().map(|input| match input {
+            Input::Visibility(visibility) => visibility,
+            _ => panic!("unexpected input"),
+        });
+        assert_eq!(reported, visibility);
+    }
     screen.rt.request_close();
     assert!(matches!(
         screen.next(),
@@ -380,6 +393,29 @@ fn the_adult_chooses_another_host_and_the_choice_survives_a_restart() {
         assert_eq!(dial.host, someone().key());
         assert_eq!(dial.place, Place::Other("100.64.0.9".to_owned()));
     }
+}
+
+#[test]
+fn unreadable_settings_keep_the_game_on_this_computer_until_an_adult_saves() {
+    let store = Credentials::memory();
+    store.write_account("mayoli", "desktop", b"?").unwrap();
+    let mut screen = Screen::open(&store, adult);
+    screen.next();
+    assert_eq!(screen.dialled().link, INTEGRATED);
+    screen.frame();
+    assert!(screen.words("warning").contains("illisibles"));
+    screen.click("adult");
+    assert!(screen.until("panel"));
+    assert!(screen.words("message").contains("illisibles"));
+    assert!(Settings::load(&store).is_err());
+    screen.click("save");
+    screen.next();
+    assert!(matches!(
+        screen.next(),
+        Input::Visibility(GameVisibility::Visible)
+    ));
+    assert_eq!(screen.dialled().link, INTEGRATED);
+    assert!(Settings::load(&store).unwrap().is_some());
 }
 
 #[test]

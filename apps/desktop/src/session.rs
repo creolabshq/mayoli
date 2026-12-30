@@ -57,6 +57,10 @@ impl Devices for Computer {
         self.sound.silence();
     }
 
+    fn spoken(&mut self, action_id: ActionId) {
+        self.sound.spoken(action_id);
+    }
+
     fn open_mic(&mut self, action_id: ActionId, listen_id: ListenId) -> bool {
         let allowed = matches!(
             status(Permission::Microphone),
