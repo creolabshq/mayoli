@@ -87,23 +87,6 @@ pub(crate) fn voice_confirmation(proposal: HostProposal) -> HostProposal {
     }
 }
 
-pub(crate) fn decline_new_game(proposal: HostProposal) -> HostProposal {
-    let verdict = match proposal.verdict {
-        Verdict::AcceptPlay => Verdict::DeclinePlay,
-        Verdict::AcceptReplay => Verdict::DeclineReplay,
-        _ => return proposal,
-    };
-    let mut effects = EffectBatch::new();
-    if effects.push(Effect::FinishToRest).is_err() {
-        return proposal;
-    }
-    HostProposal {
-        verdict,
-        effects,
-        ..proposal
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
     Head,

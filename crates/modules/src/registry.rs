@@ -89,7 +89,8 @@ impl Notices {
                 text(&entry.reason)
                     && (entry.target.is_none()
                         || entry.compatible.as_ref().is_none_or(|other| {
-                            notices.block(&other.fingerprint, entry.target).is_none()
+                            other.version > 0
+                                && notices.block(&other.fingerprint, entry.target).is_none()
                         }))
             })
         {
@@ -142,7 +143,7 @@ impl Registry {
         self.notices.block(fingerprint, Some(self.target))
     }
 
-    pub fn apply(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub fn apply(&self, bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() > MAX_NOTICES_BYTES {
             return Err(Error::Resources);
         }
@@ -162,8 +163,7 @@ impl Registry {
         {
             return Err(Error::Notices);
         }
-        self.notices = notices;
-        Ok(())
+        Ok(Self { notices, ..*self })
     }
 }
 

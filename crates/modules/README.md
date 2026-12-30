@@ -80,9 +80,9 @@ Le programme exporte :
 - `memory`, une mémoire d’une page de 64 Kio au plus.
 - `compute`, une fonction qui reçoit neuf `i32` dans cet ordre : tour de dialogue, question, position de la question, nombre de questions, essais utilisés, essais restants, indices utilisés, indices restants et score. Une valeur absente vaut 0. Elle renvoie un `i64`. Ses 32 bits de poids fort donnent l’adresse du texte dans `memory`, les 32 autres sa longueur en octets.
 
-Le texte contient 1 à 1 024 octets UTF-8, sans caractère de contrôle. La cible refuse à l’installation tout import, plus de 16 exports, les fonctions à plusieurs résultats, les nombres à virgule flottante, les constantes étendues, la mémoire 64 bits et les données placées hors de la page. En Rust, compilez pour `wasm32-unknown-unknown` avec `-C link-arg=-zstack-size=8192`, car la pile par défaut dépasse une page.
+Le texte contient 1 à 1 024 octets UTF-8, sans caractère de contrôle et pas seulement des espaces. La cible refuse à l’installation tout import, plus de 16 exports, les fonctions à plusieurs résultats, les nombres à virgule flottante, les constantes étendues, la mémoire 64 bits et les données placées hors de la page. En Rust, compilez pour `wasm32-unknown-unknown` avec `-C link-arg=-zstack-size=8192`, car la pile par défaut dépasse une page.
 
-Chaque appel part d’une mémoire neuve. La cible limite sa durée avec un nombre d’instructions, `Limits::fuel`. Après un dépassement ou une erreur, la partie continue et l’IA reçoit la mention « indisponibles ». Écrivez des règles qui restent jouables dans ce cas.
+Chaque appel part d’une mémoire neuve. La cible limite sa durée avec un nombre d’instructions, `Limits::fuel`. Après un dépassement ou une erreur, ou si le texte dépasse la place restante du modèle, la partie continue et l’IA reçoit la mention « indisponibles ». Écrivez des règles qui restent jouables dans ce cas.
 
 ## Rappels et incompatibilités
 
@@ -91,7 +91,7 @@ Mayoli signe une liste unique et cumulative. Les cibles la vérifient hors ligne
 | Situation | Effet sur la cible |
 | --- | --- |
 | Rappel pour un danger confirmé | Arrête la partie, coupe le micro et bloque ce fichier exact pour toujours |
-| Incompatibilité connue | Laisse finir la partie, puis bloque ce fichier sur la cible citée. Un dialogue commence au geste de réveil, un quiz à la réponse « oui » |
+| Incompatibilité connue | Laisse finir la partie, puis bloque ce fichier sur la cible citée. Un dialogue commence au geste de réveil, un quiz à la réponse « oui ». Le quiz annonce son score sans rouvrir le micro pour une revanche |
 | Simple retrait du catalogue | Aucun. N’ajoutez rien à la liste |
 
 Le fichier bloqué reste en place. Les autres versions restent utilisables, même plus anciennes que la version bloquée.
@@ -127,7 +127,14 @@ Le stockage fournit au `Slot` un fichier complet immuable ou un tampon dont il c
 
 Créez un `Registry` avec la clé publique de Mayoli intégrée au logiciel et la cible, puis donnez-lui la dernière liste enregistrée avec `Registry::apply`. Si cette liste est illisible, ne lancez aucun jeu. Passez une copie de ce registre à chaque slot. Après un redémarrage, `Slot::restore` recharge le fichier actif sans nouvel accord. Un fichier bloqué revient dans le slot mais ne se lance pas.
 
-À la réception d’une liste, donnez-la au même registre avec `Registry::apply`, puis passez-le à `Slot::enforce` sur chaque slot et exécutez les actions renvoyées. Les slots créés plus tard reçoivent aussi ce registre. Si un arrêt précédent a échoué, terminez-le avec `Slot::stop`. Enregistrez les octets signés par remplacement atomique et vérifiez que le micro est coupé (`Slot::snapshot`), puis confirmez `Registry::revision` à l’expéditeur. `Error::Version` signale une liste déjà connue ou plus ancienne. `Slot::block` donne l’explication à afficher et la version compatible éventuelle.
+À la réception d’une liste, suivez cet ordre :
+
+1. `Registry::apply` vérifie la liste et renvoie le registre suivant, sans modifier l’actuel. `Error::Version` signale une liste déjà connue ou plus ancienne.
+2. Enregistrez les octets signés par remplacement atomique.
+3. Passez le registre suivant à `Slot::enforce` sur chaque slot, même si l’enregistrement a échoué. Il exécute l’arrêt nécessaire comme `stop`.
+4. Si tout a réussi, gardez le registre suivant pour les prochains slots et confirmez sa `revision` à l’expéditeur. Sinon, gardez l’actuel, ne créez aucun slot et recommencez avec les mêmes octets.
+
+`Slot::block` donne l’explication à afficher et la version compatible éventuelle.
 
 Dès le démarrage, transmettez à `Slot::handle` les événements du cœur, y compris `TimeAdvanced` avant chaque entrée et les événements d’accès. Sur ordinateur, signalez la visibilité réelle de la fenêtre avec `GameVisibility`. Le lancement exige une fenêtre visible et un écran déverrouillé. L’installation et le retrait exigent un appareil de configuration appairé et une nouvelle authentification (`Reauthenticated`).
 
@@ -137,7 +144,7 @@ Quand `handle` ou `answer` renvoie `CloseMic`, terminez ou annulez toute ouvertu
 
 Pendant la fermeture, continuez à transmettre les changements de droits, de liaison et de visibilité. Exécutez immédiatement `StopSending`, `ClearExchange` et `AlertAdult`, même si la fermeture échoue. Après un incident critique, vérifiez les corrections localement avant de signaler `ProtectionRestored`. Un nouvel accord est requis pour la voix.
 
-Exécutez chaque action de `install`, `remove` et `stop` de façon synchrone et renvoyez son résultat réel. Fermer deux fois la même écoute doit être sans effet indésirable. Si un arrêt échoue, rappelez `stop` pour terminer les actions en attente, y compris après un premier lancement sans jeu actif.
+Exécutez chaque action de `install`, `remove`, `enforce` et `stop` de façon synchrone et renvoyez son résultat réel. Fermer deux fois la même écoute doit être sans effet indésirable. Si un arrêt échoue, rappelez `stop` pour terminer les actions en attente, y compris après un premier lancement sans jeu actif.
 
 Le repère « micro coupé » et la première réplique doivent réussir avant la bascule. Un échec de lecture conserve l’ancien fichier et son historique. Un défaut du repère déclenche un incident critique. L’adaptateur gère la persistance sur le support physique.
 

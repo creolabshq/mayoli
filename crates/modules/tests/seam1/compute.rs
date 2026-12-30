@@ -25,12 +25,12 @@ fn a_signed_calculation_supplies_data_without_memory_or_effect() -> Result {
     let request = capture(&mut slot)?;
     let before = slot.snapshot();
     for _ in 0..2 {
-        assert_eq!(slot.compute(&request.context)?, "tour 1");
+        assert_eq!(slot.compute(&request.context)?, "tour 01");
         assert_eq!(slot.snapshot(), before);
     }
     let mut later = request.context;
-    later.dialogue_turn = Some(4);
-    assert_eq!(slot.compute(&later)?, "tour 5");
+    later.dialogue_turn = Some(63);
+    assert_eq!(slot.compute(&later)?, "tour 64");
     slot.install(ADULT, signed(2, 1, 800)?, |_, _| Ok(()))?;
     assert_eq!(slot.compute(&request.context)?, "");
     Ok(())
@@ -98,6 +98,7 @@ fn a_failed_calculation_leaves_the_turn_playable() -> Result {
         ("", "", "(i64.const -1)"),
         ("", "", "(i64.const 0)"),
         ("\\ff", "", "(i64.const 1)"),
+        (" ", "", "(i64.const 1)"),
         ("a\\nb", "", "(i64.const 3)"),
     ] {
         let mut slot = slot()?;

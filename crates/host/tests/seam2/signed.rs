@@ -183,11 +183,11 @@ fn a_signed_calculation_reaches_only_the_judge() -> Result {
     let tour = include_str!("../../../modules/examples/tour.wat");
     let endless = tour.replace("(i32.store8", "(loop (br 0)) (i32.store8");
     let longest = tour.replace(
-        "(i64.const 6)",
+        "(i64.const 7)",
         "(memory.fill (i32.const 0) (i32.const 97) (i32.const 1024)) (i64.const 1024)",
     );
     for (program, bytes, seen) in [
-        (tour, 6, "Données calculées par le jeu : « tour 1 »."),
+        (tour, 7, "Données calculées par le jeu : « tour 01 »."),
         (&longest, 1024, "aaaa »."),
         (&endless, 0, "Données calculées par le jeu : indisponibles."),
     ] {
@@ -240,6 +240,46 @@ fn a_signed_calculation_reaches_only_the_judge() -> Result {
         dispatch(&mut slot, target.result(&frame)?)?;
         assert_eq!(slot.snapshot().dialogue_turn, Some(1));
     }
+    Ok(())
+}
+
+#[test]
+fn a_calculation_too_long_for_the_judge_is_dropped_before_the_turn_fails() -> Result {
+    struct Narrow;
+    impl mayoli_host::Judge for Narrow {
+        fn choose(
+            &mut self,
+            instructions: &str,
+            _: &str,
+            _: u8,
+            _: &Cancel,
+        ) -> std::result::Result<u8, Error> {
+            if instructions.contains("aaaa") {
+                return Err(Error::InvalidInput);
+            }
+            assert!(instructions.contains("Données calculées par le jeu : indisponibles."));
+            Ok(1)
+        }
+    }
+    let source = Package::verify(std::fs::read("../modules/tests/echo/b.mayoli")?)?;
+    let manifest = serde_json::from_slice(source.manifest_json())?;
+    let tour = include_str!("../../../modules/examples/tour.wat");
+    let mut slot = echo_slot()?;
+    slot.install(ADULT, computing(&manifest, tour)?, |_, _| Ok(()))?;
+    dispatch(&mut slot, Event::WakeGesture)?;
+    let request = capture(&mut slot)?;
+    let module = Module::from_package(
+        slot.active().ok_or(Error::InvalidInput)?,
+        request.context,
+        &"a".repeat(1024),
+    )?;
+    let proposal = Host::new(NoSpeech, Narrow).start()?.turn(
+        request,
+        &module,
+        Input::text(&mut "chien".to_owned()),
+        &Cancel::default(),
+    )?;
+    assert_eq!(proposal.verdict, Verdict::Dialogue(Answer::Word(1)));
     Ok(())
 }
 

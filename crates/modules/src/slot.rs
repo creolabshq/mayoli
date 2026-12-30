@@ -3,7 +3,7 @@ use mayoli_core::{
     Access, Action, ActionFailure, Core, CoreSnapshot, DialogueStep, DrawStrategy, Event,
     FixedList, ListenId, ListeningIndicator, MAX_STEP_ACTIONS, MicState, PhaseKind, QuizConfig,
     Reauthenticated, ReplyId, RequestAttempt, StartError, StepOutput, TargetCapabilities,
-    TurnContext, Verdict, VoiceLink,
+    TurnContext, TurnStageKind, Verdict, VoiceLink,
 };
 
 use crate::{Answer, Block, Error, Game, Package, Registry, quiz};
@@ -100,17 +100,29 @@ impl<'a> Slot<'a> {
         self.registry.block(&self.active()?.fingerprint())
     }
 
-    pub fn enforce(&mut self, registry: &Registry) -> Option<StepOutput> {
+    pub fn enforce(
+        &mut self,
+        registry: &Registry,
+        perform: impl FnMut(&Package<'_>, Action) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if registry.revision() > self.registry.revision() {
             self.registry = registry.clone();
         }
-        if !matches!(self.block(), Some(Block::Recalled { .. })) {
-            return Some(StepOutput {
-                actions: Actions::new(),
-                notice: None,
-            });
+        if matches!(self.pending, Some(Pending::Stopping { .. }))
+            || matches!(self.block(), Some(Block::Recalled { .. }))
+            || self
+                .blocked_offer()
+                .is_some_and(|stage| stage != TurnStageKind::Speaking)
+        {
+            return self.stop(perform);
         }
-        self.step(|core| core.handle(Event::StopGesture))
+        Ok(())
+    }
+
+    fn blocked_offer(&self) -> Option<TurnStageKind> {
+        let CoreSnapshot { phase, stage, .. } = self.core.snapshot();
+        (self.block().is_some() && matches!(phase, PhaseKind::OfferPlay | PhaseKind::OfferReplay))
+            .then_some(stage)
     }
 
     pub fn active(&self) -> Option<&Package<'a>> {
@@ -330,6 +342,9 @@ impl<'a> Slot<'a> {
     fn step(&mut self, advance: impl FnOnce(&mut Core) -> StepOutput) -> Option<StepOutput> {
         let indicator = self.core.snapshot().indicator;
         let mut output = advance(&mut self.core);
+        if self.blocked_offer() == Some(TurnStageKind::ArmingListening) {
+            output = self.core.handle(Event::StopGesture);
+        }
         if let Some(Action::CloseMic {
             listen_id: Some(id),
         }) = output.actions.get(0)
@@ -400,8 +415,7 @@ impl<'a> Slot<'a> {
             _ if self.active_core().is_none() => return None,
             _ => {}
         }
-        let blocked = self.block().is_some();
-        if blocked
+        if self.block().is_some()
             && matches!(event, Event::Ready | Event::WakeGesture)
             && matches!(
                 self.core.snapshot().phase,
@@ -410,12 +424,6 @@ impl<'a> Slot<'a> {
         {
             return None;
         }
-        let event = match event {
-            Event::HostProposal(proposal) if blocked => {
-                Event::HostProposal(quiz::decline_new_game(proposal))
-            }
-            _ => event,
-        };
         let game = &self.active.as_ref()?.manifest().game;
         let event = match (game, event) {
             (Game::Dialogue { turns, .. }, Event::WakeGesture) => {
