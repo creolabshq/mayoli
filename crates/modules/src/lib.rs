@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub mod instructions;
 mod manifest;
 mod package;
 pub mod quiz;

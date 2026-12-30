@@ -4,7 +4,9 @@ use mayoli_core::{
     QUESTION_HORSE, QuizConfig, SpokenPrompt, Verdict, WAKE_INVITATION, confirm_correct,
     reply_text,
 };
-use mayoli_modules::{Error, Game, Gesture, Limits, Package, Slot, pack};
+use mayoli_modules::{
+    Error, Game, Gesture, Limits, Package, Slot, instructions::Instructions, pack,
+};
 use serde_json::Value;
 use std::fs;
 
@@ -13,10 +15,14 @@ use super::{
     support::{ADULT, capture, connected_slot, dispatch},
 };
 
+fn quiz_source() -> std::result::Result<Value, Box<dyn std::error::Error>> {
+    let quiz = Package::verify(fs::read("../../modules/bebes-animaux/quiz.mayoli")?)?;
+    Ok(serde_json::from_slice(quiz.manifest_json())?)
+}
+
 #[test]
 fn quiz_accepts_any_catalog_order_but_requires_each_id_once() -> Result {
-    let quiz = Package::verify(fs::read("../../modules/bebes-animaux/quiz.mayoli")?)?;
-    let mut input: Value = serde_json::from_slice(quiz.manifest_json())?;
+    let mut input = quiz_source()?;
     let animals = &mut input["game"]["quiz"]["animals"];
     animals.as_array_mut().ok_or(Error::Manifest)?.reverse();
     let key = SigningKey::from_bytes(&[1; 32]);
@@ -27,6 +33,64 @@ fn quiz_accepts_any_catalog_order_but_requires_each_id_once() -> Result {
     assert_eq!(sign(&input), Err(Error::Manifest));
     input["game"]["quiz"]["animals"][0]["id"] = Value::from(u16::MAX);
     assert_eq!(sign(&input), Err(Error::Manifest));
+    Ok(())
+}
+
+#[test]
+fn quiz_counts_substitutions_and_synonyms_in_the_turn_budget() -> Result {
+    let mut input = quiz_source()?;
+    let animal = &mut input["game"]["quiz"]["animals"][0];
+    animal["answer"] = Value::from("a".repeat(1400));
+    animal["synonyms"] = serde_json::json!(["é".repeat(2000)]);
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let json = input.to_string();
+    assert!(json.len() < mayoli_modules::MAX_MANIFEST_BYTES);
+    assert_eq!(
+        pack(&key, &json, |_| Ok(vec![1])).err(),
+        Some(Error::Resources)
+    );
+    Ok(())
+}
+
+#[test]
+fn remapping_an_animal_excludes_its_answer_and_synonyms_from_wrong_examples() -> Result {
+    let mut input = quiz_source()?;
+    let cat = input["game"]["quiz"]["animals"]
+        .as_array_mut()
+        .ok_or(Error::Manifest)?
+        .iter_mut()
+        .find(|entry| entry["id"] == QUESTION_CAT.raw())
+        .ok_or(Error::Manifest)?;
+    *cat = serde_json::json!({
+        "id": QUESTION_CAT.raw(),
+        "name": "chien",
+        "answer": "chiot",
+        "synonyms": ["un Veau", "chaton", "château"],
+    });
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let package = Package::verify(pack(&key, &input.to_string(), |_| Ok(vec![1]))?)?;
+    let Game::Quiz { animals, .. } = &package.manifest().game else {
+        return Err(Error::Manifest.into());
+    };
+    let remapped = animals
+        .iter()
+        .find(|entry| entry.id == QUESTION_CAT.raw())
+        .ok_or(Error::Manifest)?;
+    let text = Instructions::<String>::signed_question(remapped, &package.manifest().rules, false)?;
+    assert!(!text.confirm);
+    assert!(
+        text.rules
+            .contains("Synonymes acceptés (A) : un Veau, chaton, château")
+    );
+    let wrong = text
+        .rules
+        .lines()
+        .find(|line| line.starts_with("B ="))
+        .ok_or(Error::Manifest)?;
+    for accepted in ["chiot", "veau", "chaton", "château"] {
+        assert!(!wrong.contains(accepted));
+        assert!(!text.rules.contains(&format!("non, un {accepted} » vaut B")));
+    }
     Ok(())
 }
 

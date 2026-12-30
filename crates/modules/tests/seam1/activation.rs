@@ -50,6 +50,40 @@ fn incompatible_or_incomplete_transfer_keeps_the_active_game() -> Result {
 }
 
 #[test]
+fn a_later_oversized_prompt_cannot_replace_a_playing_game() -> Result {
+    let mut slot = slot()?;
+    slot.install(ADULT, signed(1, 1, 800)?, |_, _| Ok(()))?;
+    let listen_id = listen(&mut slot)?;
+    let mut input = manifest();
+    input["version"] = json!(2);
+    input["rules"] = json!("é".repeat(4000));
+    input["replies"]
+        .as_array_mut()
+        .ok_or(Error::Manifest)?
+        .push(json!({"id": 31, "text": "a".repeat(6990)}));
+    input["game"]["dialogue"]["turns"] = json!([
+        {"prompt": 30, "next": [1]},
+        {"prompt": 30, "next": [null]}
+    ]);
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let mut bytes = pack(&key, &input.to_string(), |_| Ok(vec![1]))?;
+    let (signature, payload) = bytes.split_at_mut(64);
+    let field = br#""prompt":30"#;
+    let pos = payload
+        .windows(field.len())
+        .rposition(|v| v == field)
+        .ok_or(Error::Manifest)?;
+    payload[pos + field.len() - 1] = b'1';
+    signature.copy_from_slice(&key.sign(payload).to_bytes());
+    assert_eq!(
+        slot.install(ADULT, bytes, |_, _| Err(Error::Launch)),
+        Err(Error::Resources)
+    );
+    assert_eq!(slot.snapshot().active_listen_id, Some(listen_id));
+    Ok(())
+}
+
+#[test]
 fn failed_shutdown_must_finish_before_switching() -> Result {
     let a = signed(1, 1, 800)?;
     let b = signed(2, 1, 800)?;

@@ -2,7 +2,7 @@ use alloc::{string::String, vec::Vec};
 use mayoli_core::{QuizConfig, ReplyId};
 use serde::Deserialize;
 
-use crate::{Error, quiz};
+use crate::{Error, instructions::Instructions, quiz};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,13 +133,23 @@ impl Manifest {
         match &manifest.game {
             Game::Quiz { animals, .. } => {
                 quiz::check_animals(animals)?;
+                Instructions::check(Instructions::offer(Some(&manifest.rules)))?;
+                for animal in animals {
+                    for confirming in [false, true] {
+                        Instructions::check(Instructions::signed_question(
+                            animal,
+                            &manifest.rules,
+                            confirming,
+                        ))?;
+                    }
+                }
                 for id in quiz::replies() {
-                    manifest.require_reply(id.raw())?;
+                    manifest.reply_text(id.raw())?;
                 }
             }
             Game::Dialogue { words, turns } => {
                 for id in quiz::DIALOGUE_REPLIES {
-                    manifest.require_reply(id.raw())?;
+                    manifest.reply_text(id.raw())?;
                 }
                 if !(1..=16).contains(&words.len()) || !(1..=64).contains(&turns.len()) {
                     return Err(Error::Resources);
@@ -153,7 +163,8 @@ impl Manifest {
                     if quiz::DIALOGUE_REPLIES.contains(&ReplyId(turn.prompt)) {
                         return Err(Error::Reply(turn.prompt));
                     }
-                    manifest.require_reply(turn.prompt)?;
+                    let prompt = manifest.reply_text(turn.prompt)?;
+                    Instructions::check(Instructions::dialogue(&manifest.rules, prompt, words))?;
                     if turn.next.len() != words.len()
                         || turn
                             .next
@@ -169,11 +180,11 @@ impl Manifest {
         Ok(manifest)
     }
 
-    fn require_reply(&self, id: u16) -> Result<(), Error> {
-        if self.replies.iter().any(|reply| reply.id == id) {
-            Ok(())
-        } else {
-            Err(Error::Reply(id))
-        }
+    pub fn reply_text(&self, id: u16) -> Result<&str, Error> {
+        self.replies
+            .iter()
+            .find(|reply| reply.id == id)
+            .map(|reply| reply.text.as_str())
+            .ok_or(Error::Reply(id))
     }
 }
