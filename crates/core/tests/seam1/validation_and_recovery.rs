@@ -306,6 +306,7 @@ fn two_rejections_cut_mic_clear_exchange_speak_failure_and_wait_without_penalty(
     target.step(Event::SpeechCaptured { listen_id });
 
     let first_fail = target.dispatch(Event::HostMalformed {
+        source: crate::LAN,
         listen_id,
         attempt: RequestAttempt::Initial,
     });

@@ -195,10 +195,7 @@ fn pause_preserves_question_attempts_hints_and_score_across_voice_and_gesture_re
             },
         ],
     );
-    let pause_listen_2 = target.active_listen_id();
-    target.step(Event::PauseListenElapsed {
-        listen_id: pause_listen_2,
-    });
+    target.step(Event::TimeAdvanced { now_ms: 30_000 });
 
     assert_eq!(target.snapshot().phase, PhaseKind::Paused);
     assert_eq!(target.snapshot().stage, TurnStageKind::PausedMicOff);
@@ -300,10 +297,7 @@ fn stop_returns_to_rest_without_recap_during_question_and_during_pause() {
             },
         ],
     );
-    let pause_listen = target.active_listen_id();
-    target.step(Event::PauseListenElapsed {
-        listen_id: pause_listen,
-    });
+    target.step(Event::TimeAdvanced { now_ms: 30_000 });
 
     target.step(Event::StopGesture);
     assert_eq!(target.snapshot().phase, PhaseKind::Resting);
@@ -516,4 +510,98 @@ fn repeat_in_offer_replay_repeats_score_without_starting_new_round() {
         .filter(|prompt| **prompt == SpokenPrompt::ScoreAndOfferReplay { score: 1, total: 1 })
         .count();
     assert_eq!(count_after, 2);
+}
+
+#[test]
+fn command_listening_expires_at_thirty_seconds_for_both_kinds_of_pause() {
+    for voluntary in [true, false] {
+        let mut target = SimulatedTarget::v1_robot();
+        target.boot_and_start_quiz();
+        target.step(Event::TimeAdvanced { now_ms: 42_500 });
+        if voluntary {
+            target.submit_turn(
+                Verdict::Command(Command::Pause),
+                &[
+                    Effect::EnterPause,
+                    Effect::Speak {
+                        reply: PAUSED_PROMPT,
+                    },
+                ],
+            );
+        } else {
+            for _ in 0..2 {
+                target.step(Event::SilenceTimeout {
+                    listen_id: target.active_listen_id(),
+                });
+                target.settle_adapter();
+            }
+        }
+        let listen_id = target.active_listen_id();
+        let requests = target.host_requests.len();
+        target.step(Event::TimeAdvanced { now_ms: 71_500 });
+        assert_eq!(
+            target.snapshot().indicator,
+            ListeningIndicator::PausedListening
+        );
+        assert_eq!(target.snapshot().mic, MicState::Open);
+        assert_eq!(target.host_requests.len(), requests);
+
+        let out = target.dispatch(Event::TimeAdvanced { now_ms: 72_500 });
+        assert!(out.actions.contains(&mayoli_core::Action::CloseMic {
+            listen_id: Some(listen_id)
+        }));
+        target.settle_adapter();
+        assert_eq!(target.snapshot().stage, TurnStageKind::PausedMicOff);
+        assert_eq!(target.snapshot().active_listen_id, None);
+        assert_eq!(target.snapshot().score, 0);
+        target.step(Event::WakeGesture);
+        target.settle_adapter();
+        assert_eq!(target.snapshot().current_question, Some(QUESTION_CAT));
+        assert_eq!(target.snapshot().mic, MicState::Open);
+    }
+}
+
+#[test]
+fn a_pending_pause_command_cannot_extend_the_deadline_or_restart_listening() {
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+    target.submit_turn(
+        Verdict::Command(Command::Pause),
+        &[
+            Effect::EnterPause,
+            Effect::Speak {
+                reply: PAUSED_PROMPT,
+            },
+        ],
+    );
+    let listen_id = target.active_listen_id();
+    target.step(Event::TimeAdvanced { now_ms: 29_999 });
+    let requests = target.host_requests.len();
+    let capture = target.dispatch(Event::SpeechCaptured { listen_id });
+    assert!(
+        capture
+            .actions
+            .contains(&mayoli_core::Action::RequestPauseCommand {
+                destination: crate::LAN,
+                listen_id,
+                attempt: RequestAttempt::Initial,
+            })
+    );
+    target.settle_adapter();
+    assert_eq!(target.host_requests.len(), requests);
+    let expired = target.dispatch(Event::TimeAdvanced { now_ms: 30_000 });
+    assert!(expired.actions.contains(&mayoli_core::Action::StopSending));
+    let late = target.dispatch(Event::HostProposal(proposal(
+        listen_id,
+        RequestAttempt::Initial,
+        Verdict::Command(Command::Resume),
+        &[Effect::ResumeFromPause],
+    )));
+    assert_eq!(
+        late.notice,
+        Some(StepNotice::IgnoredStaleListenId(listen_id))
+    );
+    assert_eq!(target.snapshot().stage, TurnStageKind::PausedMicOff);
+    assert_eq!(target.snapshot().mic, MicState::Off);
+    assert_eq!(target.cleared_exchanges.last(), Some(&Some(listen_id)));
 }

@@ -293,6 +293,7 @@ fn k151_and_desktop_produce_identical_snapshots_and_actions_before_adaptation() 
     );
 
     for target in [&mut robot, &mut desktop] {
+        target.trace.clear();
         target.boot_and_start_quiz();
         let q0 = target.snapshot().current_question.expect("q0");
         target.submit_turn(
