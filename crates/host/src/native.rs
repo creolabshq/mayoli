@@ -1,4 +1,4 @@
-use crate::{Cancel, Error, Judge, MAX_TEXT, Transcriber, Transcript};
+use crate::{Cancel, Error, Judge, MAX_TEXT, Text, Transcriber, Transcript};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -130,7 +130,7 @@ impl Transcriber for Whisper {
         };
         let text = std::str::from_utf8(&output).map_err(|_| Error::Engine)?;
         Ok(Transcript {
-            words: Zeroizing::new(text.trim().to_owned()),
+            words: Zeroizing::new(Text::copy(text.trim())?),
             uncertain,
         })
     }

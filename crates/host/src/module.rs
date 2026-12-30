@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::{Cancel, Error, Judge};
+use crate::{Cancel, Error, Judge, Text};
 use mayoli_core::{
     ASK_BABY_NAME, ASK_REPEAT_UNCLEAR, ASK_WHICH_NAME, BatchRejection, Command, Effect,
     EffectBatch, OFFER_SKIP, PAUSED_PROMPT, PhaseKind, QUESTION_CAT, QUESTION_COW, QUESTION_DOG,
@@ -113,7 +113,12 @@ impl Module {
             PhaseKind::InQuestion => return Self::question(context),
             _ => return Err(Error::InvalidInput),
         };
-        let mut module = Self::new("A = oui, jouer ou encore\nB = non, refuser\nC = répéter la question\nD = arrêt\nE = doute ou autre".into(), "jeu. On joue ?".into());
+        let mut module = Self::new(
+            Text::copy(
+                "A = oui, jouer ou encore\nB = non, refuser\nC = répéter la question\nD = arrêt\nE = doute ou autre",
+            )?,
+            Text::copy("jeu. On joue ?")?,
+        );
         module.add('A', yes, &[start])?;
         module.add('B', no, &[FinishToRest])?;
         module.add('C', Verdict::Command(Command::Repeat), &[RepeatPrompt])?;
@@ -123,8 +128,8 @@ impl Module {
 
     pub(crate) fn pause() -> Result<Self, Error> {
         let mut module = Self::new(
-            include_str!("pause.txt").trim_end().to_owned(),
-            "jeu en pause".into(),
+            Text::copy(include_str!("pause.txt").trim_end())?,
+            Text::copy("jeu en pause")?,
         );
         module.add(
             'A',
@@ -169,7 +174,9 @@ impl Module {
                 "un...",
             )
         };
-        let mut rules = format!(
+        let mut rules = Text::default();
+        write!(
+            rules,
             include_str!("quiz.txt"),
             animal = animal,
             answer = answer,
@@ -178,23 +185,26 @@ impl Module {
             wrong = wrong,
             clarification = clarification,
             unclear = unclear
-        );
+        )
+        .map_err(|_| Error::OutOfMemory)?;
         if id == QUESTION_CAT {
             let confirmation = if context.awaiting_confirmation {
                 "oui"
             } else {
                 "non"
             };
-            writeln!(rules, "Confirmation demandée : {confirmation}. Si oui, château est un mauvais nom confirmé (B).").map_err(|_| Error::InvalidInput)?;
+            writeln!(rules, "Confirmation demandée : {confirmation}. Si oui, château est un mauvais nom confirmé (B).").map_err(|_| Error::OutOfMemory)?;
         }
-        if !entry.synonyms.is_empty() {
-            rules.push_str("Synonymes acceptés (A) : ");
-            rules.push_str(&entry.synonyms.join(", "));
+        if let Some((first, rest)) = entry.synonyms.split_first() {
+            write!(rules, "Synonymes acceptés (A) : {first}").map_err(|_| Error::OutOfMemory)?;
+            for synonym in rest {
+                write!(rules, ", {synonym}").map_err(|_| Error::OutOfMemory)?;
+            }
         }
-        let mut module = Self::new(
-            rules.trim_end().to_owned(),
-            format!("quiz sur le bébé du {animal}"),
-        );
+        let mut data = Text::default();
+        write!(data, "quiz sur le bébé du {animal}").map_err(|_| Error::OutOfMemory)?;
+        rules.0.truncate(rules.0.trim_end().len());
+        let mut module = Self::new(rules.0, data.0);
         let attempt = ConsumeAttempt { count: 1 };
         let hint = ConsumeHint { count: 1 };
         let speak_hint = Speak {

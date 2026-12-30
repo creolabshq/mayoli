@@ -8,7 +8,7 @@ pub use module::Module;
 use mayoli_core::{
     Action, BatchRejection, Command, EffectBatch, HostProposal, HostTurnRequest, PhaseKind, Verdict,
 };
-use std::fmt;
+use std::fmt::{self, Write};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -44,6 +44,25 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[derive(Default)]
+struct Text(String);
+
+impl Write for Text {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.try_reserve(text.len()).map_err(|_| fmt::Error)?;
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+
+impl Text {
+    fn copy(value: &str) -> Result<String, Error> {
+        let mut text = Self::default();
+        text.write_str(value).map_err(|_| Error::OutOfMemory)?;
+        Ok(text.0)
+    }
+}
 
 pub struct Model {
     pub size: u64,

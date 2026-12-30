@@ -305,6 +305,11 @@ pub enum Event {
         listen_id: ListenId,
         attempt: RequestAttempt,
     },
+    HostOutOfMemory {
+        source: VoiceLink,
+        listen_id: ListenId,
+        attempt: RequestAttempt,
+    },
     HostTimeout {
         listen_id: ListenId,
         attempt: RequestAttempt,

@@ -1,13 +1,16 @@
 mod wire;
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use mayoli_core::{Action, Event, HostProposal, Route, VoiceLink};
+use mayoli_core::{
+    Action, Core, Event, HostProposal, ListenId, Route, StepOutput, TurnStageKind, VoiceLink,
+};
 use snow::{Builder, HandshakeState, TransportState};
 pub use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::{Error, Input, MAX_SAMPLES};
+use crate::{Cancel, Error, Input, MAX_SAMPLES};
 
 const BLOCK: usize = 320;
 const TAG: usize = 16;
@@ -27,6 +30,77 @@ pub struct TargetLink {
 
 pub struct AwaitTarget(HandshakeState, VoiceLink);
 pub struct AwaitHost(TargetLink);
+
+pub struct Recording {
+    destination: VoiceLink,
+    listen_id: ListenId,
+    samples: Mutex<Zeroizing<Vec<i16>>>,
+    clipped: bool,
+    cancel: Cancel,
+}
+
+impl Recording {
+    pub fn new(
+        core: &Core,
+        listen_id: ListenId,
+        samples: Zeroizing<Vec<i16>>,
+        clipped: bool,
+    ) -> Result<Self, Error> {
+        let state = core.snapshot();
+        let destination = state
+            .connected
+            .filter(|link| core.access().allows(*link))
+            .ok_or(Error::InvalidInput)?;
+        if state.stage != TurnStageKind::AwaitingHost
+            || state.active_listen_id != Some(listen_id)
+            || !(1..=MAX_SAMPLES).contains(&samples.len())
+        {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self {
+            destination,
+            listen_id,
+            samples: Mutex::new(samples),
+            clipped,
+            cancel: Cancel::default(),
+        })
+    }
+
+    pub fn handle(&self, step: &StepOutput) {
+        if step.actions.iter().any(|action| match action {
+            Action::StopSending => true,
+            Action::ClearExchange { listen_id } => listen_id.is_none_or(|id| id == self.listen_id),
+            _ => false,
+        }) {
+            self.cancel.interrupt();
+            self.samples
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .zeroize();
+        }
+    }
+
+    fn samples(&self) -> Result<MutexGuard<'_, Zeroizing<Vec<i16>>>, Error> {
+        let samples = self.samples.lock().map_err(|_| Error::Engine)?;
+        self.cancel.check()?;
+        Ok(samples)
+    }
+
+    fn write(&self, stream: &mut impl Write, mut frame: &[u8]) -> Result<(), Error> {
+        self.cancel.check()?;
+        while !frame.is_empty() {
+            let written = stream.write(frame);
+            self.cancel.check()?;
+            match written {
+                Ok(0) => return Err(Error::Link),
+                Ok(n) => frame = frame.get(n..).ok_or(Error::Link)?,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Error::Link),
+            }
+        }
+        Ok(())
+    }
+}
 
 pub struct Capture {
     pub action: Action,
@@ -149,6 +223,10 @@ impl HostLink {
 }
 
 impl TargetLink {
+    pub fn voice_link(&self) -> VoiceLink {
+        self.link
+    }
+
     pub fn accept(
         local: &StaticSecret,
         host: &PublicKey,
@@ -171,33 +249,29 @@ impl TargetLink {
     pub fn send(
         &mut self,
         action: Action,
-        pcm: &[i16],
-        clipped: bool,
+        recording: &Recording,
         mut stream: impl Write,
     ) -> Result<(), Error> {
-        if !(1..=MAX_SAMPLES).contains(&pcm.len()) {
-            return Err(Error::InvalidInput);
-        }
+        let count = recording.samples()?.len();
         let mut header = Zeroizing::new([0; HEADER]);
-        wire::write_request(&mut header, self.link, action, pcm.len() as u32, clipped)?;
+        wire::write_request(&mut header, self.link, action, recording, count as u32)?;
         let mut encrypted = [0; BLOCK * 2 + TAG];
         let len = self
             .transport
             .write_message(header.as_ref(), &mut encrypted)?;
-        stream
-            .write_all(&encrypted[..len])
-            .map_err(|_| Error::Link)?;
-        let mut bytes = Zeroizing::new([0; BLOCK * 2]);
-        for chunk in pcm.chunks(BLOCK) {
-            for (dst, sample) in bytes.chunks_exact_mut(2).zip(chunk) {
-                dst.copy_from_slice(&sample.to_le_bytes());
-            }
-            let len = self
-                .transport
-                .write_message(&bytes[..chunk.len() * 2], &mut encrypted)?;
-            stream
-                .write_all(&encrypted[..len])
-                .map_err(|_| Error::Link)?;
+        recording.write(&mut stream, &encrypted[..len])?;
+        for offset in (0..count).step_by(BLOCK) {
+            let len = {
+                let pcm = recording.samples()?;
+                let chunk = &pcm[offset..(offset + BLOCK).min(count)];
+                let mut bytes = Zeroizing::new([0; BLOCK * 2]);
+                for (dst, sample) in bytes.chunks_exact_mut(2).zip(chunk) {
+                    dst.copy_from_slice(&sample.to_le_bytes());
+                }
+                self.transport
+                    .write_message(&bytes[..chunk.len() * 2], &mut encrypted)?
+            };
+            recording.write(&mut stream, &encrypted[..len])?;
         }
         Ok(())
     }

@@ -22,6 +22,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo check -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf
 cargo clippy -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf -- -D warnings
 cargo test --workspace
+cargo +1.85.0 check --locked -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf
+cargo +1.85.0 test --locked --workspace
 ```
 
 Aliases in `.cargo/config.toml`: `cargo lint`, `cargo check-nostd`, `cargo lint-nostd`.
@@ -32,6 +34,7 @@ Aliases in `.cargo/config.toml`: `cargo lint`, `cargo check-nostd`, `cargo lint-
 
 ```bash
 sh crates/host/tests/seam2/fixtures.sh
+cargo +1.85.0 check --locked -p mayoli-host --features native --all-targets
 cargo clippy -p mayoli-host --all-targets --features native -- -D warnings
 cargo test -p mayoli-host --features native --test seam2 -- --nocapture --test-threads=1
 ```
@@ -43,7 +46,7 @@ cargo test -p mayoli-host --features native --test seam2 -- --nocapture --test-t
 - **Adapter feedback invariant:** adapters report real `ActionCompleted` or `ActionFailed` for every `ActionId`. The core waits for speech and the pending mic-off indicator to complete before requesting the fixed listening indicator. The microphone opens only after that indicator succeeds.
 - **Time and visibility.** Send `TimeAdvanced` with monotonic milliseconds since boot before each input and 30 seconds after entering pause, even during silence. `Ready` covers the local target. Send `HostReady` for each confirmed presence on the chosen authenticated link. Report a missed presence check with `LinkLost` and `PresenceExpired`. Only the game window drives `GameVisibility`. Desktop targets ignore wake gestures until the adapter reports `Visible` with the window visible and screen unlocked. Send this report before `Ready` on desktop. Closing the game clears host presence and preserves route grants. Confirm presence again with `HostReady` before the next game.
 - **Access.** A new core has no grants. Adapters authenticate devices, verify one-time codes and mutual host confirmation, and supply local gestures and system reauthentication. Adapters allocate a stable local `DeviceId` per authenticated device and strictly increasing `CodeId` values for pairing and host invitations across the core's lifetime. Never pass a secret or trust an ID from a network payload. The core rejects reused code IDs, zero and `u32::MAX`. It accepts one pending code for two minutes and up to four configuration devices. Bind each voice grant to the selected host, route and `Access::revision()` shown at approval.
-- **Voice.** Bind incoming proposals to their authenticated source and outgoing capture and requests to their exact destination. `RequestPauseCommand` accepts only resume and stop. Immediately cancel queued sends on `StopSending` and erase interrupted exchanges on `ClearExchange`. On `AlertAdult`, keep voice disabled until local verification of all corrections (`ProtectionRestored`) and fresh consent.
+- **Voice.** Use `TargetLink::voice_link()` for authenticated host presence and link loss. Bind each capture to its `ListenId` with `Recording::new` after the core accepts `SpeechCaptured`. Forward each subsequent `StepOutput` to `Recording::handle` before queuing work so `StopSending` and `ClearExchange` interrupt sends and erase audio. Close a blocked stream from the adapter. `RequestPauseCommand` accepts only resume and stop. On `AlertAdult`, keep voice disabled until local verification of all corrections (`ProtectionRestored`) and fresh consent.
 - **Safety & lints:** root `Cargo.toml` enforces `unsafe_code = "forbid"`, `unused_must_use = "deny"`, `let_underscore_must_use = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `dbg_macro = "deny"`, and `overflow-checks = true` in release. Keep `crates/core` strictly `#![forbid(unsafe_code)]`; confine any future OS/FFI `unsafe` to a dedicated platform crate.
 - **Tests** use one integration-test binary per crate. Reuse `crates/core/tests/support` for simulated targets in `seam1` and `seam2`. Test observable behavior through the public interfaces.
 - **Shared dependencies** belong in `[workspace.dependencies]` with `default-features = false` for portable builds. Reuse `snow` (Noise KK), `x25519-dalek`, `sha2` and `zeroize`. Use `opt-level = 3` per crypto crate in development. The optional `native` feature uses `whisper-rs` for Whisper and Silero and `llama-cpp-2` for Luth in separate desktop processes. Keep engine bindings out of the core. Prefer `ed25519-dalek` for signatures, `cpal`/`rubato` for microphone adapters and `anomalyco/rune` pinned to a single matching `rev` across dependencies and `[patch.crates-io]` with the `accessibility` feature enabled.

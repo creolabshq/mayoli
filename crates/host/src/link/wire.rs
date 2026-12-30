@@ -6,9 +6,11 @@ use mayoli_core::{
     RequestAttempt, TargetCapabilities, TurnContext, Verdict, VoiceLink,
 };
 
-use super::{Error, HEADER};
+use super::{Error, HEADER, Recording};
 
 const _: () = assert!(HEADER >= 11 + 3 * mayoli_core::MAX_EFFECTS_PER_BATCH);
+const MALFORMED: u8 = u8::MAX;
+const OUT_OF_MEMORY: u8 = u8::MAX - 1;
 
 const PHASES: &[PhaseKind] = &[
     PhaseKind::OfferPlay,
@@ -99,12 +101,15 @@ pub(super) fn write_request(
     buf: &mut [u8; HEADER],
     link: VoiceLink,
     action: Action,
+    recording: &Recording,
     samples: u32,
-    clipped: bool,
 ) -> Result<(), Error> {
-    write_envelope(buf, link, action)?;
+    let (listen_id, _) = write_envelope(buf, link, action)?;
+    if recording.destination != link || recording.listen_id != listen_id {
+        return Err(Error::InvalidInput);
+    }
     buf[9..13].copy_from_slice(&samples.to_le_bytes());
-    buf[13] = u8::from(clipped);
+    buf[13] = u8::from(recording.clipped);
     let Action::RequestHostTurn(request) = action else {
         buf[14] = tag(PHASES, PhaseKind::Paused)?;
         return Ok(());
@@ -259,7 +264,11 @@ pub(super) fn write_reply(
         Ok(p) if p.source == link && p.listen_id == listen_id && p.attempt == attempt => p,
         Ok(_) => return Err(Error::InvalidInput),
         Err(Error::Malformed) => {
-            buf[9] = u8::MAX;
+            buf[9] = MALFORMED;
+            return Ok(());
+        }
+        Err(Error::OutOfMemory) => {
+            buf[9] = OUT_OF_MEMORY;
             return Ok(());
         }
         Err(e) => return Err(e),
@@ -300,7 +309,14 @@ pub(super) fn write_reply(
 pub(super) fn reply(buf: &[u8; HEADER], source: VoiceLink) -> Result<Event, Error> {
     use Effect::*;
     let (listen_id, attempt) = envelope(buf)?;
-    if buf[9] == u8::MAX {
+    if buf[9] == OUT_OF_MEMORY {
+        return Ok(Event::HostOutOfMemory {
+            source,
+            listen_id,
+            attempt,
+        });
+    }
+    if buf[9] == MALFORMED {
         return Ok(Event::HostMalformed {
             source,
             listen_id,

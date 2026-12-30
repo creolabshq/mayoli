@@ -1,5 +1,6 @@
 use super::*;
 use mayoli_core::{ASK_BABY_NAME, ASK_WHICH_NAME};
+use mayoli_host::link::Recording;
 use mayoli_host::native::{Luth, Whisper};
 use std::cell::Cell;
 use std::path::Path;
@@ -221,9 +222,11 @@ fn same_french_waveforms_with_and_without_silero() {
                     question()
                 };
                 let (mut host_link, mut target_link) = link::connect(request.destination);
+                let recording =
+                    Recording::new(&target.core, request.listen_id, pcm, false).unwrap();
                 let mut relay = Vec::new();
                 target_link
-                    .send(Action::RequestHostTurn(request), &pcm, false, &mut relay)
+                    .send(Action::RequestHostTurn(request), &recording, &mut relay)
                     .unwrap();
                 let mut capture = host_link.receive(relay.as_slice()).unwrap();
                 let Action::RequestHostTurn(turn) = capture.action else {
@@ -249,6 +252,7 @@ fn same_french_waveforms_with_and_without_silero() {
                     baseline.push_back(words);
                 }
                 report.check(&mut target, p, heard.map(|(_, verdict)| verdict), None);
+                recording.handle(&target.trace.last().unwrap().1);
                 if file == "negation" && target.snapshot().score != 0 {
                     failures += 1;
                 }
