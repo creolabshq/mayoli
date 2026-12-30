@@ -20,6 +20,8 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: riscv32imac-unknown-none-elf
+      - name: Install the ALSA headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Test modules without the author CLI
@@ -32,6 +34,22 @@ jobs:
         run: cargo lint-nostd
       - name: Run workspace tests
         run: cargo test --workspace
+  desktop:
+    name: Desktop app on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy desktop app
+        run: cargo clippy --locked -p mayoli-desktop --all-targets -- -D warnings
+      - name: Test desktop app
+        run: cargo test --locked -p mayoli-desktop
   msrv:
     name: MSRV 1.85 no_std check
     runs-on: ubuntu-24.04

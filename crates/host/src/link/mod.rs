@@ -15,8 +15,9 @@ use crate::{Cancel, Error, Input, MAX_SAMPLES};
 const BLOCK: usize = 320;
 const TAG: usize = 16;
 const HEADER: usize = 64;
-const FRAME: usize = HEADER + TAG;
+pub const FRAME: usize = HEADER + TAG;
 type Hello = [u8; 48];
+type Fingerprint = [u8; 32];
 
 pub struct HostLink {
     transport: TransportState,
@@ -26,6 +27,7 @@ pub struct HostLink {
 pub struct TargetLink {
     transport: TransportState,
     link: VoiceLink,
+    game: Option<Fingerprint>,
 }
 
 pub struct AwaitTarget(HandshakeState, VoiceLink);
@@ -220,11 +222,22 @@ impl HostLink {
         self.transport.write_message(header.as_ref(), &mut frame)?;
         Ok(frame)
     }
+
+    pub fn presence(&mut self, game: Result<Fingerprint, Error>) -> Result<[u8; FRAME], Error> {
+        let mut frame = [0; FRAME];
+        self.transport
+            .write_message(&wire::write_presence(game)?, &mut frame)?;
+        Ok(frame)
+    }
 }
 
 impl TargetLink {
     pub fn voice_link(&self) -> VoiceLink {
         self.link
+    }
+
+    pub fn select(&mut self, game: Fingerprint) {
+        self.game = Some(game);
     }
 
     pub fn accept(
@@ -241,6 +254,7 @@ impl TargetLink {
             AwaitHost(TargetLink {
                 transport: state.into_transport_mode()?,
                 link,
+                game: None,
             }),
             answer,
         ))
@@ -279,6 +293,13 @@ impl TargetLink {
     pub fn result(&mut self, frame: &[u8; FRAME]) -> Result<Event, Error> {
         let mut header = Zeroizing::new([0; HEADER]);
         self.transport.read_message(frame, header.as_mut())?;
+        if let Some(presence) = wire::presence(&header)? {
+            return if self.game == Some(presence?) {
+                Ok(Event::HostReady(self.link))
+            } else {
+                Err(Error::Game)
+            };
+        }
         wire::reply(&header, self.link)
     }
 }
