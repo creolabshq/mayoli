@@ -22,7 +22,7 @@ pub const INTEGRATED: VoiceLink = VoiceLink {
     route: Route::Lan,
 };
 const DECISION_LIMIT_MS: u64 = 60_000;
-const LAUNCH_STEP_LIMIT: Duration = Duration::from_secs(20);
+const LAUNCH_STEP_LIMIT_MS: u64 = 20_000;
 
 pub fn remote(route: Route) -> VoiceLink {
     VoiceLink {
@@ -164,12 +164,25 @@ impl<D: Devices> Target<D> {
         open
     }
 
+    fn leave_host(&mut self) {
+        self.devices.leave_host();
+        self.waiting.extend(self.inbox.try_iter());
+        self.waiting
+            .retain(|input| !matches!(input, Input::Host(Event::HostReady(_))));
+        if let Some(link) = self.chosen.as_ref().map(|dial| dial.link) {
+            self.advance(Event::LinkLost {
+                link,
+                cause: LinkFailure::Disconnected,
+            });
+        }
+    }
+
     fn name_game(&mut self) {
         let game = self.slot().active().map(Package::fingerprint);
         if game == self.dialled {
             return;
         }
-        self.devices.leave_host();
+        self.leave_host();
         self.dialled = game;
         self.devices.shelved(&self.shelf, None);
         if let Some((dial, game)) = self.chosen.clone().zip(game) {
@@ -180,13 +193,8 @@ impl<D: Devices> Target<D> {
     fn rehearse(&mut self) {
         let free = self.slot().is_idle();
         let dial = self.chosen.clone().zip(self.dialled).filter(|_| free);
-        if let Some((dial, _)) = &dial {
-            let link = dial.link;
-            self.devices.leave_host();
-            self.advance(Event::LinkLost {
-                link,
-                cause: LinkFailure::Disconnected,
-            });
+        if dial.is_some() {
+            self.leave_host();
         }
         self.devices.rehearse(dial);
     }
@@ -272,8 +280,7 @@ impl<D: Devices> Target<D> {
             Input::HostChosen(dial) => {
                 self.advance(Event::ProtectionRestored);
                 self.access(AccessEvent::RevokeVoiceLocally);
-                self.devices.leave_host();
-                self.waiting.extend(self.inbox.try_iter());
+                self.leave_host();
                 self.waiting
                     .retain(|input| !matches!(input, Input::Authenticated(_) | Input::Host(_)));
                 self.chosen = Some(dial);
@@ -281,6 +288,12 @@ impl<D: Devices> Target<D> {
             }
             Input::Manage(change @ (Change::PlayNext(_) | Change::Configure(..))) => {
                 self.apply(change);
+            }
+            Input::Manage(Change::Install(file)) => {
+                match self.shelf.prepare(file.as_slice()).map(drop) {
+                    Ok(()) => self.changes.push_back(Change::Install(file)),
+                    refused => self.devices.shelved(&self.shelf, Some(refused)),
+                }
             }
             Input::Manage(change) => self.changes.push_back(change),
             Input::Rehearse => self.rehearse(),
@@ -524,12 +537,21 @@ impl<D: Devices> Launch<'_, D> {
             }
             _ => return Ok(()),
         };
-        loop {
+        let deadline = self.devices.now_ms().saturating_add(LAUNCH_STEP_LIMIT_MS);
+        let speaks = matches!(action, Action::Speak { .. });
+        let abandons = |input: &Input| match input {
+            Input::Stop => speaks,
+            Input::Visibility(GameVisibility::Closed) => true,
+            Input::Visibility(visibility) => speaks && *visibility != GameVisibility::Visible,
+            _ => false,
+        };
+        while !self.waiting.iter().any(abandons) {
+            let left = deadline.saturating_sub(self.devices.now_ms());
             let input = self
                 .inbox
-                .recv_timeout(LAUNCH_STEP_LIMIT)
+                .recv_timeout(Duration::from_millis(left))
                 .map_err(|_| Error::Launch)?;
-            let abandoned = match input {
+            match input {
                 Input::Done {
                     action_id: done,
                     failure,
@@ -537,15 +559,9 @@ impl<D: Devices> Launch<'_, D> {
                     self.devices.spoken(action_id);
                     return failure.map_or(Ok(()), |_| Err(Error::Launch));
                 }
-                Input::Stop => true,
-                Input::Visibility(visibility) => visibility != GameVisibility::Visible,
-                _ => false,
-            };
-            self.waiting.push_back(input);
-            if abandoned && matches!(action, Action::Speak { .. }) {
-                self.devices.silence();
-                return Err(Error::Launch);
+                input => self.waiting.push_back(input),
             }
         }
+        Err(Error::Launch)
     }
 }

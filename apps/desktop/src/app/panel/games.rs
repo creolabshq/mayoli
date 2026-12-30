@@ -70,6 +70,10 @@ impl Mayoli {
     }
 
     fn adjust(&mut self, on_robot: bool, id: String, before: Settings, mut settings: Settings) {
+        if self.tuning {
+            return;
+        }
+        self.tuning = true;
         let available = questions_for_difficulty_count(settings.difficulty);
         settings.questions = settings
             .questions
@@ -78,7 +82,14 @@ impl Mayoli {
             settings.points_after_hint = settings.hints;
         }
         if on_robot {
-            self.order(Request::Configure { id, settings }, |_, _| {});
+            self.hush();
+            let request = Request::Configure { id, settings };
+            self.ask_robot(request, Vec::new(), |s, answer| {
+                s.tuning = false;
+                if let Err(setback) = answer {
+                    s.tell(format!("{setback}."));
+                }
+            });
         } else {
             self.send(Input::Manage(Change::Configure(id, settings)));
         }
@@ -92,19 +103,27 @@ impl Mayoli {
         }
     }
 
-    fn examine(&self, path: PathBuf) {
-        let app = self.app.clone();
+    fn examine(&mut self, path: PathBuf) {
+        self.imports += 1;
+        if let Some(panel) = &mut self.panel {
+            panel.games.candidate = None;
+        }
+        let (app, import) = (self.app.clone(), self.imports);
         thread::spawn(move || {
             let package = library::read(&path, MAX_FILE_BYTES)
                 .map_err(|_| Error::Format)
                 .and_then(Package::verify);
-            app.update(move |s, _| match (package, &mut s.panel) {
-                (Ok(package), Some(panel)) => {
-                    panel.message.clear();
-                    panel.games.candidate = Some(Arc::new(package));
+            app.update(move |s, _| {
+                let Some(panel) = s.panel.as_mut().filter(|_| s.imports == import) else {
+                    return;
+                };
+                match package {
+                    Ok(package) => {
+                        panel.message.clear();
+                        panel.games.candidate = Some(Arc::new(package));
+                    }
+                    Err(error) => panel.message = format!("{error}."),
                 }
-                (Err(error), Some(panel)) => panel.message = format!("{error}."),
-                (_, None) => {}
             });
         });
     }

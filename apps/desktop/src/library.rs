@@ -80,6 +80,12 @@ pub fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn is_damaged(error: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidData, UnexpectedEof};
+
+    matches!(error.kind(), InvalidData | UnexpectedEof)
+}
+
 fn hex(fingerprint: &[u8; 32]) -> String {
     fingerprint.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -184,17 +190,27 @@ impl Library {
         Ok(())
     }
 
+    fn index(&self) -> io::Result<Index> {
+        let bytes = read(&self.folder.join(INDEX), MAX_NOTICES_BYTES)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn lost_its_choices(&self) -> bool {
+        self.index().is_err_and(|error| is_damaged(&error))
+    }
+
     pub fn shelf(&self, draw: DrawStrategy) -> Result<Shelf<'static>, Error> {
         let bundled = Package::verify(GAME)?;
         let target = TargetCapabilities::desktop();
         let registry = self.here.clone();
         let mut shelf = Shelf::new(&bundled.manifest().id, target, draw, LIMITS, registry)?;
-        let index = read(&self.folder.join(INDEX), MAX_NOTICES_BYTES)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok());
-        let Some(index) = index else {
-            shelf.restore(GAME)?;
-            return Ok(shelf);
+        let index = match self.index() {
+            Ok(index) => index,
+            Err(error) if error.kind() == io::ErrorKind::NotFound || is_damaged(&error) => {
+                shelf.restore(GAME)?;
+                return Ok(shelf);
+            }
+            Err(_) => return Err(Error::Space),
         };
         for entry in index.games {
             shelf.bind(&entry.id, entry.author)?;

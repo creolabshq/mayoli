@@ -6,13 +6,19 @@ use mayoli_modules::Target;
 use super::Mayoli;
 use crate::line::Attendance;
 use crate::robot::{Contact, Contacted, Remote, Setback, meet};
-use crate::settings::{Address, MAX_PLANNED, Planned, Robot};
+use crate::settings::{Address, MAX_PLANNED, Planned, Robot, Settings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reach {
     Away,
     Stranger,
     Near,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Sending {
+    Recalls,
+    Change(Planned),
 }
 
 #[derive(Default)]
@@ -26,7 +32,7 @@ pub(super) struct Companion {
     pub meeting: bool,
     pub testing: bool,
     pub invitation: Option<Code>,
-    sending: bool,
+    pub sending: Option<Sending>,
     list_refused: bool,
 }
 
@@ -35,6 +41,18 @@ impl Companion {
         self.status
             .as_deref()
             .filter(|_| self.reach == Some(Reach::Near))
+    }
+
+    pub fn holds_back(&self, planned: &Planned) -> Option<&'static str> {
+        planned.file()?;
+        if self.near()?.incident {
+            return Some(
+                "La voix est coupée après un incident. Rétablissez-la dans « Robot » pour installer le jeu.",
+            );
+        }
+        self.list_refused.then_some(
+            "Mayoli n’a pas gardé la liste de rappels. Le jeu attend sa prochaine connexion.",
+        )
     }
 }
 
@@ -45,7 +63,8 @@ impl Mayoli {
             visit,
             ..Companion::default()
         };
-        let Some(robot) = &self.settings.robot else {
+        self.tuning = false;
+        let Some(robot) = self.settings.followed() else {
             return;
         };
         let contact = Contact {
@@ -87,7 +106,7 @@ impl Mayoli {
         let news = status.is_some() && companion.status != status;
         let moved = companion.reach.replace(reach) != Some(reach);
         if reach != Reach::Near {
-            (companion.sending, companion.list_refused) = (false, false);
+            (companion.sending, companion.list_refused) = (None, false);
         }
         if let Some(status) = status {
             let before = companion.status.replace(status);
@@ -100,7 +119,7 @@ impl Mayoli {
         news || moved
     }
 
-    fn ask_robot(
+    pub(super) fn ask_robot(
         &self,
         request: Request,
         file: Vec<u8>,
@@ -137,40 +156,48 @@ impl Mayoli {
         self.ask_robot(Request::Rehearse, Vec::new(), |s, answer| {
             s.companion.testing = false;
             s.tell(match answer {
-                Ok(_) => "L’hôte du robot a compris la phrase d’essai.".to_owned(),
+                Ok(_) => "L’hôte du robot a répondu à la phrase d’essai.".to_owned(),
                 Err(setback) => format!("{setback}."),
             });
         });
     }
 
     fn send_planned(&mut self) {
-        let Some(status) = self.companion.near().filter(|_| !self.companion.sending) else {
+        let Some(status) = self.companion.near() else {
             return;
         };
+        if self.companion.sending.is_some() {
+            return;
+        }
         let library = &self.outside.library;
         if status.notices < library.registry(Target::K151).revision()
             && !self.companion.list_refused
         {
             let list = library.notices().to_vec();
-            self.companion.sending = true;
+            self.companion.sending = Some(Sending::Recalls);
             self.ask_robot(Request::Notices, list, |s, answer| {
-                s.companion.sending = false;
+                s.companion.sending = None;
                 s.companion.list_refused = matches!(answer, Err(Setback::Refused(_)));
                 s.send_planned();
             });
             return;
         }
-        let ready = |planned: &&Planned| {
-            !(planned.ends_a_game() && status.playing
-                || planned.file().is_some() && status.incident)
-        };
-        if let Some(planned) = self.settings.planned.iter().find(ready).cloned() {
+        let playing = status.playing;
+        let ready = |planned: &&Planned| !(planned.ends_a_game() && playing);
+        if let Some(planned) = self
+            .settings
+            .planned
+            .iter()
+            .filter(ready)
+            .find(|planned| self.companion.holds_back(planned).is_none())
+            .cloned()
+        {
             self.carry_out(planned, false);
         }
     }
 
     pub(super) fn carry_out(&mut self, planned: Planned, interrupt: bool) {
-        if self.companion.sending {
+        if self.companion.sending.is_some() || self.companion.holds_back(&planned).is_some() {
             return;
         }
         let library = &self.outside.library;
@@ -178,44 +205,43 @@ impl Mayoli {
             Some(game) => library.find(&game).map(|package| package.bytes().to_vec()),
             None => Some(Vec::new()),
         };
-        self.companion.sending = true;
+        self.companion.sending = Some(Sending::Change(planned.clone()));
         let Some(file) = file else {
             self.tell("Le fichier du jeu prévu a disparu de cet ordinateur.");
-            return self.forget(planned);
+            return self.forget(planned, false);
         };
         self.ask_robot(planned.request(interrupt), file, |s, answer| match answer {
-            Ok(_) => s.forget(planned),
+            Ok(_) => s.forget(planned, true),
             Err(Setback::Refused(refusal)) if refusal != Refusal::Playing => {
                 s.tell(format!("Un changement prévu est refusé. {refusal}."));
-                s.forget(planned);
+                s.forget(planned, false);
             }
-            Err(_) => s.companion.sending = false,
+            Err(_) => s.companion.sending = None,
         });
     }
 
-    fn forget(&mut self, planned: Planned) {
-        self.settings.planned.retain(|other| *other != planned);
-        self.record(
-            move |settings| settings.planned.retain(|other| *other != planned),
-            |s, _| {
-                s.companion.sending = false;
-                s.send_planned();
-            },
-        );
+    fn forget(&mut self, planned: Planned, applied: bool) {
+        let forget = move |settings: &mut Settings| {
+            settings.planned.retain(|other| *other != planned);
+            let this = settings.identity();
+            if let (Planned::Revoke { host, network }, Some(robot)) =
+                (&planned, &mut settings.robot)
+            {
+                robot
+                    .serves
+                    .take_if(|serves| applied && *host == this && serves == network);
+            }
+        };
+        forget(&mut self.settings);
+        self.record(forget, |s, _| {
+            s.companion.sending = None;
+            s.send_planned();
+        });
     }
 
     pub(super) fn cancel(&self, planned: Planned) {
         self.change(
-            move |settings| {
-                settings.planned.retain(|other| *other != planned);
-                let this = settings.identity();
-                if let Planned::Revoke { host, network } = planned
-                    && host == this
-                    && let Some(robot) = &mut settings.robot
-                {
-                    robot.serves.get_or_insert(network);
-                }
-            },
+            move |settings| settings.planned.retain(|other| *other != planned),
             |_| {},
         );
     }
@@ -241,13 +267,6 @@ impl Mayoli {
         }
         self.change(
             move |settings| {
-                let this = settings.identity();
-                if let Planned::Revoke { host, network } = planned
-                    && host == this
-                    && let Some(robot) = &mut settings.robot
-                {
-                    robot.serves.take_if(|serves| *serves == network);
-                }
                 settings
                     .planned
                     .retain(|other| !supersedes(&planned, other));

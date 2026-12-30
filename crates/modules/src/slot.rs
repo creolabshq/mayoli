@@ -116,6 +116,7 @@ impl<'a> Slot<'a> {
 
     pub(crate) fn clear(&mut self) {
         self.active = None;
+        self.chosen = None;
     }
 
     pub fn settings(&self) -> Option<QuizConfig> {
@@ -337,7 +338,7 @@ impl<'a> Slot<'a> {
             return Err(Error::AccessDenied);
         }
         self.stop(&mut perform)?;
-        self.active = None;
+        self.clear();
         Ok(())
     }
 

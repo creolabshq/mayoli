@@ -1,6 +1,7 @@
 use super::{
     ADULT, Result, manifest,
-    support::{connect, mayoli_key, registry, settle},
+    support::{connect, dispatch, mayoli_key, registry, settle},
+    voice::LAN,
 };
 use ed25519_dalek::SigningKey;
 use mayoli_core::{
@@ -44,6 +45,7 @@ fn shelf(storage: usize) -> Result<Shelf<'static>> {
 fn wake(shelf: &mut Shelf<'_>) -> Result<ListenId> {
     let step = shelf.handle(Event::WakeGesture).ok_or(Error::Launch)?;
     settle(shelf.current_mut(), step)?;
+    dispatch(shelf.current_mut(), Event::HostReady(LAN))?;
     Ok(shelf
         .current()
         .snapshot()
@@ -77,6 +79,10 @@ fn the_next_wake_opens_the_chosen_game_with_the_same_access() -> Result {
     assert_eq!(shelf.current().snapshot().active_listen_id, Some(first));
     stop(&mut shelf)?;
 
+    let step = shelf.handle(Event::WakeGesture).ok_or(Error::Launch)?;
+    settle(shelf.current_mut(), step)?;
+    let state = shelf.current().snapshot();
+    assert_eq!((state.connected, state.active_listen_id), (None, None));
     let second = wake(&mut shelf)?;
     assert_eq!(shelf.current().id(), QUIZ_ID);
     assert_eq!(shelf.current().snapshot().phase, PhaseKind::OfferPlay);
@@ -157,6 +163,10 @@ fn adult_settings_wait_for_the_next_wake_and_survive_an_update() -> Result {
     wake(&mut shelf)?;
     let playing = shelf.current().active_core().ok_or(Error::Launch)?.config();
     assert_eq!(playing, chosen);
+    shelf.remove(ADULT, QUIZ_ID, |_, _| Ok(()))?;
+    shelf.install(ADULT, QUIZ, |_, _| Ok(()))?;
+    let slot = shelf.slot(QUIZ_ID).ok_or(Error::Launch)?;
+    assert_eq!(slot.settings(), Some(QuizConfig::v1_preset()));
     Ok(())
 }
 

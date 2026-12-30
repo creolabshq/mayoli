@@ -165,6 +165,16 @@ impl Settings {
         Identity::of(&self.secret())
     }
 
+    pub fn followed(&self) -> Option<Robot> {
+        let mut robot = self.robot.clone()?;
+        let host = self.identity();
+        robot.serves.take_if(|network| {
+            let network = *network;
+            self.planned.contains(&Planned::Revoke { host, network })
+        });
+        Some(robot)
+    }
+
     pub fn remote_host(&self) -> Option<Dial> {
         let (peer, address) = self.host.as_ref()?;
         Some(Dial {

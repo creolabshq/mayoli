@@ -3,7 +3,7 @@ use mayoli_modules::Target;
 use rune::{El, LiveRegion};
 use zeroize::Zeroizing;
 
-use super::super::companion::Reach;
+use super::super::companion::{Reach, Sending};
 use super::super::{Mayoli, button, paragraph, quiet_button};
 use super::{Field, LEAVES_HOME, Panel, choices, line, section};
 use crate::settings::{Address, Network, Planned, Robot};
@@ -161,31 +161,33 @@ impl Mayoli {
         }
         let near = self.companion.near();
         let playing = near.is_some_and(|status| status.playing);
-        let incident = near.is_some_and(|status| status.incident)
-            && self.settings.planned.iter().any(|p| p.file().is_some());
+        let mut planned = self.settings.planned.iter();
+        let held = planned.find_map(|planned| self.companion.holds_back(planned));
         page = page.child(section("Changements en attente")).child(
-            paragraph(if playing {
+            paragraph(held.unwrap_or(if playing {
                 "Hôte déjà occupé. Un changement de jeu attend la fin de la partie."
-            } else if incident {
-                "La voix est coupée après un incident. Rétablissez-la dans « Robot » pour installer le jeu."
             } else {
                 "Mayoli les vérifie et les applique dès qu’il répond."
-            })
+            }))
             .key("planned-state")
             .live_region(LiveRegion::Polite),
         );
         for (index, planned) in self.settings.planned.iter().enumerate() {
             let name = self.planned_name(planned);
             let (cancelled, forced) = (planned.clone(), planned.clone());
-            let mut row = line()
-                .child(paragraph(&name).key(format!("planned-{index}")))
-                .child(
-                    quiet_button(format!("cancel-{index}"), "Annuler", move |s, _| {
-                        s.cancel(cancelled.clone());
-                    })
-                    .label(format!("Annuler : {name}")),
-                );
-            if playing && planned.ends_a_game() {
+            let mut row = line().child(paragraph(&name).key(format!("planned-{index}")));
+            if self.companion.sending == Some(Sending::Change(planned.clone())) {
+                let sent = paragraph("Envoi en cours…").key(format!("sending-{index}"));
+                page = page.child(row.child(sent));
+                continue;
+            }
+            row = row.child(
+                quiet_button(format!("cancel-{index}"), "Annuler", move |s, _| {
+                    s.cancel(cancelled.clone());
+                })
+                .label(format!("Annuler : {name}")),
+            );
+            if playing && planned.ends_a_game() && self.companion.holds_back(planned).is_none() {
                 row = row.child(
                     quiet_button(
                         format!("force-{index}"),
@@ -284,7 +286,7 @@ impl Panel {
             }
             page = devices(s, status, page);
             page = host(s, robot, status, page);
-            page = listening(s, robot, status, page);
+            page = listening(s, status, page);
             page = comfort(s, status, page);
         }
         s.planned(page).child(forget_button())
@@ -341,7 +343,7 @@ fn devices(s: &Mayoli, status: &Status, mut page: El) -> El {
                         s.order_as_adult(Request::Accept(device));
                     }))
                     .child(quiet_button("dismiss", "Refuser", move |s, _| {
-                        s.order(Request::Dismiss(device), |_, _| {});
+                        s.order_as_adult(Request::Dismiss(device));
                     })),
             ),
         None => page.child(paragraph(
@@ -435,11 +437,10 @@ fn host(s: &Mayoli, robot: &Robot, status: &Status, mut page: El) -> El {
     page.child(paragraph(format!("Avec Tailscale : {LEAVES_HOME}")).key("leaves-home"))
 }
 
-fn listening(s: &Mayoli, robot: &Robot, status: &Status, mut page: El) -> El {
+fn listening(s: &Mayoli, status: &Status, mut page: El) -> El {
     let near = s.companion.near().is_some();
-    let astray = status.host == Some(s.settings.identity())
-        && robot.serves.is_some()
-        && s.companion.attended == Some(false);
+    let this = Some(s.settings.identity());
+    let astray = status.host == this && s.companion.attended == Some(false);
     page = page
         .child(section("Écoute"))
         .child(

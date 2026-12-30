@@ -13,7 +13,7 @@ use mayoli_host::link::control::{
     Reply, Request, Shelved, Status, TRANSFER_LIMIT, deadlines,
 };
 use mayoli_host::link::{FRAME, Recording, StaticSecret, TargetLink};
-use mayoli_modules::{MAX_FILE_BYTES, Package, Registry, Shelf, Slot};
+use mayoli_modules::{Block, MAX_FILE_BYTES, Package, Registry, Shelf, Slot};
 
 type Outcome = Result<Done, Refusal>;
 
@@ -42,7 +42,8 @@ struct Voice {
     game: [u8; 32],
     stream: Arc<TcpStream>,
     target: Arc<Mutex<TargetLink>>,
-    ready: bool,
+    engaged: bool,
+    released: bool,
     rehearsal: Option<Sender<Result<(), Refusal>>>,
 }
 
@@ -122,7 +123,7 @@ impl<B: Body> Robot<B> {
         if let Some(step) = self.shelf.handle(event) {
             self.act(step);
         }
-        self.review_voice();
+        self.review();
     }
 
     fn act(&mut self, step: StepOutput) {
@@ -268,7 +269,7 @@ impl<B: Body> Robot<B> {
             };
         };
         let outcome = self.carry_out(Reauthenticated(device), request, file);
-        self.review_voice();
+        self.review();
         Reply {
             outcome,
             status: self.controller(peer).map(|_| self.status()),
@@ -294,8 +295,6 @@ impl<B: Body> Robot<B> {
             Request::RemoveDevice(identity) => {
                 if let Some(device) = self.controller(identity) {
                     self.configure(by, Configuration::RemoveController(device))?;
-                    self.controllers.retain(|(other, _)| *other != device);
-                    self.host.take_if(|(host, _)| *host == device);
                 }
             }
             Request::SelectHost(identity) => {
@@ -446,7 +445,6 @@ impl<B: Body> Robot<B> {
         let access = self.shelf.access();
         let state = self.shelf.current().snapshot();
         let host = self.host.map(|(_, identity)| identity);
-        let voice = self.voice.as_ref().filter(|voice| voice.ready);
         Status {
             home: self.home,
             devices: self.controllers.iter().map(|(_, id)| *id).collect(),
@@ -460,7 +458,7 @@ impl<B: Body> Robot<B> {
                 })
                 .collect(),
             revision: access.revision(),
-            answering: voice.map(|voice| voice.link.route.into()),
+            answering: self.answering().map(|voice| voice.link.route.into()),
             trouble: self.trouble().map(|error| error.to_string()),
             listening: state.mic == MicState::Open,
             playing: self.shelf.is_playing(),
@@ -479,24 +477,50 @@ impl<B: Body> Robot<B> {
         (self.voice.is_none() && self.shelf.access().allows(link)).then_some((link, identity, game))
     }
 
-    fn review_voice(&mut self) {
-        let Some(voice) = &self.voice else { return };
-        let same_game = self.game_to_hear() == Some(voice.game);
-        if !same_game || !self.shelf.access().allows(voice.link) {
+    fn answering(&self) -> Option<&Voice> {
+        let connected = self.shelf.current().snapshot().connected;
+        let voice = self.voice.as_ref();
+        voice.filter(|voice| connected == Some(voice.link))
+    }
+
+    fn review(&mut self) {
+        let access = self.shelf.access();
+        let known = self.controllers.len();
+        self.controllers
+            .retain(|(device, _)| access.controllers().contains(device));
+        self.host
+            .take_if(|(device, _)| access.host() != Some(*device));
+        if known > 0 && self.controllers.is_empty() {
+            (self.shown, self.asking) = (None, None);
+            self.body.show_code(None);
+        }
+        let (playing, game) = (self.shelf.is_playing(), self.game_to_hear());
+        let Some(voice) = &mut self.voice else { return };
+        let ended = std::mem::replace(&mut voice.engaged, playing) && !playing;
+        if ended || game != Some(voice.game) || !self.shelf.access().allows(voice.link) {
             self.release_voice();
         }
     }
 
-    fn release_voice(&self) {
-        if let Some(voice) = &self.voice {
-            drop(voice.stream.shutdown(Shutdown::Both));
-        }
+    fn release_voice(&mut self) {
+        let voice = self.voice.as_mut().filter(|voice| !voice.released);
+        let Some(voice) = voice else { return };
+        voice.released = true;
+        drop(voice.stream.shutdown(Shutdown::Both));
+        let link = voice.link;
+        self.lose(link);
+    }
+
+    fn lose(&mut self, link: VoiceLink) {
+        self.advance(Event::LinkLost {
+            link,
+            cause: LinkFailure::Disconnected,
+        });
     }
 
     fn hear(&mut self, heard: Result<Event, Error>) -> bool {
-        let Some(voice) = &mut self.voice else {
-            return false;
-        };
+        let voice = self.voice.as_mut().filter(|voice| !voice.released);
+        let Some(voice) = voice else { return false };
         let event = match heard {
             Err(Error::Link) => return false,
             Err(error) => {
@@ -504,17 +528,12 @@ impl<B: Body> Robot<B> {
                 if let Some(rehearsal) = voice.rehearsal.take() {
                     drop(rehearsal.send(Err(Refusal::Failed(error.to_string()))));
                 }
-                if !std::mem::take(&mut voice.ready) {
-                    return true;
-                }
-                Event::LinkLost {
-                    link: voice.link,
-                    cause: LinkFailure::Disconnected,
-                }
+                let link = voice.link;
+                self.lose(link);
+                return true;
             }
             Ok(event @ Event::HostReady(_)) => {
                 self.trouble = None;
-                voice.ready = true;
                 event
             }
             Ok(event) => {
@@ -538,12 +557,7 @@ impl<B: Body> Robot<B> {
 
     fn lose_voice(&mut self) {
         if let Some(voice) = self.voice.take() {
-            if voice.ready {
-                self.advance(Event::LinkLost {
-                    link: voice.link,
-                    cause: LinkFailure::Disconnected,
-                });
-            }
+            self.lose(voice.link);
         }
     }
 }
@@ -584,11 +598,12 @@ fn control<B: Body>(robot: &Mutex<Robot<B>>, stream: &TcpStream) -> Result<(), E
         let known = lock(robot).controller(peer).is_some();
         let limit = if known { MAX_FILE_BYTES } else { 0 };
         let (request, file) = channel.receive(limit)?;
-        let rehearsing = known && matches!(request, Request::Rehearse);
+        let rehearsed = match request {
+            Request::Rehearse if known => rehearse(robot),
+            _ => Ok(()),
+        };
         let mut reply = lock(robot).answer(peer, request, file);
-        if rehearsing {
-            reply.outcome = rehearse(robot).map(|()| Done::Applied);
-        }
+        reply.outcome = reply.outcome.and_then(|done| rehearsed.map(|()| done));
         channel.send(&reply, &[])?;
     }
 }
@@ -603,13 +618,19 @@ fn rehearse<B: Body>(robot: &Mutex<Robot<B>>) -> Result<(), Refusal> {
         }
         let trouble = robot.trouble().map_or(Refusal::NoHost, broken);
         let next = robot.shelf.slot(robot.shelf.next());
-        let package = next.and_then(Slot::active).ok_or(Refusal::NoHost)?;
-        let Some(link) = robot.voice.as_ref().filter(|v| v.ready).map(|v| v.link) else {
-            return Err(trouble);
-        };
+        let next = next.ok_or(Refusal::NoHost)?;
+        if let Some(Block::Recalled { reason } | Block::Incompatible { reason, .. }) = next.block()
+        {
+            return Err(Refusal::Failed(format!("Jeu bloqué : {reason}")));
+        }
+        let package = next.active().ok_or(Refusal::NoHost)?;
+        let voice = robot.answering().ok_or(trouble)?;
+        if voice.rehearsal.is_some() {
+            return Err(broken(Error::Busy));
+        }
         let capabilities = mayoli_core::TargetCapabilities::full_robot();
         let (action, recording) =
-            Recording::rehearsal(package, link, capabilities).map_err(broken)?;
+            Recording::rehearsal(package, voice.link, capabilities).map_err(broken)?;
         let voice = robot.voice.as_mut().ok_or(Refusal::NoHost)?;
         voice.rehearsal = Some(answered);
         (
@@ -657,7 +678,8 @@ fn voice<B: Body>(robot: &Mutex<Robot<B>>, stream: TcpStream, route: Route) -> R
             game,
             stream: stream.clone(),
             target: target.clone(),
-            ready: false,
+            engaged: false,
+            released: false,
             rehearsal: None,
         });
     }

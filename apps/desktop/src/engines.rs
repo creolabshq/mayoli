@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,8 @@ pub type Engines = Host<mayoli_host::native::Whisper, mayoli_host::native::Luth>
 pub type Engines = Host<Absent, Absent>;
 
 const POLL: Duration = Duration::from_millis(250);
+const CHUNK: u64 = 1 << 20;
+static STAGING: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone)]
 pub enum Source {
@@ -81,6 +83,7 @@ impl Models {
         let preparation = Preparation::default();
         let work = preparation.0.clone();
         thread::spawn(move || {
+            let _alone = lock(&STAGING);
             let result = self.missing().into_iter().try_fold(0, |ready, model| {
                 self.fetch(model, &source, &work, &|size| progress(ready + size))?;
                 Ok(ready + model.size)
@@ -100,13 +103,20 @@ impl Models {
         progress: &impl Fn(u64),
     ) -> Result<(), Error> {
         let failed = |_| Error::InvalidModel;
+        if lock(work).stopped {
+            return Err(Error::Interrupted);
+        }
         fs::create_dir_all(&self.folder).map_err(failed)?;
         let part = self.folder.join(format!("{}.part", model.name));
         match source {
             Source::Folder(folder) => {
-                let mut source = File::open(folder.join(model.name)).map_err(failed)?;
+                let source = File::open(folder.join(model.name)).map_err(failed)?;
                 let mut copy = File::create(&part).map_err(failed)?;
-                io::copy(&mut source, &mut copy).map_err(failed)?;
+                while io::copy(&mut (&source).take(CHUNK), &mut copy).map_err(failed)? > 0 {
+                    if lock(work).stopped {
+                        return Err(Error::Interrupted);
+                    }
+                }
             }
             Source::Internet if size(&part) == model.size => {}
             Source::Internet => download(model.url, &part, work, progress)?,

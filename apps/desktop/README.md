@@ -69,14 +69,14 @@ L’onglet sépare les appareils autorisés, l’hôte actif, les trajets de la 
 
 - **Hôte.** Choisissez cet ordinateur ou invitez-en un autre. L’hôte invité prête sa voix et son IA sans pouvoir régler le robot. Il sert le robot même quand sa fenêtre est réduite ou son écran verrouillé.
 - **Trajets.** Le réseau de la maison fonctionne sans Internet. Avec Tailscale, la voix peut quitter la maison.
-- **Robot absent.** Les retraits d’appareil, de trajet ou de jeu et les installations attendent son retour. Annulez-les tant qu’ils sont en attente. Les autres réglages demandent que le robot réponde.
+- **Robot absent.** Les retraits d’appareil, de trajet ou de jeu et les installations attendent son retour. Annulez-les tant qu’ils sont en attente. Une installation attend aussi que le robot ait gardé la liste de rappels. Les autres réglages demandent que le robot réponde.
 - **Oublier ce robot.** L’app efface son lien. Le robot garde l’accès de cet ordinateur jusqu’à ce qu’un autre appareil le retire.
 
 ### Choisir les jeux
 
 L’onglet « Jeux » règle le jeu du prochain réveil, sa difficulté, ses questions, ses essais et ses indices, sur l’ordinateur ou sur le robot. « Trouver un jeu » ouvre les jeux officiels du dépôt dans le navigateur. « Importer un fichier » lit un fichier signé sans rien envoyer et affiche l’auteur, la version, la compatibilité et la page de signalement éventuelle.
 
-Un remplacement attend la fin de la partie du robot, sauf si vous choisissez « Arrêter et appliquer ». Si le nouveau jeu ne démarre pas, l’ancien reste jouable. Les fichiers des jeux retirés restent dans le dossier `games`.
+Un remplacement attend la fin de la partie du robot, sauf si vous choisissez « Arrêter et appliquer ». Si le nouveau jeu ne démarre pas, l’ancien reste jouable. Les fichiers des jeux retirés restent dans le dossier `games`. Si la liste des jeux est abîmée, l’app prévient et reprend le jeu fourni. Réimportez les autres.
 
 Chaque version de l’app contient la liste signée des rappels de sécurité et la transmet au robot dès qu’il répond. L’état « en attente » reste affiché jusqu’à sa confirmation.
 

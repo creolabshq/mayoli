@@ -291,7 +291,8 @@ impl Core {
         let ready = self.is_idle() && previous.is_idle();
         if ready {
             self.access = core::mem::take(&mut previous.access);
-            self.connection = core::mem::take(&mut previous.connection);
+            self.connection = Connection::Offline;
+            previous.connection = Connection::Offline;
             self.now_ms = previous.now_ms;
             self.game_visible = previous.game_visible;
             self.action_ids = previous.action_ids;

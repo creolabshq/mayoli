@@ -28,6 +28,7 @@ pub struct Simulated {
     pub inputs: Sender<Input>,
     pub clock: Rc<Cell<u64>>,
     pub holds_speech: bool,
+    pub closes_on_sign: bool,
     pub sign: Option<ListeningIndicator>,
     pub speaking: Option<ActionId>,
     pub played: Vec<Vec<u8>>,
@@ -66,6 +67,10 @@ impl Devices for Simulated {
 
     fn show(&mut self, action_id: ActionId, indicator: ListeningIndicator) {
         self.sign = Some(indicator);
+        if self.closes_on_sign {
+            let closed = Input::Visibility(GameVisibility::Closed);
+            self.inputs.send(closed).unwrap();
+        }
         self.done(action_id);
     }
 
@@ -167,6 +172,7 @@ impl Game {
             inputs: inputs.clone(),
             clock: clock.clone(),
             holds_speech: false,
+            closes_on_sign: false,
             sign: None,
             speaking: None,
             played: Vec::new(),
@@ -636,10 +642,55 @@ fn a_launch_interrupted_by_the_window_keeps_the_previous_games() {
     game.target.step(Duration::ZERO);
     let failed = Err(mayoli_modules::Error::Launch);
     assert_eq!(game.target.devices().changes, [failed]);
+    assert_eq!(game.target.devices().speaking, None);
     game.target.devices().holds_speech = false;
     game.send(Input::Visibility(GameVisibility::Visible));
     assert_eq!(game.target.shelf().next(), QUIZ);
+    game.send(Input::Host(Event::HostReady(INTEGRATED)));
     game.start_quiz();
+}
+
+#[test]
+fn a_game_closed_while_another_one_is_installed_ends_at_once() {
+    let mut game = Game::open();
+    game.target.devices().closes_on_sign = true;
+    game.target.devices().played.clear();
+    let install = Change::Install(signed("autre", 1, 1));
+    game.inputs.send(Input::Manage(install)).unwrap();
+    while game.target.step(Duration::ZERO) {}
+    assert!(game.target.devices().played.is_empty());
+}
+
+#[test]
+fn a_refused_file_never_stops_the_game_in_progress() {
+    let mut game = Game::open();
+    game.start_quiz();
+    let playing = game.state();
+    game.send(Input::Manage(Change::Install(signed(QUIZ, 99, 1))));
+    let refused = Err(mayoli_modules::Error::Author);
+    assert_eq!(game.target.devices().changes, [refused]);
+    assert_eq!(game.state(), playing);
+}
+
+#[test]
+fn the_host_confirms_a_new_game_before_the_mic_opens() {
+    let mut game = Game::open();
+    game.send(Input::Manage(Change::Install(signed("autre", 1, 1))));
+    game.send(Input::Host(Event::HostReady(INTEGRATED)));
+    for input in [
+        Input::Manage(Change::PlayNext("autre".to_owned())),
+        Input::Tap,
+        Input::Host(Event::HostReady(INTEGRATED)),
+    ] {
+        game.inputs.send(input).unwrap();
+    }
+    game.target.step(Duration::ZERO);
+    game.send(Input::Tap);
+    assert_eq!(game.target.shelf().current().id(), "autre");
+    assert_eq!(game.state().connected, None);
+    assert_eq!(game.target.devices().mic, None);
+    game.send(Input::Host(Event::HostReady(INTEGRATED)));
+    assert!(game.target.devices().mic.is_some());
 }
 
 #[test]

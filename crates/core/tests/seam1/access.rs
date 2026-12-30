@@ -313,6 +313,8 @@ fn another_game_takes_over_access_and_identifiers_only_at_rest() {
     assert!(next.core.adopt(&mut target.core));
     assert!(target.core.access().controllers().is_empty());
     assert!(next.core.access().allows(LAN));
+    assert_eq!(next.snapshot().connected, None);
+    next.step(Event::HostReady(LAN));
     next.boot_and_start_quiz();
     assert!(next.active_listen_id() > heard);
     assert_eq!(next.snapshot().total_questions, 3);

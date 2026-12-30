@@ -64,6 +64,8 @@ static MIC_OFF: Icon = Icon::svg("mic-off", include_str!("../assets/signs/mic-of
 static ATTENTIVE: Icon = Icon::svg("attentive", include_str!("../assets/signs/attentive.svg"));
 static PAUSED: Icon = Icon::svg("paused", include_str!("../assets/signs/paused.svg"));
 
+const BLOCKED: &str = "Ce jeu est bloqué. Un adulte doit le remplacer ou le retirer.";
+
 pub type Answer = Box<dyn FnOnce(bool) + Send>;
 pub type Attended = Box<dyn Fn(bool) + Send>;
 type StoreJob = Box<dyn FnOnce(&Credentials) + Send>;
@@ -116,6 +118,8 @@ pub struct Mayoli {
     engines: Option<Result<(), Error>>,
     preparation: Option<Progress>,
     rehearsing: bool,
+    tuning: bool,
+    imports: u64,
     window: Window,
     reported: GameVisibility,
     state: Option<CoreSnapshot>,
@@ -154,6 +158,8 @@ pub fn app(outside: Outside) -> App<Mayoli> {
         engines: None,
         preparation: None,
         rehearsing: false,
+        tuning: false,
+        imports: 0,
         window: Window::default(),
         reported: GameVisibility::Hidden,
         state: None,
@@ -193,6 +199,10 @@ impl Mayoli {
             if !readable {
                 s.notice = Some(
                     "Les réglages sont illisibles. Mayoli joue avec cet ordinateur.".to_owned(),
+                );
+            } else if s.outside.library.lost_its_choices() {
+                s.notice = Some(
+                    "La liste des jeux est illisible. Mayoli reprend le jeu fourni.".to_owned(),
                 );
             }
         });
@@ -254,7 +264,7 @@ impl Mayoli {
         self.with_store(work, |s, saved| match saved {
             Ok(settings) => {
                 let before = std::mem::replace(&mut s.settings, settings);
-                if before.robot != s.settings.robot {
+                if before.followed() != s.settings.followed() {
                     s.follow_robot();
                 }
                 then(s, true);
@@ -401,18 +411,18 @@ impl Mayoli {
         change: Result<(), mayoli_modules::Error>,
         kept: bool,
     ) {
-        (self.games, self.next) = (games, next);
+        (self.games, self.next, self.tuning) = (games, next, false);
         if let Err(error) = change {
             self.tell(format!("{error}. Les jeux installés n’ont pas changé."));
         } else if !kept {
-            self.tell("Cet ordinateur n’a pas pu enregistrer le choix des jeux.");
+            self.tell("Cet ordinateur n’a pas pu enregistrer le choix des jeux. L’ancien choix reviendra au prochain démarrage.");
         }
     }
 
     pub fn rehearsed(&mut self, result: Result<(), Trouble>) {
         self.rehearsing = false;
         self.tell(match result {
-            Ok(()) => "L’hôte a compris la phrase d’essai.".to_owned(),
+            Ok(()) => "L’hôte a répondu à la phrase d’essai.".to_owned(),
             Err(trouble) => format!("{trouble}."),
         });
     }
@@ -425,15 +435,17 @@ impl Mayoli {
         std::mem::replace(&mut self.speaker_missing, !open) == open
     }
 
+    fn next_is_blocked(&self) -> bool {
+        let mut games = self.games.iter();
+        games.any(|game| game.id == self.next && game.blocked.is_some())
+    }
+
     fn warning(&self) -> Option<String> {
         if self.state.is_some_and(|state| state.incident.is_some()) {
             return Some("La voix est coupée. Un adulte doit vérifier l’hôte.".to_owned());
         }
-        let mut games = self.games.iter();
-        if games.any(|game| game.id == self.next && game.blocked.is_some()) {
-            return Some(
-                "Ce jeu est bloqué. Un adulte doit le remplacer ou le retirer.".to_owned(),
-            );
+        if self.next_is_blocked() {
+            return Some(BLOCKED.to_owned());
         }
         if self.mic_refused {
             return Some(

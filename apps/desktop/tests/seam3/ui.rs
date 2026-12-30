@@ -523,6 +523,22 @@ fn unreadable_settings_keep_the_game_on_this_computer_until_an_adult_saves() {
 }
 
 #[test]
+fn a_damaged_list_of_games_falls_back_to_the_bundled_one_with_a_warning() {
+    let home = Home::default();
+    let list = home.folder.path().join("shelf.json");
+    std::fs::write(&list, "?").unwrap();
+    assert_eq!(shelved(&home).len(), 1);
+    let mut screen = Screen::among(Around::new(home), &Credentials::memory(), adult, 760.0);
+    screen.says("warning", "La liste des jeux est illisible");
+    assert_eq!(std::fs::read(&list).unwrap(), b"?");
+
+    std::fs::remove_file(&list).unwrap();
+    std::fs::create_dir(&list).unwrap();
+    let unread = screen.home.library.shelf(DrawStrategy::CatalogOrder);
+    assert!(matches!(unread, Err(mayoli_modules::Error::Space)));
+}
+
+#[test]
 fn a_peer_must_be_another_computer_on_the_chosen_network() {
     for (address, lan, tailscale) in [
         ("192.168.1.20", true, false),
@@ -816,15 +832,29 @@ fn an_adult_reads_a_signed_file_offline_before_it_replaces_a_game() {
     import(&mut screen);
     screen.says("candidate-target", "L’auteur diffère");
     assert_eq!(screen.rt.find("install"), None);
+    std::fs::write(&file, "faux").unwrap();
+    import(&mut screen);
+    screen.says("message", "pas un jeu Mayoli");
+    assert_eq!(screen.rt.find("candidate"), None);
     std::fs::write(&file, signed("autre", 3, 1)).unwrap();
     import(&mut screen);
     screen.says("candidate", "Le jeu des élèves autre");
-    screen.click(&format!("questions+-{QUIZ}"));
+    let more = format!("questions+-{QUIZ}");
+    screen.click(&more);
+    screen.click(&more);
     let adjusted = match screen.next() {
         Input::Manage(Change::Configure(id, settings)) if id == QUIZ => settings,
         _ => panic!("the game was not adjusted"),
     };
     assert_eq!(adjusted.questions, 6);
+    assert!(screen.quiet());
+    let games = shelved(&screen.home);
+    screen.change(move |s| s.shelved(games, QUIZ.to_owned(), Ok(()), true));
+    screen.click(&more);
+    assert!(matches!(
+        screen.next(),
+        Input::Manage(Change::Configure(..))
+    ));
     screen.click("install");
     let installed = match screen.next() {
         Input::Manage(Change::Install(file)) => file,

@@ -2,7 +2,7 @@ use mayoli_host::{Error, Model, models};
 use rune::{El, FileDialogOptions, LiveRegion, el, row};
 
 use super::super::palette::{EDGE, INK};
-use super::super::{Mayoli, Progress, button, paragraph, quiet_button};
+use super::super::{BLOCKED, Mayoli, Progress, button, paragraph, quiet_button};
 use super::{line, section};
 use crate::engines::Source;
 
@@ -63,6 +63,9 @@ impl Mayoli {
         self.hush();
         if self.games.is_empty() {
             return self.tell("Installez d’abord un jeu.");
+        }
+        if self.next_is_blocked() {
+            return self.tell(BLOCKED);
         }
         self.rehearsing = true;
         self.send(crate::target::Input::Rehearse);

@@ -1,11 +1,13 @@
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mayoli_core::{
-    Action, CODE_LIFETIME_MS, CriticalIncident, DrawStrategy, Event, PhaseKind, TargetCapabilities,
+    AccessEvent, Action, CODE_LIFETIME_MS, CriticalIncident, DrawStrategy, Event, PhaseKind,
+    TargetCapabilities,
 };
 use mayoli_desktop::app::Answer;
 use mayoli_desktop::library::{GAME, LIMITS};
@@ -237,8 +239,8 @@ impl House {
             secret: secret.clone(),
             robot: self.robot().identity(),
         };
-        let (heard, news) = std::sync::mpsc::channel();
-        let (answered, answer) = std::sync::mpsc::channel();
+        let (heard, news) = channel();
+        let (answered, answer) = channel();
         let remote = Remote::open(contact, move |contacted| {
             heard.send(contacted).unwrap_or_default();
         });
@@ -246,7 +248,7 @@ impl House {
             answered.send(result).unwrap();
         });
         let outcome = answer.recv_timeout(Duration::from_secs(5)).unwrap();
-        let status = match news.recv_timeout(Duration::from_secs(5)).unwrap() {
+        let status = match news.try_iter().last().unwrap() {
             Contacted::Known(status) => Some(*status),
             _ => None,
         };
@@ -400,6 +402,11 @@ fn removals_wait_for_an_isolated_robot_and_can_be_cancelled() {
     house.isolate();
     screen.says("robot-state", "ne répond pas");
     screen.says("robot-listening", "inconnue");
+    screen.click("revoke-lan");
+    screen.says("route-lan", "en attente");
+    screen.click("cancel-0");
+    screen.says("route-lan", ": autorisé");
+    assert_eq!(saved(&store).robot.unwrap().serves, Some(Network::Lan));
     for route in ["lan", "tailscale"] {
         screen.click(&format!("revoke-{route}"));
         screen.says(&format!("route-{route}"), "en attente");
@@ -416,8 +423,50 @@ fn removals_wait_for_an_isolated_robot_and_can_be_cancelled() {
     restarted.says("robot-state", "Mayoli répond.");
     restarted.says("route-lan", "non autorisé");
     restarted.says("route-tailscale", ": autorisé");
-    restarted.says("robot-answering", "Tailscale");
     restarted.wait(|s| s.rt.find("planned-0").is_none());
+    assert_eq!(saved(&store).robot.unwrap().serves, None);
+    restarted.click("use-tailscale");
+    restarted.says("robot-answering", "Tailscale");
+}
+
+#[test]
+fn a_robot_left_behind_receives_no_waiting_request() {
+    let house = House::default();
+    let contact = Contact {
+        place: Place::ThisComputer(house.address),
+        secret: house.owner(),
+        robot: house.robot().identity(),
+    };
+    let remote = Remote::open(contact, |_| {});
+    let (left, leaving) = channel::<()>();
+    let (answered, answer) = channel();
+    remote.ask(Request::Status, Vec::new(), move |_| {
+        leaving.recv().unwrap_or_default();
+    });
+    remote.ask(Request::ReduceMotion(true), Vec::new(), move |result| {
+        answered.send(result).unwrap();
+    });
+    drop(remote);
+    drop(left);
+    let waited = answer.recv_timeout(Duration::from_secs(5));
+    assert_eq!(waited, Err(RecvTimeoutError::Disconnected));
+    assert!(!house.robot().body.reduced);
+}
+
+#[test]
+fn a_robot_reset_by_hand_forgets_every_device_and_welcomes_a_new_first_one() {
+    let house = House::default();
+    let old = house.owner();
+    house.invite(&old);
+    let reset = Event::Access(AccessEvent::ConfirmedLocalReset);
+    house.robot().advance(reset);
+    let denied = (Err(Setback::Refused(Refusal::Denied)), None);
+    assert_eq!(house.ask(&old, Request::Status, &[]), denied);
+    let new = house.owner();
+    let (_, status) = house.ask(&new, Request::Status, &[]);
+    let status = status.unwrap();
+    assert_eq!(status.devices, [Identity::of(&new)]);
+    assert_eq!(status.host, None);
 }
 
 #[test]
@@ -453,7 +502,7 @@ fn an_invited_host_lends_its_voice_without_any_right_to_configure() {
     assert_eq!(house.ask(&secret, Request::InviteHost, &[]), denied);
     visitor.change(|s| s.power(PowerEvent::ScreenLocked));
     screen.click("robot-test");
-    screen.says("message", "a compris la phrase d’essai");
+    screen.says("message", "a répondu à la phrase d’essai");
     screen.says("robot-answering", "réseau de la maison");
 
     house.play();
@@ -464,7 +513,11 @@ fn an_invited_host_lends_its_voice_without_any_right_to_configure() {
         house.robot().shelf().current().snapshot().phase,
         PhaseKind::Resting
     );
+    let busy = house.robot();
     screen.click("revoke-lan");
+    screen.says("sending-0", "Envoi en cours");
+    assert_eq!(screen.rt.find("cancel-0"), None);
+    drop(busy);
     screen.says("robot-answering", "Aucun hôte relié");
     screen.says("robot-listening", "Micro coupé");
 }
@@ -491,6 +544,19 @@ fn a_host_that_returns_during_a_game_hears_the_game_being_played() {
     house.return_home();
     screen.says("robot-answering", "réseau de la maison");
     assert!(house.robot().shelf().is_playing());
+
+    let connected = |house: &House| {
+        let robot = house.robot();
+        robot.shelf().current().snapshot().connected.is_some()
+    };
+    let next = Package::verify(signed("autre", 1, 1)).unwrap();
+    screen.home.library.add(Arc::new(next)).unwrap();
+    house.robot().advance(Event::StopGesture);
+    assert!(!connected(&house));
+    screen.wait(|_| connected(&house));
+    house.play();
+    assert_eq!(house.robot().shelf().current().id(), "autre");
+    screen.wait(|_| connected(&house));
 }
 
 #[test]
@@ -622,6 +688,23 @@ fn a_recall_waits_for_the_robot_then_blocks_its_game() {
     let mut screen = Screen::among(house.around(newer), &store, adult, TALL);
     house.settle(&mut screen);
     screen.says("robot-recalls", "en attente");
+    screen.click("tab-games");
+    screen.click("games-robot");
+    import(&mut screen, &signed("encore", 1, 1));
+    assert!(screen.until("install"));
+    screen.click("install");
+    screen.says("planned-state", "n’a pas gardé la liste de rappels");
+    let guest = StaticSecret::random();
+    let code = Code::parse(&house.code()).unwrap();
+    house.meet(Purpose::Pairing, &guest, &code);
+    let accept = Request::Accept(Identity::of(&guest));
+    assert!(house.ask(&saved(&store).secret(), accept, &[]).0.is_ok());
+    screen.click("tab-robot");
+    let remove = format!("remove-{}", Identity::of(&guest).short());
+    screen.wait(|s| s.rt.find(&remove).is_some());
+    screen.click(&remove);
+    screen.wait(|_| house.robot().shelf().access().controllers().len() == 1);
+    assert_eq!(house.installed("encore"), None);
     {
         let body = &mut house.robot().body;
         body.storage_broken = false;
@@ -632,6 +715,7 @@ fn a_recall_waits_for_the_robot_then_blocks_its_game() {
     screen.says("robot-recalls", "à jour");
     assert_eq!(house.robot().body.notices, list);
     assert!(house.robot().body.cut_while_storing.is_none());
+    screen.wait(|_| house.installed("encore") == Some(1));
 
     screen.click("tab-games");
     for target in ["games-here", "games-robot"] {
@@ -736,6 +820,7 @@ fn a_refused_adult_changes_nothing_on_the_robot() {
     let robot = saved(&store).robot;
     let actions = [
         "accept",
+        "dismiss",
         "use-tailscale",
         "revoke-lan",
         "invite-host",

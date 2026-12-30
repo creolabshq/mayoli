@@ -1,5 +1,7 @@
 use std::fmt;
 use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::Duration;
@@ -70,13 +72,24 @@ struct Errand {
     then: Box<dyn FnOnce(Answer) + Send>,
 }
 
-pub struct Remote(Sender<Errand>);
+pub struct Remote {
+    errands: Sender<Errand>,
+    open: Arc<AtomicBool>,
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.open.store(false, Ordering::Release);
+    }
+}
 
 impl Remote {
     pub fn open(contact: Contact, heard: impl Fn(Contacted) + Send + 'static) -> Self {
         let (errands, inbox) = channel();
-        thread::spawn(move || keep_in_touch(&contact, &inbox, &heard));
-        Self(errands)
+        let open = Arc::new(AtomicBool::new(true));
+        let still_open = open.clone();
+        thread::spawn(move || keep_in_touch(&contact, &inbox, &still_open, &heard));
+        Self { errands, open }
     }
 
     pub fn ask(&self, request: Request, file: Vec<u8>, then: impl FnOnce(Answer) + Send + 'static) {
@@ -85,7 +98,7 @@ impl Remote {
             file,
             then: Box::new(then),
         };
-        if let Err(refused) = self.0.send(errand) {
+        if let Err(refused) = self.errands.send(errand) {
             (refused.0.then)(Err(Setback::Unreachable));
         }
     }
@@ -115,7 +128,12 @@ fn exchange(
     channel.receive(0).map(|(reply, _)| reply)
 }
 
-fn keep_in_touch(contact: &Contact, errands: &Receiver<Errand>, heard: &impl Fn(Contacted)) {
+fn keep_in_touch(
+    contact: &Contact,
+    errands: &Receiver<Errand>,
+    still_open: &AtomicBool,
+    heard: &impl Fn(Contacted),
+) {
     loop {
         let mut channel = contact.call();
         let mut wait = Duration::ZERO;
@@ -129,6 +147,9 @@ fn keep_in_touch(contact: &Contact, errands: &Receiver<Errand>, heard: &impl Fn(
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
+            if !still_open.load(Ordering::Acquire) {
+                return;
+            }
             let Some(open) = &mut channel else {
                 let Some(errand) = errand else { break };
                 (errand.then)(Err(Setback::Unreachable));
