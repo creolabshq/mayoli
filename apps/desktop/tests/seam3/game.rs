@@ -126,8 +126,8 @@ impl Devices for Simulated {
         self.rehearsed.push(dial.is_some());
     }
 
-    fn shelved(&mut self, _: &Shelf<'static>, change: Result<(), mayoli_modules::Error>) {
-        self.changes.push(change);
+    fn shelved(&mut self, _: &Shelf<'static>, change: Option<Result<(), mayoli_modules::Error>>) {
+        self.changes.extend(change);
     }
 
     fn ask(&mut self, action: Action, computed: String, recording: Arc<Recording>) {
@@ -580,12 +580,13 @@ fn a_new_game_waits_for_the_window_then_plays_at_the_next_wake_and_survives_a_re
     let quiz = Package::verify(GAME).unwrap().fingerprint();
     let (first, second) = (signed("autre", 1, 1), signed("autre", 2, 1));
     game.send(Input::Visibility(GameVisibility::Hidden));
+    assert!(game.target.devices().changes.is_empty());
     game.send(Input::Manage(Change::Install(first.clone())));
-    game.send(Input::Manage(Change::PlayNext("autre".to_owned())));
     assert!(game.target.shelf().slot("autre").is_none());
     assert_eq!(game.state().phase, PhaseKind::Resting);
 
     game.send(Input::Visibility(GameVisibility::Visible));
+    game.send(Input::Manage(Change::PlayNext("autre".to_owned())));
     let installed = Package::verify(first.clone()).unwrap().fingerprint();
     assert!(game.target.devices().changes.iter().all(Result::is_ok));
     assert_eq!(game.target.shelf().current().id(), "autre");
@@ -639,6 +640,17 @@ fn a_launch_interrupted_by_the_window_keeps_the_previous_games() {
     game.send(Input::Visibility(GameVisibility::Visible));
     assert_eq!(game.target.shelf().next(), QUIZ);
     game.start_quiz();
+}
+
+#[test]
+fn an_incident_refuses_a_new_game_without_holding_back_other_changes() {
+    let mut game = Game::open();
+    let incident = CriticalIncident::HostIdentity(INTEGRATED);
+    game.send(Input::Host(Event::CriticalIncident(incident)));
+    game.send(Input::Manage(Change::Install(signed("autre", 1, 1))));
+    game.send(Input::Manage(Change::Remove(QUIZ.to_owned())));
+    let refused = Err(mayoli_modules::Error::Launch);
+    assert_eq!(game.target.devices().changes, [refused, Ok(())]);
 }
 
 #[test]

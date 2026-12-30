@@ -107,7 +107,7 @@ fn hang_up(stream: &TcpStream) {
     drop(stream.shutdown(Shutdown::Both));
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -535,7 +535,12 @@ impl Drop for Attendance {
     }
 }
 
-pub fn attend<S, J>(contact: Contact, route: Route, service: Arc<Service<S, J>>) -> Attendance
+pub fn attend<S, J>(
+    contact: Contact,
+    route: Route,
+    service: Arc<Service<S, J>>,
+    heard: impl Fn(bool) + Send + 'static,
+) -> Attendance
 where
     S: Transcriber + Send + 'static,
     J: Judge + Send + 'static,
@@ -548,14 +553,16 @@ where
     thread::spawn(move || {
         let robot = contact.robot.key();
         while open.load(Ordering::Acquire) {
-            if let Some(stream) = contact.place.reach(Purpose::Voice(route)) {
-                let stream = Arc::new(stream);
-                *lock(&visit) = Some(stream.clone());
-                if let Some(link) = greet(&stream, remote(route), &contact.secret, &robot) {
-                    host(&stream, link, &service, &open);
-                }
-                *lock(&visit) = None;
+            let stream = contact.place.reach(Purpose::Voice(route)).map(Arc::new);
+            (*lock(&visit)).clone_from(&stream);
+            let link = stream
+                .as_deref()
+                .and_then(|stream| greet(stream, remote(route), &contact.secret, &robot));
+            heard(link.is_some());
+            if let Some((stream, link)) = stream.zip(link) {
+                host(&stream, link, &service, &open);
             }
+            *lock(&visit) = None;
             thread::sleep(RETRY);
         }
     });
@@ -600,23 +607,22 @@ fn host<S: Transcriber + Send, J: Judge + Send>(
     service: &Service<S, J>,
     open: &AtomicBool,
 ) {
-    let game = service.games.find(&link.game());
+    let game = link.game();
     let link = Mutex::new(link);
     let playing = AtomicBool::new(false);
     let deciding = AtomicBool::new(false);
     thread::scope(|scope| {
         let (turns, inbox) = channel();
-        let package = game.as_deref();
         let (playing, deciding, link) = (&playing, &deciding, &link);
         scope.spawn(move || {
-            if decide_turns(stream, link, service, package, playing, deciding, inbox).is_err() {
+            if decide_turns(stream, link, service, game, playing, deciding, inbox).is_err() {
                 hang_up(stream);
             }
         });
         let mut cancel = Arc::new(Cancel::default());
         while open.load(Ordering::Acquire) {
             let presence = match service.engines() {
-                _ if package.is_none() => Some(Err(Error::Game)),
+                _ if service.games.find(&game).is_none() => Some(Err(Error::Game)),
                 Some(Ok(engines)) if !playing.load(Ordering::Acquire) => {
                     Some(take_over(&engines).map(drop))
                 }
@@ -662,7 +668,7 @@ fn decide_turns<S: Transcriber, J: Judge>(
     stream: &TcpStream,
     link: &Mutex<HostLink>,
     service: &Service<S, J>,
-    package: Option<&Package<'_>>,
+    fingerprint: [u8; 32],
     playing: &AtomicBool,
     deciding: &AtomicBool,
     turns: Receiver<Turn>,
@@ -670,7 +676,7 @@ fn decide_turns<S: Transcriber, J: Judge>(
     let held = OnceCell::new();
     let mut game = None;
     for mut turn in turns {
-        let package = package.ok_or(Error::Game)?;
+        let package = service.games.find(&fingerprint).ok_or(Error::Game)?;
         if game.is_none() {
             let engines = service.engines().unwrap_or(Err(Error::Engine));
             match engines.and_then(|engines| take_over(held.get_or_init(|| engines))) {
@@ -686,7 +692,7 @@ fn decide_turns<S: Transcriber, J: Judge>(
             }
         }
         let game = game.as_mut().ok_or(Error::Engine)?;
-        let decision = decide(game, package, &mut turn).map_err(|error| match error {
+        let decision = decide(game, &package, &mut turn).map_err(|error| match error {
             Error::Engine => Error::Malformed,
             error => error,
         });

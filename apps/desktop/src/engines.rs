@@ -1,11 +1,14 @@
 use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use mayoli_host::{Error, Host, Model};
+
+use crate::line::lock;
 
 #[cfg(feature = "native")]
 pub type Engines = Host<mayoli_host::native::Whisper, mayoli_host::native::Luth>;
@@ -46,10 +49,6 @@ impl Drop for Preparation {
     }
 }
 
-fn lock(work: &Mutex<Work>) -> MutexGuard<'_, Work> {
-    work.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn size(path: &Path) -> u64 {
     fs::metadata(path).map_or(0, |file| file.len())
 }
@@ -60,6 +59,17 @@ impl Models {
             .iter()
             .filter(|model| size(&self.folder.join(model.name)) != model.size)
             .collect()
+    }
+
+    pub fn discard_damaged(&self) {
+        for model in self.needed {
+            let path = self.folder.join(model.name);
+            let damaged = size(&path) == model.size
+                && File::open(&path).is_ok_and(|file| model.verify(file).is_err());
+            if damaged {
+                drop(fs::remove_file(path));
+            }
+        }
     }
 
     pub fn prepare(
@@ -94,7 +104,9 @@ impl Models {
         let part = self.folder.join(format!("{}.part", model.name));
         match source {
             Source::Folder(folder) => {
-                fs::copy(folder.join(model.name), &part).map_err(failed)?;
+                let mut source = File::open(folder.join(model.name)).map_err(failed)?;
+                let mut copy = File::create(&part).map_err(failed)?;
+                io::copy(&mut source, &mut copy).map_err(failed)?;
             }
             Source::Internet if size(&part) == model.size => {}
             Source::Internet => download(model.url, &part, work, progress)?,
@@ -102,9 +114,12 @@ impl Models {
         if lock(work).stopped {
             return Err(Error::Interrupted);
         }
-        let verified = File::open(&part)
+        let verified = File::options()
+            .read(true)
+            .write(true)
+            .open(&part)
             .map_err(failed)
-            .and_then(|file| model.verify(file));
+            .and_then(|file| model.verify(&file).and(file.sync_all().map_err(failed)));
         if verified.is_err() {
             fs::remove_file(&part).map_err(failed)?;
         }

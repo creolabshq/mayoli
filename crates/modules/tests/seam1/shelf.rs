@@ -170,6 +170,10 @@ fn every_game_counts_against_the_same_storage_and_recall_list() -> Result {
         shelf.install(ADULT, game("third", 1, 1)?, |_, _| Ok(())),
         Err(Error::Space)
     );
+    assert_eq!(
+        shelf.install(ADULT, game("other", 2, 1)?, |_, _| Ok(())),
+        Err(Error::Space)
+    );
     let hex: String = Package::verify(&other)?
         .fingerprint()
         .iter()

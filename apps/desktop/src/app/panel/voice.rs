@@ -61,6 +61,9 @@ impl Mayoli {
 
     fn rehearse(&mut self) {
         self.hush();
+        if self.games.is_empty() {
+            return self.tell("Installez d’abord un jeu.");
+        }
         self.rehearsing = true;
         self.send(crate::target::Input::Rehearse);
     }

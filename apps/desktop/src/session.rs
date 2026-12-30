@@ -127,8 +127,9 @@ impl Devices for Computer {
         }
     }
 
-    fn shelved(&mut self, shelf: &Shelf<'static>, change: Result<(), Error>) {
-        let kept = self.library.keep(shelf).is_ok();
+    fn shelved(&mut self, shelf: &Shelf<'static>, change: Option<Result<(), Error>>) {
+        let kept = change.is_none() || self.library.keep(shelf).is_ok();
+        let change = change.unwrap_or(Ok(()));
         let games = shelf.slots().filter_map(Shelved::of).collect();
         let next = shelf.next().to_owned();
         self.app

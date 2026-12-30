@@ -90,7 +90,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         inputs: inputs.clone(),
         integrated,
         open_door: Box::new(open_door),
-        attend: Box::new(move |contact, route| attend(contact, route, visiting.clone())),
+        attend: Box::new(move |contact, route, heard| {
+            attend(contact, route, visiting.clone(), heard)
+        }),
         locate: Box::new(|address| Place::Other(address.to_owned())),
         authenticate,
         store: Credentials::system(),

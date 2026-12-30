@@ -11,7 +11,7 @@ use rune::{El, FileDialogOptions, Tx, col, text};
 use super::super::palette::INK;
 use super::super::{BUTTON, Mayoli, button, paragraph, quiet_button};
 use super::{Panel, choices, line, section};
-use crate::library;
+use crate::library::{self, LIMITS};
 use crate::settings::Planned;
 use crate::target::{Change, Input};
 
@@ -47,6 +47,12 @@ fn knobs(settings: &Settings) -> [Knob; 3] {
 }
 
 impl Mayoli {
+    fn games_on_robot(&self) -> bool {
+        let robot = self.settings.robot.as_ref();
+        let chosen = self.panel.as_ref().is_some_and(|p| p.games.on_robot);
+        chosen && robot.is_some_and(|robot| robot.adult)
+    }
+
     fn installed(&self, on_robot: bool) -> &[Shelved] {
         match &self.companion.status {
             _ if !on_robot => &self.games,
@@ -108,7 +114,7 @@ impl Mayoli {
         let Some(package) = panel.games.candidate.clone() else {
             return;
         };
-        let on_robot = panel.games.on_robot;
+        let on_robot = self.games_on_robot();
         let id = &package.manifest().id;
         let installed = self.installed(on_robot).iter();
         let replaces = installed.clone().find(|game| game.id == *id);
@@ -156,9 +162,20 @@ impl Mayoli {
             None => {}
         }
         let manifest = package.manifest();
+        if manifest.contract == 2 && LIMITS.fuel == 0 {
+            return Some(Error::Contract.to_string());
+        }
+        if !on_robot && self.state.is_some_and(|state| state.incident.is_some()) {
+            return Some(
+                "la voix est coupée. Enregistrez d’abord l’hôte dans « Cet ordinateur »".to_owned(),
+            );
+        }
         let mut installed = self.installed(on_robot).iter();
         let installed = installed.find(|game| game.id == manifest.id)?;
-        (installed.version >= manifest.version)
+        if installed.author_key != package.author_key() {
+            return Some(Error::Author.to_string());
+        }
+        (installed.blocked.is_none() && installed.version >= manifest.version)
             .then(|| format!("La version {} est déjà installée", installed.version))
     }
 }
@@ -178,7 +195,7 @@ fn import(tx: &mut Tx) {
 
 impl Panel {
     pub(super) fn games(&self, s: &Mayoli, mut page: El) -> El {
-        let on_robot = self.games.on_robot;
+        let on_robot = s.games_on_robot();
         if s.settings.robot.as_ref().is_some_and(|robot| robot.adult) {
             page = page.child(section("Appareil à régler")).child(choices(
                 "games-for",

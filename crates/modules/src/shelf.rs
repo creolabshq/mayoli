@@ -156,19 +156,19 @@ impl<'a> Shelf<'a> {
             .manifest()
             .id
             .clone();
-        let occupied: usize = self
-            .slots()
-            .filter(|slot| slot.id() != id)
-            .filter_map(|slot| slot.active())
-            .map(|package| package.bytes().len())
-            .sum();
-        if bytes.len() > self.limits.storage.saturating_sub(occupied) {
-            return Err(Error::Space);
-        }
-        match self.slot(&id) {
+        let package = match self.slot(&id) {
             Some(slot) => slot.prepare(bytes),
             None => self.blank(&id)?.prepare(bytes),
+        }?;
+        let occupied: usize = self
+            .slots()
+            .filter_map(Slot::active)
+            .map(|package| package.bytes().len())
+            .sum();
+        if package.bytes().len() > self.limits.storage.saturating_sub(occupied) {
+            return Err(Error::Space);
         }
+        Ok(package)
     }
 
     pub fn install(

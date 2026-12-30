@@ -59,7 +59,7 @@ pub struct Robot<B> {
     shown: Option<Shown>,
     asking: Option<(Shown, Identity)>,
     voice: Option<Voice>,
-    trouble: Option<Error>,
+    trouble: Option<(DeviceId, Error)>,
     home: bool,
     reduced_motion: bool,
 }
@@ -210,7 +210,7 @@ impl<B: Body> Robot<B> {
 
     fn greet(&mut self, used: &Code, visitor: Identity) -> Outcome {
         let shown = self.shown.take_if(|shown| shown.code == *used);
-        let shown = shown.ok_or(Refusal::Denied)?;
+        let mut shown = shown.ok_or(Refusal::Denied)?;
         self.body.show_code(None);
         if self.controller(visitor).is_some() {
             return match shown.purpose {
@@ -224,12 +224,17 @@ impl<B: Body> Robot<B> {
                 invitation: shown.id,
             })?;
             self.host = Some((shown.device, visitor));
-        } else if self.controllers.is_empty() {
-            self.pair(&shown, visitor, None)?;
-        } else {
-            self.asking = Some((shown, visitor));
+            return Ok(Done::Applied);
         }
-        Ok(Done::Applied)
+        if let Some((device, _)) = self.host.filter(|(_, host)| *host == visitor) {
+            shown.device = device;
+        }
+        if self.controllers.is_empty() {
+            self.pair(&shown, visitor, None)?;
+            return Ok(Done::Applied);
+        }
+        self.asking = Some((shown, visitor));
+        Ok(Done::Waiting)
     }
 
     fn pair(
@@ -375,6 +380,20 @@ impl<B: Body> Robot<B> {
         package.map(Package::fingerprint)
     }
 
+    fn game_to_hear(&self) -> Option<[u8; 32]> {
+        self.installed(if self.shelf.is_playing() {
+            self.shelf.current().id()
+        } else {
+            self.shelf.next()
+        })
+    }
+
+    fn trouble(&self) -> Option<Error> {
+        let (host, _) = self.host?;
+        let (_, error) = self.trouble.filter(|(source, _)| *source == host)?;
+        Some(error)
+    }
+
     fn install(
         &mut self,
         by: Reauthenticated,
@@ -442,7 +461,7 @@ impl<B: Body> Robot<B> {
                 .collect(),
             revision: access.revision(),
             answering: voice.map(|voice| voice.link.route.into()),
-            trouble: self.trouble.map(|error| error.to_string()),
+            trouble: self.trouble().map(|error| error.to_string()),
             listening: state.mic == MicState::Open,
             playing: self.shelf.is_playing(),
             incident: state.incident.is_some(),
@@ -456,15 +475,14 @@ impl<B: Body> Robot<B> {
     fn invited(&self, route: Route) -> Option<(VoiceLink, Identity, [u8; 32])> {
         let (host, identity) = self.host?;
         let link = VoiceLink { host, route };
-        let game = self.installed(self.shelf.next())?;
+        let game = self.game_to_hear()?;
         (self.voice.is_none() && self.shelf.access().allows(link)).then_some((link, identity, game))
     }
 
     fn review_voice(&mut self) {
-        let next = self.installed(self.shelf.next());
         let Some(voice) = &self.voice else { return };
-        let playing = self.shelf.is_playing();
-        if !self.shelf.access().allows(voice.link) || (!playing && next != Some(voice.game)) {
+        let same_game = self.game_to_hear() == Some(voice.game);
+        if !same_game || !self.shelf.access().allows(voice.link) {
             self.release_voice();
         }
     }
@@ -482,7 +500,7 @@ impl<B: Body> Robot<B> {
         let event = match heard {
             Err(Error::Link) => return false,
             Err(error) => {
-                self.trouble = Some(error);
+                self.trouble = Some((voice.link.host, error));
                 if let Some(rehearsal) = voice.rehearsal.take() {
                     drop(rehearsal.send(Err(Refusal::Failed(error.to_string()))));
                 }
@@ -583,7 +601,7 @@ fn rehearse<B: Body>(robot: &Mutex<Robot<B>>) -> Result<(), Refusal> {
         if robot.shelf.is_playing() {
             return Err(Refusal::Playing);
         }
-        let trouble = robot.trouble.map_or(Refusal::NoHost, broken);
+        let trouble = robot.trouble().map_or(Refusal::NoHost, broken);
         let next = robot.shelf.slot(robot.shelf.next());
         let package = next.and_then(Slot::active).ok_or(Refusal::NoHost)?;
         let Some(link) = robot.voice.as_ref().filter(|v| v.ready).map(|v| v.link) else {

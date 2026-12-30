@@ -72,7 +72,7 @@ pub trait Devices {
     fn ask(&mut self, action: Action, computed: String, recording: Arc<Recording>);
     fn hang_up(&mut self);
     fn publish(&mut self, state: CoreSnapshot, step: &StepOutput);
-    fn shelved(&mut self, shelf: &Shelf<'static>, change: Result<(), Error>);
+    fn shelved(&mut self, shelf: &Shelf<'static>, change: Option<Result<(), Error>>);
 }
 
 struct Asked {
@@ -119,7 +119,7 @@ impl<D: Devices> Target<D> {
             code,
             approved_by: None,
         });
-        target.devices.shelved(&target.shelf, Ok(()));
+        target.devices.shelved(&target.shelf, None);
         target
     }
 
@@ -171,7 +171,7 @@ impl<D: Devices> Target<D> {
         }
         self.devices.leave_host();
         self.dialled = game;
-        self.devices.shelved(&self.shelf, Ok(()));
+        self.devices.shelved(&self.shelf, None);
         if let Some((dial, game)) = self.chosen.clone().zip(game) {
             self.devices.dial(dial, game);
         }
@@ -198,7 +198,8 @@ impl<D: Devices> Target<D> {
                 Change::Remove(id) => self.slot().id() == id,
                 Change::PlayNext(_) | Change::Configure(..) => false,
             };
-            let launches = matches!(change, Change::Install(_));
+            let launches =
+                matches!(change, Change::Install(_)) && self.snapshot().incident.is_none();
             if ends_the_game && !self.slot().is_idle() {
                 self.advance(Event::StopGesture);
             }
@@ -209,12 +210,16 @@ impl<D: Devices> Target<D> {
             let Some(change) = self.changes.pop_front() else {
                 return;
             };
-            let result = self.apply(change);
-            self.devices.shelved(&self.shelf, result);
+            self.apply(change);
         }
     }
 
-    fn apply(&mut self, change: Change) -> Result<(), Error> {
+    fn apply(&mut self, change: Change) {
+        let result = self.change(change);
+        self.devices.shelved(&self.shelf, Some(result));
+    }
+
+    fn change(&mut self, change: Change) -> Result<(), Error> {
         let by = Reauthenticated(THIS_COMPUTER);
         let mut launch = Launch {
             devices: &mut self.devices,
@@ -273,6 +278,9 @@ impl<D: Devices> Target<D> {
                     .retain(|input| !matches!(input, Input::Authenticated(_) | Input::Host(_)));
                 self.chosen = Some(dial);
                 self.dialled = None;
+            }
+            Input::Manage(change @ (Change::PlayNext(_) | Change::Configure(..))) => {
+                self.apply(change);
             }
             Input::Manage(change) => self.changes.push_back(change),
             Input::Rehearse => self.rehearse(),

@@ -42,6 +42,7 @@ pour chaque événement local et `serve` pour chaque connexion. Implémentez `Bo
 - l’enregistrement de l’identité, des appareils autorisés, des accords, des jeux et de la liste de rappels. `Robot` les garde en mémoire vive ;
 - le son et l’affichage réels. `Body::perform` doit aujourd’hui terminer l’action avant de répondre ;
 - la capture du micro vers l’hôte et l’heure du cœur pendant un silence ;
+- la vérification du trajet. Le robot croit aujourd’hui le trajet qu’annonce l’hôte authentifié, car une passerelle Tailscale masque l’adresse d’origine ;
 - le point d’accès Wi-Fi temporaire, son mot de passe et l’affichage du code.
 
 ## Compiler sans robot

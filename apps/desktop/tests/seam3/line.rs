@@ -19,6 +19,7 @@ use mayoli_modules::Package;
 
 use crate::game::Game;
 use crate::shelf::{Home, game as signed};
+use crate::ui::Agreeable;
 
 pub struct Ears;
 
@@ -56,7 +57,7 @@ pub struct Computer<S, J> {
     host: StaticSecret,
     target: StaticSecret,
     door: Option<OpenDoor>,
-    _home: Home,
+    home: Home,
 }
 
 fn package() -> Package<'static> {
@@ -80,7 +81,7 @@ impl<S: Transcriber + Send + 'static, J: Judge + Send + 'static> Computer<S, J> 
             host: StaticSecret::random(),
             target: StaticSecret::random(),
             door: None,
-            _home: home,
+            home,
         };
         computer.open(listener);
         computer
@@ -330,6 +331,21 @@ fn a_test_phrase_checks_the_route_the_identity_and_both_engines() {
     assert_eq!(full, Err(Error::OutOfMemory));
     let refused = Err(Trouble::Host(Error::OutOfMemory));
     assert_eq!(computer.dial().rehearse(&package()), refused);
+}
+
+#[test]
+fn a_host_serves_a_missing_game_as_soon_as_its_file_is_imported() {
+    let computer = Computer::new(INTEGRATED, Host::new(Ears, Agreeable));
+    let game = Package::verify(signed("autre", 1, 1)).unwrap();
+    let (inputs, _inbox) = channel();
+    let (health, news) = channel();
+    let _line = Line::open(computer.dial(), game.fingerprint(), inputs, move |state| {
+        health.send(state).unwrap_or_default();
+    });
+    let next = || news.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(next(), Err(Trouble::Host(Error::Game)));
+    computer.home.library.add(Arc::new(game)).unwrap();
+    assert!((0..5).any(|_| next().is_ok()));
 }
 
 #[test]

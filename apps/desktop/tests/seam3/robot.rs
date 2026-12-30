@@ -4,15 +4,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use mayoli_core::{Action, CODE_LIFETIME_MS, DrawStrategy, Event, PhaseKind, TargetCapabilities};
+use mayoli_core::{
+    Action, CODE_LIFETIME_MS, CriticalIncident, DrawStrategy, Event, PhaseKind, TargetCapabilities,
+};
 use mayoli_desktop::app::Answer;
 use mayoli_desktop::library::{GAME, LIMITS};
 use mayoli_desktop::line::Place;
-use mayoli_desktop::robot::{Contact, Contacted, Remote};
-use mayoli_desktop::settings::Settings;
+use mayoli_desktop::robot::{Contact, Contacted, Remote, Setback, meet};
+use mayoli_desktop::settings::{Network, Settings};
 use mayoli_host::Error;
 use mayoli_host::link::StaticSecret;
-use mayoli_host::link::control::{Code, Identity, Request, Status};
+use mayoli_host::link::control::{
+    Code, Done, Identity, Purpose, Refusal, Request, Shelved, Status,
+};
 use mayoli_k151::robot::{Body, Robot, serve};
 use mayoli_modules::{Package, Registry, Shelf, Target};
 use rune::PowerEvent;
@@ -32,6 +36,7 @@ struct Toy {
     notices: Vec<u8>,
     storage_broken: bool,
     speech_broken: bool,
+    cut_while_storing: Option<Arc<Radio>>,
 }
 
 impl Body for Toy {
@@ -57,6 +62,10 @@ impl Body for Toy {
     }
 
     fn store_notices(&mut self, list: &[u8]) -> bool {
+        if let Some(radio) = self.cut_while_storing.take() {
+            radio.hang_up();
+            return false;
+        }
         if !self.storage_broken {
             self.notices = list.to_vec();
         }
@@ -70,6 +79,14 @@ struct Radio {
     closed: AtomicBool,
     visits: AtomicUsize,
     streams: Mutex<Vec<TcpStream>>,
+}
+
+impl Radio {
+    fn hang_up(&self) {
+        for stream in self.streams.lock().unwrap().drain(..) {
+            stream.shutdown(Shutdown::Both).unwrap_or_default();
+        }
+    }
 }
 
 struct House {
@@ -131,9 +148,7 @@ impl House {
 
     fn isolate(&self) {
         self.radio.off.store(true, Ordering::Release);
-        for stream in self.radio.streams.lock().unwrap().drain(..) {
-            stream.shutdown(Shutdown::Both).unwrap_or_default();
-        }
+        self.radio.hang_up();
     }
 
     fn return_home(&self) {
@@ -190,7 +205,33 @@ impl House {
         assert!(robot.shelf().is_playing());
     }
 
-    fn ask(&self, secret: &StaticSecret, request: Request) -> (bool, Option<Status>) {
+    fn meet(&self, purpose: Purpose, secret: &StaticSecret, code: &Code) -> Done {
+        let place = Place::ThisComputer(self.address);
+        meet(&place, purpose, secret, code).unwrap().1
+    }
+
+    fn owner(&self) -> StaticSecret {
+        let secret = StaticSecret::random();
+        let code = Code::parse(&self.code()).unwrap();
+        assert_eq!(self.meet(Purpose::Pairing, &secret, &code), Done::Applied);
+        secret
+    }
+
+    fn invite(&self, by: &StaticSecret) -> StaticSecret {
+        let Ok(Done::Invited(code)) = self.ask(by, Request::InviteHost, &[]).0 else {
+            panic!("no invitation");
+        };
+        let guest = StaticSecret::random();
+        self.meet(Purpose::Invitation, &guest, &code);
+        guest
+    }
+
+    fn ask(
+        &self,
+        secret: &StaticSecret,
+        request: Request,
+        file: &[u8],
+    ) -> (Result<Done, Setback>, Option<Status>) {
         let contact = Contact {
             place: Place::ThisComputer(self.address),
             secret: secret.clone(),
@@ -201,15 +242,15 @@ impl House {
         let remote = Remote::open(contact, move |contacted| {
             heard.send(contacted).unwrap_or_default();
         });
-        remote.ask(request, Vec::new(), move |result| {
-            answered.send(result.is_ok()).unwrap();
+        remote.ask(request, file.to_vec(), move |result| {
+            answered.send(result).unwrap();
         });
-        let accepted = answer.recv_timeout(Duration::from_secs(5)).unwrap();
+        let outcome = answer.recv_timeout(Duration::from_secs(5)).unwrap();
         let status = match news.recv_timeout(Duration::from_secs(5)).unwrap() {
             Contacted::Known(status) => Some(*status),
             _ => None,
         };
-        (accepted, status)
+        (outcome, status)
     }
 
     fn installed(&self, id: &str) -> Option<u32> {
@@ -234,8 +275,19 @@ impl Drop for House {
     }
 }
 
+fn saved(store: &Credentials) -> Settings {
+    Settings::load(store).unwrap().unwrap()
+}
+
 fn identity(store: &Credentials) -> Identity {
-    Settings::load(store).unwrap().unwrap().identity()
+    saved(store).identity()
+}
+
+fn import(screen: &mut Screen, bytes: &[u8]) {
+    let file = screen.home.folder.path().join("jeu");
+    std::fs::write(&file, bytes).unwrap();
+    screen.click("import-game");
+    screen.rt.resolve_file_dialog(Some(file)).unwrap();
 }
 
 #[test]
@@ -272,7 +324,7 @@ fn a_first_pairing_needs_a_fresh_code_then_moves_the_robot_to_the_home_wifi() {
     screen.says("message", "même Wi-Fi");
     let wifi = Some(("Maison".to_owned(), "motdepasse".to_owned()));
     assert_eq!(house.robot().body.wifi, wifi);
-    let robot = Settings::load(&store).unwrap().unwrap().robot.unwrap();
+    let robot = saved(&store).robot.unwrap();
     assert_eq!(robot.address.to_string(), HOME);
     assert_eq!(robot.identity, house.robot().identity());
     screen.wait(|s| s.rt.find("wifi").is_none() && s.rt.find("robot-host").is_some());
@@ -295,7 +347,10 @@ fn another_device_waits_for_an_approval_and_loses_its_access_once_removed() {
         .unzip();
     house.settle(&mut screens[0]);
     house.pair(&mut screens[1]);
+    screens[1].says("message", "Acceptez cet ordinateur");
     screens[1].says("robot-state", "doit l’accepter");
+    screens[0].click("choose-host");
+    screens[0].says("robot-host", "cet ordinateur");
     assert_eq!(screens[1].rt.find("choose-host"), None);
     let second = identity(&stores[1]);
     screens[0].says("asking", &second.to_string());
@@ -307,12 +362,29 @@ fn another_device_waits_for_an_approval_and_loses_its_access_once_removed() {
     screens[0].click(&remove);
     screens[0].wait(|s| s.rt.find(&remove).is_none() && s.rt.find("planned-0").is_none());
     screens[1].says("robot-state", "n’autorise pas");
-    let secret = Settings::load(&stores[1]).unwrap().unwrap().secret();
-    assert_eq!(
-        house.ask(&secret, Request::ReduceMotion(true)),
-        (false, None)
-    );
+    let denied = (Err(Setback::Refused(Refusal::Denied)), None);
+    let secret = saved(&stores[1]).secret();
+    assert_eq!(house.ask(&secret, Request::ReduceMotion(true), &[]), denied);
     assert!(!house.robot().body.reduced);
+}
+
+#[test]
+fn a_removed_device_loses_its_voice_even_when_it_was_first_an_invited_host() {
+    let house = House::default();
+    let owner = house.owner();
+    let guest = house.invite(&owner);
+    let host = Identity::of(&guest);
+    let code = Code::parse(&house.code()).unwrap();
+    assert_eq!(house.meet(Purpose::Pairing, &guest, &code), Done::Waiting);
+    let (accepted, status) = house.ask(&owner, Request::Accept(host), &[]);
+    assert_eq!(accepted, Ok(Done::Applied));
+    let status = status.unwrap();
+    assert_eq!((status.devices.len(), status.host), (2, Some(host)));
+    let (removed, status) = house.ask(&owner, Request::RemoveDevice(host), &[]);
+    assert_eq!(removed, Ok(Done::Applied));
+    let status = status.unwrap();
+    assert_eq!((status.devices.len(), status.host), (1, None));
+    assert!(house.robot().shelf().access().host().is_none());
 }
 
 #[test]
@@ -323,6 +395,7 @@ fn removals_wait_for_an_isolated_robot_and_can_be_cancelled() {
     house.adopt(&mut screen);
     screen.click("allow-tailscale");
     screen.says("route-tailscale", ": autorisé");
+    assert_eq!(saved(&store).robot.unwrap().serves, Some(Network::Lan));
     assert!(screen.words("leaves-home").contains("quitter la maison"));
     house.isolate();
     screen.says("robot-state", "ne répond pas");
@@ -331,7 +404,7 @@ fn removals_wait_for_an_isolated_robot_and_can_be_cancelled() {
         screen.click(&format!("revoke-{route}"));
         screen.says(&format!("route-{route}"), "en attente");
     }
-    assert_eq!(Settings::load(&store).unwrap().unwrap().planned.len(), 2);
+    assert_eq!(saved(&store).planned.len(), 2);
 
     let mut restarted = house.visitor(&store);
     drop(screen);
@@ -343,6 +416,7 @@ fn removals_wait_for_an_isolated_robot_and_can_be_cancelled() {
     restarted.says("robot-state", "Mayoli répond.");
     restarted.says("route-lan", "non autorisé");
     restarted.says("route-tailscale", ": autorisé");
+    restarted.says("robot-answering", "Tailscale");
     restarted.wait(|s| s.rt.find("planned-0").is_none());
 }
 
@@ -363,7 +437,8 @@ fn an_invited_host_lends_its_voice_without_any_right_to_configure() {
     visitor.click("join-lan");
     visitor.write("code", &code);
     visitor.click("meet");
-    visitor.says("robot-state", "ne peut pas le régler");
+    visitor.says("guest", "ne peut pas régler");
+    visitor.says("robot-state", "ne répond pas à cet ordinateur");
     let host = identity(&guest);
     screen.says("robot-host", &host.short());
     screen.says("robot-mic", "non autorisé");
@@ -371,9 +446,11 @@ fn an_invited_host_lends_its_voice_without_any_right_to_configure() {
     screen.says("robot-mic", "Micro autorisé");
     screen.says("robot-answering", "réseau de la maison");
     screen.says("robot-listening", "Micro coupé");
+    visitor.says("robot-state", "est relié au robot");
 
-    let secret = Settings::load(&guest).unwrap().unwrap().secret();
-    assert_eq!(house.ask(&secret, Request::InviteHost), (false, None));
+    let denied = (Err(Setback::Refused(Refusal::Denied)), None);
+    let secret = saved(&guest).secret();
+    assert_eq!(house.ask(&secret, Request::InviteHost, &[]), denied);
     visitor.change(|s| s.power(PowerEvent::ScreenLocked));
     screen.click("robot-test");
     screen.says("message", "a compris la phrase d’essai");
@@ -387,6 +464,33 @@ fn an_invited_host_lends_its_voice_without_any_right_to_configure() {
         house.robot().shelf().current().snapshot().phase,
         PhaseKind::Resting
     );
+    screen.click("revoke-lan");
+    screen.says("robot-answering", "Aucun hôte relié");
+    screen.says("robot-listening", "Micro coupé");
+}
+
+#[test]
+fn a_host_that_returns_during_a_game_hears_the_game_being_played() {
+    let house = House::default();
+    let store = Credentials::memory();
+    let mut screen = house.visitor(&store);
+    house.adopt(&mut screen);
+    let secret = saved(&store).secret();
+    let install = Request::Install {
+        replaces: None,
+        interrupt: false,
+    };
+    let (installed, _) = house.ask(&secret, install, &signed("autre", 1, 1));
+    assert_eq!(installed, Ok(Done::Applied));
+    screen.says("robot-answering", "réseau de la maison");
+    house.play();
+    let (chosen, _) = house.ask(&secret, Request::PlayNext("autre".to_owned()), &[]);
+    assert_eq!(chosen, Ok(Done::Applied));
+    house.isolate();
+    screen.says("robot-state", "ne répond pas");
+    house.return_home();
+    screen.says("robot-answering", "réseau de la maison");
+    assert!(house.robot().shelf().is_playing());
 }
 
 #[test]
@@ -397,12 +501,9 @@ fn a_planned_game_waits_for_the_end_of_the_round_or_an_explicit_stop() {
     house.adopt(&mut screen);
     house.play();
     screen.says("robot-listening", "Mayoli écoute");
-    let file = screen.home.folder.path().join("jeu.mayoli");
-    std::fs::write(&file, signed("autre", 1, 1)).unwrap();
     screen.click("tab-games");
     screen.click("games-robot");
-    screen.click("import-game");
-    screen.rt.resolve_file_dialog(Some(file.clone())).unwrap();
+    import(&mut screen, &signed("autre", 1, 1));
     assert!(screen.until("candidate"));
     screen.click("install");
     screen.says(
@@ -423,18 +524,52 @@ fn a_planned_game_waits_for_the_end_of_the_round_or_an_explicit_stop() {
     screen.click("tab-robot");
     screen.says("robot-state", "ne répond pas");
     screen.click("tab-games");
-    std::fs::write(&file, signed("autre", 2, 1)).unwrap();
-    screen.click("import-game");
-    screen.rt.resolve_file_dialog(Some(file)).unwrap();
-    screen.says("candidate-target", "compatible");
-    screen.click("install");
+    for version in [2, 3] {
+        import(&mut screen, &signed("autre", version, 1));
+        screen.says("candidate-target", "compatible");
+        screen.click("install");
+        screen.says("planned-0", &format!("version {version}"));
+    }
     screen.says("planned-0", "Remplacer");
+    assert_eq!(saved(&store).planned.len(), 1);
     assert_eq!(screen.words("waiting-autre"), "Changement en attente");
     house.robot().body.speech_broken = true;
     house.return_home();
     screen.says("message", "Un changement prévu est refusé");
     assert_eq!(house.installed("autre"), Some(1));
     screen.wait(|s| s.rt.find("planned-0").is_none());
+}
+
+#[test]
+fn a_planned_game_waits_for_the_end_of_an_incident_and_only_the_latest_file_counts() {
+    let house = House::default();
+    let store = Credentials::memory();
+    let mut screen = house.visitor(&store);
+    house.settle(&mut screen);
+    house.isolate();
+    screen.says("robot-state", "ne répond pas");
+    screen.click("tab-games");
+    screen.click("games-robot");
+    for version in [1, 2] {
+        import(&mut screen, &signed("autre", version, 1));
+        screen.says("candidate-author", &format!("Version {version}"));
+        screen.click("install");
+        screen.says("planned-0", &format!("version {version}"));
+    }
+    let incident = CriticalIncident::ListeningIndicator;
+    house.robot().advance(Event::CriticalIncident(incident));
+    house.return_home();
+    screen.says("planned-state", "après un incident");
+    screen.click("tab-robot");
+    screen.click("restore");
+    screen.wait(|s| s.rt.find("planned-0").is_none());
+    assert_eq!(house.installed("autre"), Some(2));
+
+    screen.click("forget-robot");
+    assert!(screen.until("meet"));
+    screen.click("tab-games");
+    import(&mut screen, &signed("encore", 1, 1));
+    screen.says("candidate-target", "Cet ordinateur : compatible");
 }
 
 #[test]
@@ -452,7 +587,7 @@ fn a_planned_change_is_refused_when_another_device_changed_the_game_first() {
     screen.click(&format!("withdraw-{QUIZ}"));
     screen.says("planned-0", "Retirer « Les bébés animaux »");
     let by = mayoli_core::Reauthenticated(mayoli_core::DeviceId(1));
-    let mut planned = Settings::load(&store).unwrap().unwrap();
+    let mut planned = saved(&store);
     let mayoli_desktop::settings::Planned::Remove { game, .. } = &mut planned.planned[0] else {
         panic!("another change");
     };
@@ -464,7 +599,15 @@ fn a_planned_change_is_refused_when_another_device_changed_the_game_first() {
     let mut restarted = house.visitor(&store);
     restarted.says("warning", "a changé depuis cette demande");
     assert!(house.installed(QUIZ).is_some());
-    assert!(Settings::load(&store).unwrap().unwrap().planned.is_empty());
+    assert!(saved(&store).planned.is_empty());
+
+    let install = Request::Install {
+        replaces: Some([0; 32]),
+        interrupt: true,
+    };
+    let (outcome, _) = house.ask(&saved(&store).secret(), install, &signed("autre", 1, 1));
+    assert_eq!(outcome, Err(Setback::Refused(Refusal::Changed)));
+    assert_eq!(house.installed("autre"), None);
 }
 
 #[test]
@@ -479,23 +622,52 @@ fn a_recall_waits_for_the_robot_then_blocks_its_game() {
     let mut screen = Screen::among(house.around(newer), &store, adult, TALL);
     house.settle(&mut screen);
     screen.says("robot-recalls", "en attente");
-    house.robot().body.storage_broken = false;
+    {
+        let body = &mut house.robot().body;
+        body.storage_broken = false;
+        body.cut_while_storing = Some(house.radio.clone());
+    }
     house.isolate();
     house.return_home();
     screen.says("robot-recalls", "à jour");
     assert_eq!(house.robot().body.notices, list);
+    assert!(house.robot().body.cut_while_storing.is_none());
 
-    let file = screen.home.folder.path().join("jeu");
-    std::fs::write(&file, recall).unwrap();
     screen.click("tab-games");
     for target in ["games-here", "games-robot"] {
         screen.click(target);
-        screen.click("import-game");
-        screen.rt.resolve_file_dialog(Some(file.clone())).unwrap();
+        import(&mut screen, &recall);
         screen.says("candidate-target", "Une réplique est fausse");
         assert_eq!(screen.rt.find("install"), None);
         screen.click("discard");
     }
+}
+
+#[test]
+fn a_recalled_version_gives_way_to_an_older_safe_one() {
+    let recalled = signed("autre", 2, 1);
+    let old = Home::new(recalls(1, None));
+    let house = House::new(old.library.registry(Target::K151).clone());
+    let owner = house.owner();
+    let install = Request::Install {
+        replaces: None,
+        interrupt: false,
+    };
+    assert!(house.ask(&owner, install, &recalled).0.is_ok());
+    let store = Credentials::memory();
+    let newer = Home::new(recalls(2, Some(&recalled)));
+    let mut screen = Screen::among(house.around(newer), &store, adult, TALL);
+    house.pair(&mut screen);
+    let asking = Request::Accept(identity(&store));
+    assert!(house.ask(&owner, asking, &[]).0.is_ok());
+    screen.says("robot-recalls", "à jour");
+    screen.click("tab-games");
+    screen.click("games-robot");
+    screen.says("blocked", "Une réplique est fausse");
+    import(&mut screen, &signed("autre", 1, 1));
+    screen.says("candidate-target", "compatible");
+    screen.click("install");
+    screen.wait(|_| house.installed("autre") == Some(1));
 }
 
 #[test]
@@ -519,6 +691,10 @@ fn a_computer_without_enough_memory_still_manages_the_robot() {
     screen.click("tab-robot");
     screen.click("reduce-motion");
     screen.wait(|_| house.robot().body.reduced);
+
+    let guest = house.invite(&saved(&store).secret());
+    screen.says("robot-host", &Identity::of(&guest).short());
+    screen.says("robot-answering", "Aucun hôte relié");
 }
 
 #[test]
@@ -531,24 +707,74 @@ fn a_refused_adult_changes_nothing_on_the_robot() {
     let store = Credentials::memory();
     let around = house.around(Home::default());
     let mut screen = Screen::among(around, &store, sometimes, TALL);
-    house.adopt(&mut screen);
+    let refuse = |screen: &mut Screen, tab: &str, actions: &[&str]| {
+        REFUSED.store(true, Ordering::Release);
+        for action in actions {
+            screen.click(tab);
+            assert_eq!(screen.words("message"), "");
+            screen.click(action);
+            screen.says("message", "réservés à un adulte");
+        }
+        REFUSED.store(false, Ordering::Release);
+    };
+    house.settle(&mut screen);
+    refuse(&mut screen, "tab-robot", &["choose-host"]);
+    assert_eq!(house.robot().shelf().access().host(), None);
+    screen.click("choose-host");
+    screen.says("robot-host", "cet ordinateur");
+    screen.click("allow-lan");
+    screen.says("robot-answering", "réseau de la maison");
+    refuse(&mut screen, "tab-robot", &["allow-tailscale"]);
+    screen.click("allow-tailscale");
+    screen.says("route-tailscale", ": autorisé");
+
+    let other = StaticSecret::random();
+    let code = Code::parse(&house.code()).unwrap();
+    house.meet(Purpose::Pairing, &other, &code);
+    screen.wait(|s| s.rt.find("accept").is_some());
     let before = house.robot().shelf().access().revision();
-    REFUSED.store(true, Ordering::Release);
-    for action in [
+    let robot = saved(&store).robot;
+    let actions = [
+        "accept",
+        "use-tailscale",
         "revoke-lan",
-        "allow-tailscale",
         "invite-host",
         "forget-robot",
-    ] {
-        screen.click(action);
-        screen.says("message", "réservés à un adulte");
-        screen.click("tab-robot");
+    ];
+    refuse(&mut screen, "tab-robot", &actions);
+    {
+        let robot = house.robot();
+        assert_eq!(robot.shelf().access().revision(), before);
+        assert_eq!(robot.shelf().access().controllers().len(), 1);
     }
+    assert_eq!(saved(&store).robot, robot);
+
+    while screen.inbox.try_recv().is_ok() {}
+    let shelf = screen.home.library.shelf(DrawStrategy::CatalogOrder);
+    let games = shelf.unwrap().slots().filter_map(Shelved::of).collect();
+    screen.change(move |s| s.shelved(games, QUIZ.to_owned(), Ok(()), true));
     screen.click("tab-games");
+    import(&mut screen, &signed("autre", 1, 1));
+    assert!(screen.until("install"));
+    let withdraw = format!("withdraw-{QUIZ}");
+    refuse(&mut screen, "tab-games", &["install", &withdraw]);
     screen.click("games-robot");
-    screen.click(&format!("withdraw-{QUIZ}"));
-    screen.says("message", "réservés à un adulte");
-    assert_eq!(house.robot().shelf().access().revision(), before);
-    let settings = Settings::load(&store).unwrap().unwrap();
-    assert!(settings.planned.is_empty() && settings.robot.is_some());
+    refuse(&mut screen, "tab-games", &["install", &withdraw]);
+    assert!(saved(&store).planned.is_empty());
+    assert!(screen.inbox.try_recv().is_err());
+
+    house.play();
+    screen.click("install");
+    screen.wait(|s| s.rt.find("force-0").is_some());
+    refuse(&mut screen, "tab-games", &["force-0"]);
+    assert_eq!(house.installed("autre"), None);
+    assert!(house.robot().shelf().is_playing());
+
+    let incident = CriticalIncident::ListeningIndicator;
+    house.robot().advance(Event::CriticalIncident(incident));
+    screen.click("tab-robot");
+    screen.wait(|s| s.rt.find("restore").is_some());
+    refuse(&mut screen, "tab-robot", &["restore"]);
+    let state = house.robot().shelf().current().snapshot();
+    assert_eq!(state.incident, Some(incident));
 }

@@ -20,6 +20,7 @@ pub(super) struct Companion {
     visit: u64,
     remote: Option<Remote>,
     attendance: Option<Attendance>,
+    pub attended: Option<bool>,
     pub reach: Option<Reach>,
     pub status: Option<Box<Status>>,
     pub meeting: bool,
@@ -52,9 +53,16 @@ impl Mayoli {
             secret: self.settings.secret(),
             robot: robot.identity,
         };
-        self.companion.attendance = robot
-            .serves
-            .map(|network| (self.outside.attend)(contact.clone(), network.into()));
+        self.companion.attendance = robot.serves.map(|network| {
+            let app = self.app.clone();
+            let heard = move |attended| {
+                app.update_if(move |s, _| {
+                    s.companion.visit == visit
+                        && s.companion.attended.replace(attended) != Some(attended)
+                });
+            };
+            (self.outside.attend)(contact.clone(), network.into(), Box::new(heard))
+        });
         if !robot.adult {
             return;
         }
@@ -147,13 +155,16 @@ impl Mayoli {
             self.companion.sending = true;
             self.ask_robot(Request::Notices, list, |s, answer| {
                 s.companion.sending = false;
-                s.companion.list_refused = answer.is_err();
+                s.companion.list_refused = matches!(answer, Err(Setback::Refused(_)));
                 s.send_planned();
             });
             return;
         }
-        let waits = |planned: &&Planned| !(planned.ends_a_game() && status.playing);
-        if let Some(planned) = self.settings.planned.iter().find(waits).cloned() {
+        let ready = |planned: &&Planned| {
+            !(planned.ends_a_game() && status.playing
+                || planned.file().is_some() && status.incident)
+        };
+        if let Some(planned) = self.settings.planned.iter().find(ready).cloned() {
             self.carry_out(planned, false);
         }
     }
@@ -182,10 +193,11 @@ impl Mayoli {
         });
     }
 
-    fn forget(&self, planned: Planned) {
-        self.change(
+    fn forget(&mut self, planned: Planned) {
+        self.settings.planned.retain(|other| *other != planned);
+        self.record(
             move |settings| settings.planned.retain(|other| *other != planned),
-            |s| {
+            |s, _| {
                 s.companion.sending = false;
                 s.send_planned();
             },
@@ -194,7 +206,16 @@ impl Mayoli {
 
     pub(super) fn cancel(&self, planned: Planned) {
         self.change(
-            move |settings| settings.planned.retain(|other| *other != planned),
+            move |settings| {
+                settings.planned.retain(|other| *other != planned);
+                let this = settings.identity();
+                if let Planned::Revoke { host, network } = planned
+                    && host == this
+                    && let Some(robot) = &mut settings.robot
+                {
+                    robot.serves.get_or_insert(network);
+                }
+            },
             |_| {},
         );
     }
@@ -204,8 +225,17 @@ impl Mayoli {
     }
 
     pub(super) fn schedule(&mut self, planned: Planned) {
-        let known = &self.settings.planned;
-        let kept = known.iter().filter(|other| !planned.supersedes(other));
+        let library = self.outside.library.clone();
+        let game = move |planned: &Planned| {
+            let package = library.find(&planned.file()?)?;
+            Some(package.manifest().id.clone())
+        };
+        let installed = game(&planned);
+        let supersedes = move |planned: &Planned, other: &Planned| {
+            planned.supersedes(other) || installed.is_some() && installed == game(other)
+        };
+        let known = self.settings.planned.iter();
+        let kept = known.filter(|other| !supersedes(&planned, other));
         if kept.count() >= MAX_PLANNED {
             return self.tell("Quatre changements attendent déjà. Annulez-en un.");
         }
@@ -218,7 +248,9 @@ impl Mayoli {
                 {
                     robot.serves.take_if(|serves| *serves == network);
                 }
-                settings.planned.retain(|other| !planned.supersedes(other));
+                settings
+                    .planned
+                    .retain(|other| !supersedes(&planned, other));
                 settings.planned.push(planned);
             },
             Self::send_planned,
@@ -237,9 +269,13 @@ impl Mayoli {
             let met = meet(&place, purpose, &secret, &code);
             app.update(move |s, _| {
                 s.companion.meeting = false;
-                let identity = match met {
-                    Ok(identity) => identity,
+                let (identity, done) = match met {
+                    Ok(met) => met,
                     Err(setback) => return s.tell(format!("{setback}.")),
+                };
+                let message = match done {
+                    Done::Waiting => "Acceptez cet ordinateur depuis un appareil déjà autorisé.",
+                    _ => "Mayoli connaît maintenant cet ordinateur.",
                 };
                 let robot = Robot {
                     identity,
@@ -252,7 +288,7 @@ impl Mayoli {
                         settings.robot = Some(robot);
                         settings.planned.clear();
                     },
-                    |s| s.tell("Mayoli connaît maintenant cet ordinateur."),
+                    move |s| s.tell(message),
                 );
             });
         });

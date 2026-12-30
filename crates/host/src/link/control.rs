@@ -234,6 +234,7 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Done {
     Applied,
+    Waiting,
     Joined(String),
     Invited(Code),
 }
@@ -268,6 +269,7 @@ pub struct Shelved {
     pub id: String,
     pub title: String,
     pub author: String,
+    pub author_key: [u8; 32],
     pub version: u32,
     pub game: Fingerprint,
     pub settings: Option<Settings>,
@@ -282,6 +284,7 @@ impl Shelved {
             id: manifest.id.clone(),
             title: manifest.title.clone(),
             author: manifest.author.clone(),
+            author_key: package.author_key(),
             version: manifest.version,
             game: package.fingerprint(),
             settings: slot.settings().map(QuizConfig::into),

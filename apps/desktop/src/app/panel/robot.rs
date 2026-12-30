@@ -85,7 +85,8 @@ impl Mayoli {
         let here = host == self.settings.identity();
         self.confirm_adult(move |s| {
             s.order(request, move |s, _| {
-                if here {
+                let robot = s.settings.robot.as_ref();
+                if here && robot.is_some_and(|robot| robot.serves.is_none()) {
                     s.serve(network);
                 }
             });
@@ -158,10 +159,15 @@ impl Mayoli {
         if self.settings.planned.is_empty() {
             return page;
         }
-        let playing = self.companion.near().is_some_and(|status| status.playing);
+        let near = self.companion.near();
+        let playing = near.is_some_and(|status| status.playing);
+        let incident = near.is_some_and(|status| status.incident)
+            && self.settings.planned.iter().any(|p| p.file().is_some());
         page = page.child(section("Changements en attente")).child(
             paragraph(if playing {
                 "Hôte déjà occupé. Un changement de jeu attend la fin de la partie."
+            } else if incident {
+                "La voix est coupée après un incident. Rétablissez-la dans « Robot » pour installer le jeu."
             } else {
                 "Mayoli les vérifie et les applique dès qu’il répond."
             })
@@ -205,16 +211,21 @@ impl Panel {
             Some(robot) if !robot.adult => page
                 .child(section("Hôte invité"))
                 .child(
-                    paragraph(match robot.serves {
-                        Some(Network::Tailscale) => {
-                            "Cet ordinateur comprend la voix de ce robot par Tailscale. Il ne peut pas le régler."
-                        }
-                        _ => {
-                            "Cet ordinateur comprend la voix de ce robot sur le réseau de la maison. Il ne peut pas le régler."
+                    paragraph(match s.companion.attended {
+                        None => "Recherche de Mayoli…",
+                        Some(true) => "Cet ordinateur est relié au robot et comprend sa voix.",
+                        Some(false) => {
+                            "Le robot ne répond pas à cet ordinateur. Vérifiez qu’il est allumé, qu’il a cet ordinateur comme hôte et que ce trajet est autorisé."
                         }
                     })
-                    .key("robot-state"),
+                    .key("robot-state")
+                    .live_region(LiveRegion::Polite),
                 )
+                .child(paragraph(match robot.serves {
+                    Some(Network::Tailscale) => "Trajet : Tailscale.",
+                    _ => "Trajet : réseau de la maison.",
+                }))
+                .child(paragraph("Cet ordinateur ne peut pas régler le robot.").key("guest"))
                 .child(forget_button()),
             Some(robot) => self.companion(s, robot, page),
         }
@@ -260,7 +271,7 @@ impl Panel {
                 Some(Reach::Near) => "Mayoli répond.",
                 Some(Reach::Away) => "Mayoli ne répond pas. Les changements attendent son retour.",
                 Some(Reach::Stranger) => {
-                    "Mayoli n’autorise pas cet ordinateur. Un appareil déjà autorisé doit l’accepter."
+                    "Mayoli n’autorise pas cet ordinateur. Un appareil déjà autorisé doit l’accepter. Après un refus ou deux minutes, oubliez ce robot et refaites l’association."
                 }
             })
             .key("robot-state")
@@ -273,7 +284,7 @@ impl Panel {
             }
             page = devices(s, status, page);
             page = host(s, robot, status, page);
-            page = listening(s, status, page);
+            page = listening(s, robot, status, page);
             page = comfort(s, status, page);
         }
         s.planned(page).child(forget_button())
@@ -424,8 +435,11 @@ fn host(s: &Mayoli, robot: &Robot, status: &Status, mut page: El) -> El {
     page.child(paragraph(format!("Avec Tailscale : {LEAVES_HOME}")).key("leaves-home"))
 }
 
-fn listening(s: &Mayoli, status: &Status, mut page: El) -> El {
+fn listening(s: &Mayoli, robot: &Robot, status: &Status, mut page: El) -> El {
     let near = s.companion.near().is_some();
+    let astray = status.host == Some(s.settings.identity())
+        && robot.serves.is_some()
+        && s.companion.attended == Some(false);
     page = page
         .child(section("Écoute"))
         .child(
@@ -451,6 +465,10 @@ fn listening(s: &Mayoli, status: &Status, mut page: El) -> El {
                 (Some(Network::Lan), _) => "Hôte relié par le réseau de la maison.".to_owned(),
                 (Some(Network::Tailscale), _) => "Hôte relié par Tailscale.".to_owned(),
                 (_, Some(trouble)) => format!("{trouble}."),
+                _ if astray => {
+                    "Aucun hôte relié. Cet ordinateur ne joint pas Mayoli par le trajet utilisé."
+                        .to_owned()
+                }
                 _ => "Aucun hôte relié.".to_owned(),
             })
             .key("robot-answering"),

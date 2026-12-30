@@ -65,13 +65,14 @@ static ATTENTIVE: Icon = Icon::svg("attentive", include_str!("../assets/signs/at
 static PAUSED: Icon = Icon::svg("paused", include_str!("../assets/signs/paused.svg"));
 
 pub type Answer = Box<dyn FnOnce(bool) + Send>;
+pub type Attended = Box<dyn Fn(bool) + Send>;
 type StoreJob = Box<dyn FnOnce(&Credentials) + Send>;
 
 pub struct Outside {
     pub inputs: Sender<Input>,
     pub integrated: Dial,
     pub open_door: Box<dyn Fn(Door) -> io::Result<OpenDoor>>,
-    pub attend: Box<dyn Fn(Contact, Route) -> Attendance>,
+    pub attend: Box<dyn Fn(Contact, Route, Attended) -> Attendance>,
     pub locate: Box<dyn Fn(&str) -> Place>,
     pub authenticate: fn(Answer),
     pub store: Credentials,
@@ -200,8 +201,12 @@ impl Mayoli {
     fn load_engines(&mut self) {
         self.engines = None;
         let (app, load) = (self.app.clone(), self.outside.load_engines.clone());
+        let models = self.outside.models.clone();
         thread::spawn(move || {
             let health = load();
+            if health == Err(Error::InvalidModel) {
+                models.discard_damaged();
+            }
             app.update(move |s, _| s.engines = Some(health));
         });
     }
@@ -224,6 +229,18 @@ impl Mayoli {
         change: impl FnOnce(&mut Settings) + Send + 'static,
         then: impl FnOnce(&mut Self) + Send + 'static,
     ) {
+        self.record(change, |s, saved| {
+            if saved {
+                then(s);
+            }
+        });
+    }
+
+    fn record(
+        &self,
+        change: impl FnOnce(&mut Settings) + Send + 'static,
+        then: impl FnOnce(&mut Self, bool) + Send + 'static,
+    ) {
         let known = self.settings.clone();
         let work = move |store: &Credentials| {
             let mut settings = match Settings::load(store) {
@@ -240,9 +257,12 @@ impl Mayoli {
                 if before.robot != s.settings.robot {
                     s.follow_robot();
                 }
-                then(s);
+                then(s, true);
             }
-            Err(_) => s.tell("Le trousseau du système a refusé l’enregistrement."),
+            Err(_) => {
+                s.tell("Le trousseau du système a refusé l’enregistrement.");
+                then(s, false);
+            }
         });
     }
 
@@ -408,6 +428,12 @@ impl Mayoli {
     fn warning(&self) -> Option<String> {
         if self.state.is_some_and(|state| state.incident.is_some()) {
             return Some("La voix est coupée. Un adulte doit vérifier l’hôte.".to_owned());
+        }
+        let mut games = self.games.iter();
+        if games.any(|game| game.id == self.next && game.blocked.is_some()) {
+            return Some(
+                "Ce jeu est bloqué. Un adulte doit le remplacer ou le retirer.".to_owned(),
+            );
         }
         if self.mic_refused {
             return Some(

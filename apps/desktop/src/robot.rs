@@ -44,15 +44,15 @@ pub fn meet(
     purpose: Purpose,
     secret: &StaticSecret,
     code: &Code,
-) -> Result<Identity, Setback> {
+) -> Result<(Identity, Done), Setback> {
     let stream = place.reach(purpose).ok_or(Setback::Unreachable)?;
     let mut channel =
         Channel::meet(&stream, purpose, secret, code).map_err(|_| Setback::WrongCode)?;
     let (reply, _) = channel
         .receive::<Reply>(0)
         .map_err(|_| Setback::WrongCode)?;
-    reply.outcome.map_err(Setback::Refused)?;
-    Ok(channel.peer())
+    let done = reply.outcome.map_err(Setback::Refused)?;
+    Ok((channel.peer(), done))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

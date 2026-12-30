@@ -52,7 +52,7 @@ Le système redemande l’identité de l’adulte avant chaque changement d’ac
 
 ### Préparer la voix et l’IA
 
-L’onglet « Voix et IA » affiche les trois modèles et leur taille, environ 1,8 Go au total. Téléchargez-les une fois ou importez un dossier qui les contient déjà. L’app vérifie chaque fichier avant de l’utiliser. Un téléchargement interrompu reprend là où il s’est arrêté.
+L’onglet « Voix et IA » affiche les trois modèles et leur taille, environ 1,8 Go au total. Téléchargez-les une fois ou importez un dossier qui les contient déjà. L’app vérifie chaque fichier avant de l’utiliser. Un téléchargement interrompu reprend là où il s’est arrêté. Si un modèle est abîmé, l’app l’efface et propose de le télécharger à nouveau.
 
 Ensuite, il suffit d’ouvrir Mayoli. « Tester » envoie une phrase d’essai à l’hôte choisi, micro coupé, avec la voix et l’IA chargées ensemble. Si la mémoire manque, l’app le dit et garde tous les autres réglages disponibles.
 
@@ -110,3 +110,5 @@ cargo test -p mayoli-desktop --features native --test seam3 native
 ## Avant une première version publique
 
 Les fichiers `assets/recalls/key` et `assets/recalls/list` contiennent une clé de développement et une liste vide. Remplacez les deux ensemble par la clé publique de rappel de Mayoli et une liste [signée avec elle](../../crates/modules/README.md#rappels-et-incompatibilités). Ne placez jamais la graine de signature dans le dépôt.
+
+L’app refuse de démarrer quand elle ne peut pas lire la liste de rappels déjà enregistrée. Après ce changement de clé, supprimez donc `games/recalls` dans le dossier de l’app sur chaque ordinateur qui a servi au développement.

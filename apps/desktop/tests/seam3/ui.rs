@@ -98,7 +98,9 @@ impl Screen {
             inputs,
             integrated: nowhere(),
             open_door: Box::new(|_| Err(std::io::ErrorKind::AddrInUse.into())),
-            attend: Box::new(move |contact, route| attend(contact, route, service.clone())),
+            attend: Box::new(move |contact, route, heard| {
+                attend(contact, route, service.clone(), heard)
+            }),
             locate: Box::new(move |_| robot.clone()),
             authenticate,
             store: store.clone(),
@@ -755,7 +757,12 @@ fn an_offline_import_checks_every_model_before_the_engines_start() {
     });
     let source = around.home.folder.path().join("clé USB");
     std::fs::create_dir(&source).unwrap();
-    std::fs::write(source.join("voix.bin"), "la voix").unwrap();
+    let voice = source.join("voix.bin");
+    std::fs::write(&voice, "la voix").unwrap();
+    let writable = std::fs::metadata(&voice).unwrap().permissions();
+    let mut protected = writable.clone();
+    protected.set_readonly(true);
+    std::fs::set_permissions(&voice, protected).unwrap();
     std::fs::write(source.join("jeu.bin"), "le jep").unwrap();
     let mut screen = Screen::among(around, &Credentials::memory(), adult, 1_600.0);
     screen.panel("tab-voice");
@@ -773,6 +780,7 @@ fn an_offline_import_checks_every_model_before_the_engines_start() {
     screen.says("engines", "sont prêtes");
     screen.says("voix.bin", "prêt");
     assert_eq!(screen.rt.find("download"), None);
+    std::fs::set_permissions(&voice, writable).unwrap();
 }
 
 #[test]
@@ -804,6 +812,13 @@ fn an_adult_reads_a_signed_file_offline_before_it_replaces_a_game() {
     let report = "https://example.org/signaler";
     assert_eq!(screen.rt.take_url_requests(), [report]);
     while screen.inbox.try_recv().is_ok() {}
+    std::fs::write(&file, signed(QUIZ, 99, 1)).unwrap();
+    import(&mut screen);
+    screen.says("candidate-target", "L’auteur diffère");
+    assert_eq!(screen.rt.find("install"), None);
+    std::fs::write(&file, signed("autre", 3, 1)).unwrap();
+    import(&mut screen);
+    screen.says("candidate", "Le jeu des élèves autre");
     screen.click(&format!("questions+-{QUIZ}"));
     let adjusted = match screen.next() {
         Input::Manage(Change::Configure(id, settings)) if id == QUIZ => settings,
@@ -821,9 +836,32 @@ fn an_adult_reads_a_signed_file_offline_before_it_replaces_a_game() {
         Input::Visibility(GameVisibility::Visible)
     ));
     let refused = Err(mayoli_modules::Error::Launch);
-    let games = shelved(&screen.home);
+    let mut games = shelved(&screen.home);
     screen.change(move |s| s.shelved(games, QUIZ.to_owned(), refused, true));
     screen.says("warning", "n’ont pas changé");
+    games = shelved(&screen.home);
+    games[0].blocked = Some("Une réplique est fausse".to_owned());
+    screen.change(move |s| s.shelved(games, QUIZ.to_owned(), Ok(()), true));
+    screen.says("warning", "Ce jeu est bloqué");
+}
+
+#[test]
+fn a_damaged_model_can_be_downloaded_again() {
+    let mut around = Around::new(Home::default());
+    let damaged = Model {
+        name: "voix.bin",
+        url: "https://example.org/voix",
+        size: 7,
+        sha256: [0; 32],
+    };
+    around.models.needed = vec![damaged].leak();
+    std::fs::create_dir_all(&around.models.folder).unwrap();
+    std::fs::write(around.models.folder.join("voix.bin"), "la voix").unwrap();
+    around.load_engines = Arc::new(|| Err(Error::InvalidModel));
+    let mut screen = Screen::among(around, &Credentials::memory(), adult, 1_600.0);
+    screen.panel("tab-voice");
+    screen.says("voix.bin", "à installer");
+    assert!(screen.rt.find("download").is_some());
 }
 
 #[test]

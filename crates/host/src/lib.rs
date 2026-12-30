@@ -33,7 +33,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::Busy => "Hôte déjà occupé",
             Self::InvalidModel => "Modèle absent ou invalide",
-            Self::OutOfMemory => "Mémoire insuffisante. Libérez de la mémoire et réessayez.",
+            Self::OutOfMemory => "Mémoire insuffisante. Libérez de la mémoire et réessayez",
             Self::Engine => "Moteur local indisponible",
             Self::Interrupted => "Échange interrompu",
             Self::InvalidInput => "Entrée du tour invalide",
