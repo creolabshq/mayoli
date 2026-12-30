@@ -109,6 +109,8 @@ impl Mayoli {
             (companion.sending, companion.list_refused) = (None, false);
         }
         if let Some(status) = status {
+            let list = self.outside.library.registry(Target::K151).revision();
+            companion.list_refused &= status.notices < list;
             let before = companion.status.replace(status);
             let host = companion.status.as_ref().and_then(|status| status.host);
             if before.is_some_and(|before| before.host != host) {
@@ -183,7 +185,8 @@ impl Mayoli {
             return;
         }
         let playing = status.playing;
-        let ready = |planned: &&Planned| !(planned.ends_a_game() && playing);
+        let ready =
+            |planned: &&Planned| self.awaits(planned) && !(planned.ends_a_game() && playing);
         if let Some(planned) = self
             .settings
             .planned
@@ -196,8 +199,15 @@ impl Mayoli {
         }
     }
 
+    fn awaits(&self, planned: &Planned) -> bool {
+        self.settings.planned.contains(planned) && !self.cancelled.contains(planned)
+    }
+
     pub(super) fn carry_out(&mut self, planned: Planned, interrupt: bool) {
-        if self.companion.sending.is_some() || self.companion.holds_back(&planned).is_some() {
+        if self.companion.sending.is_some()
+            || self.companion.holds_back(&planned).is_some()
+            || !self.awaits(&planned)
+        {
             return;
         }
         let library = &self.outside.library;
@@ -239,10 +249,12 @@ impl Mayoli {
         });
     }
 
-    pub(super) fn cancel(&self, planned: Planned) {
-        self.change(
+    pub(super) fn cancel(&mut self, planned: Planned) {
+        self.cancelled.push(planned.clone());
+        let saved = planned.clone();
+        self.record(
             move |settings| settings.planned.retain(|other| *other != planned),
-            |_| {},
+            move |s, _| s.cancelled.retain(|other| *other != saved),
         );
     }
 

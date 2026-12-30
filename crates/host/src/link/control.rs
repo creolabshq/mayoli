@@ -21,6 +21,7 @@ pub const DECISION_LIMIT: Duration = Duration::from_secs(60);
 const CHUNK: usize = 4096;
 const MAX_MESSAGE: usize = 64 * 1024;
 const MAX_HANDSHAKE: usize = 128;
+const LONGEST_NAME: usize = 100;
 const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LENGTH: usize = 12;
 
@@ -280,10 +281,11 @@ impl Shelved {
     pub fn of(slot: &mayoli_modules::Slot<'_>) -> Option<Self> {
         let package = slot.active()?;
         let manifest = package.manifest();
+        let short = |text: &str| text.chars().take(LONGEST_NAME).collect();
         Some(Self {
             id: manifest.id.clone(),
-            title: manifest.title.clone(),
-            author: manifest.author.clone(),
+            title: short(&manifest.title),
+            author: short(&manifest.author),
             author_key: package.author_key(),
             version: manifest.version,
             game: package.fingerprint(),

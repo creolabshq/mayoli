@@ -15,6 +15,8 @@ use mayoli_host::link::control::{
 use mayoli_host::link::{FRAME, Recording, StaticSecret, TargetLink};
 use mayoli_modules::{Block, MAX_FILE_BYTES, Package, Registry, Shelf, Slot};
 
+const UNFINISHED: &str = "Mayoli doit d’abord finir d’enregistrer la dernière liste de rappels";
+
 type Outcome = Result<Done, Refusal>;
 
 pub trait Body {
@@ -52,6 +54,8 @@ pub struct Robot<B> {
     secret: StaticSecret,
     shelf: Shelf<'static>,
     registry: Registry,
+    unfinished_list: u32,
+    mic_stuck: bool,
     now_ms: u64,
     last_device: u16,
     last_code: u32,
@@ -80,6 +84,8 @@ impl<B: Body> Robot<B> {
             secret,
             shelf,
             registry,
+            unfinished_list: 0,
+            mic_stuck: false,
             now_ms: 0,
             last_device: 0,
             last_code: 0,
@@ -104,6 +110,12 @@ impl<B: Body> Robot<B> {
 
     pub fn tick(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
+        if self.mic_stuck {
+            let body = &mut self.body;
+            let slot = self.shelf.current_mut();
+            let stopped = slot.stop(|package, action| body.perform(package, action));
+            self.mic_stuck = stopped.is_err();
+        }
         self.advance(Event::TimeAdvanced { now_ms });
         let expired = |shown: &Shown| now_ms.saturating_sub(shown.at_ms) >= CODE_LIFETIME_MS;
         if self.shown.as_ref().is_some_and(expired) {
@@ -143,7 +155,9 @@ impl<B: Body> Robot<B> {
                 Action::CloseMic {
                     listen_id: Some(listen_id),
                 } => {
-                    if let Some(after) = self.shelf.current_mut().mic_closed(listen_id) {
+                    self.mic_stuck |= !performed;
+                    let slot = self.shelf.current_mut();
+                    if let Some(after) = performed.then(|| slot.mic_closed(listen_id)).flatten() {
                         self.act(after);
                     }
                     continue;
@@ -400,6 +414,9 @@ impl<B: Body> Robot<B> {
         interrupt: bool,
         file: Vec<u8>,
     ) -> Result<(), Refusal> {
+        if self.unfinished_list > self.registry.revision() {
+            return Err(Refusal::Failed(UNFINISHED.to_owned()));
+        }
         let candidate = Package::verify(&file).map_err(failed)?;
         let installed = self.installed(&candidate.manifest().id);
         if installed == Some(candidate.fingerprint()) {
@@ -421,6 +438,10 @@ impl<B: Body> Robot<B> {
             Err(mayoli_modules::Error::Version) => return Ok(()),
             next => next.map_err(failed)?,
         };
+        if next.revision() < self.unfinished_list {
+            return Err(Refusal::Failed(UNFINISHED.to_owned()));
+        }
+        self.unfinished_list = next.revision();
         let stored = self.body.store_notices(list);
         let body = &mut self.body;
         self.shelf
@@ -599,7 +620,7 @@ fn control<B: Body>(robot: &Mutex<Robot<B>>, stream: &TcpStream) -> Result<(), E
         let limit = if known { MAX_FILE_BYTES } else { 0 };
         let (request, file) = channel.receive(limit)?;
         let rehearsed = match request {
-            Request::Rehearse if known => rehearse(robot),
+            Request::Rehearse => rehearse(robot, peer),
             _ => Ok(()),
         };
         let mut reply = lock(robot).answer(peer, request, file);
@@ -608,11 +629,14 @@ fn control<B: Body>(robot: &Mutex<Robot<B>>, stream: &TcpStream) -> Result<(), E
     }
 }
 
-fn rehearse<B: Body>(robot: &Mutex<Robot<B>>) -> Result<(), Refusal> {
+fn rehearse<B: Body>(robot: &Mutex<Robot<B>>, peer: Identity) -> Result<(), Refusal> {
     let (answered, answer) = channel();
     let broken = |error: Error| Refusal::Failed(error.to_string());
     let (action, recording, target, stream) = {
         let mut robot = lock(robot);
+        if robot.controller(peer).is_none() {
+            return Err(Refusal::Denied);
+        }
         if robot.shelf.is_playing() {
             return Err(Refusal::Playing);
         }

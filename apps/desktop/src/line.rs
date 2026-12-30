@@ -64,32 +64,33 @@ pub enum Place {
 }
 
 impl Place {
-    fn dial(&self, accepted: impl Fn(Route) -> bool) -> Option<TcpStream> {
+    fn dial(&self, accepted: impl Fn(Route) -> bool) -> impl Iterator<Item = TcpStream> {
         let addresses = match self {
             Self::ThisComputer(address) => vec![*address],
             Self::Other(name) => (name.as_str(), PORT)
                 .to_socket_addrs()
-                .ok()?
+                .into_iter()
+                .flatten()
                 .filter(|address| route_of(address.ip()).is_some_and(&accepted))
                 .collect(),
         };
         addresses
-            .iter()
-            .find_map(|address| TcpStream::connect_timeout(address, TRANSFER_LIMIT).ok())
+            .into_iter()
+            .filter_map(|address| TcpStream::connect_timeout(&address, TRANSFER_LIMIT).ok())
     }
 
     fn connect(&self, route: Route) -> Option<TcpStream> {
-        self.dial(|other| other == route)
+        self.dial(|other| other == route).next()
     }
 
     pub(crate) fn reach(&self, purpose: Purpose) -> Option<TcpStream> {
-        let stream = self.dial(|_| true)?;
+        let stream = self.dial(|_| true).find(|stream| match (self, purpose) {
+            (Self::Other(_), Purpose::Voice(route)) => stream
+                .local_addr()
+                .is_ok_and(|address| route_of(address.ip()) == Some(route)),
+            _ => true,
+        })?;
         deadlines(&stream, TRANSFER_LIMIT).ok()?;
-        if let (Self::Other(_), Purpose::Voice(route)) = (self, purpose)
-            && route_of(stream.local_addr().ok()?.ip()) != Some(route)
-        {
-            return None;
-        }
         purpose.announce(&stream).ok()?;
         Some(stream)
     }
@@ -173,7 +174,7 @@ impl Connection {
         lock(&self.link)
             .send(action, "", &recording, &*self.stream)
             .map_err(Trouble::Host)?;
-        loop {
+        for _ in 0..DECISION_LIMIT.as_secs() / HEARTBEAT.as_secs() {
             match self.next()? {
                 Event::HostReady(_) => {}
                 Event::HostProposal(_) => return Ok(()),
@@ -181,6 +182,7 @@ impl Connection {
                 _ => return Err(Trouble::Host(Error::Malformed)),
             }
         }
+        Err(Trouble::Unreachable)
     }
 }
 

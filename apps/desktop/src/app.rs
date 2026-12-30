@@ -19,7 +19,7 @@ use crate::engines::{Models, Preparation};
 use crate::library::Library;
 use crate::line::{Attendance, Dial, Door, OpenDoor, PORT, Place, Trouble};
 use crate::robot::Contact;
-use crate::settings::Settings;
+use crate::settings::{Planned, Settings};
 use crate::target::{Input, remote};
 
 mod companion;
@@ -119,6 +119,7 @@ pub struct Mayoli {
     preparation: Option<Progress>,
     rehearsing: bool,
     tuning: bool,
+    cancelled: Vec<Planned>,
     imports: u64,
     window: Window,
     reported: GameVisibility,
@@ -159,6 +160,7 @@ pub fn app(outside: Outside) -> App<Mayoli> {
         preparation: None,
         rehearsing: false,
         tuning: false,
+        cancelled: Vec::new(),
         imports: 0,
         window: Window::default(),
         reported: GameVisibility::Hidden,

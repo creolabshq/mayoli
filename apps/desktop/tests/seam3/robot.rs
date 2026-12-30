@@ -6,8 +6,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mayoli_core::{
-    AccessEvent, Action, CODE_LIFETIME_MS, CriticalIncident, DrawStrategy, Event, PhaseKind,
-    TargetCapabilities,
+    AccessEvent, Action, CODE_LIFETIME_MS, CriticalIncident, DrawStrategy, Event, MicState,
+    PhaseKind, TargetCapabilities,
 };
 use mayoli_desktop::app::Answer;
 use mayoli_desktop::library::{GAME, LIMITS};
@@ -24,7 +24,7 @@ use mayoli_modules::{Package, Registry, Shelf, Target};
 use rune::PowerEvent;
 use rune::credentials::Credentials;
 
-use crate::shelf::{Home, QUIZ, game as signed, recalls};
+use crate::shelf::{Home, QUIZ, game as signed, recalls, titled};
 use crate::ui::{Around, Screen, adult};
 
 const HOME: &str = "192.168.1.42";
@@ -38,6 +38,7 @@ struct Toy {
     notices: Vec<u8>,
     storage_broken: bool,
     speech_broken: bool,
+    mic_broken: bool,
     cut_while_storing: Option<Arc<Radio>>,
 }
 
@@ -45,6 +46,7 @@ impl Body for Toy {
     fn perform(&mut self, _: &Package<'_>, action: Action) -> Result<(), mayoli_modules::Error> {
         match action {
             Action::Speak { .. } if self.speech_broken => Err(mayoli_modules::Error::Launch),
+            Action::CloseMic { .. } if self.mic_broken => Err(mayoli_modules::Error::Shutdown),
             _ => Ok(()),
         }
     }
@@ -520,6 +522,68 @@ fn an_invited_host_lends_its_voice_without_any_right_to_configure() {
     drop(busy);
     screen.says("robot-answering", "Aucun hôte relié");
     screen.says("robot-listening", "Micro coupé");
+}
+
+#[test]
+fn a_mic_that_fails_to_close_stays_visible_until_it_closes() {
+    let house = House::default();
+    let store = Credentials::memory();
+    let mut screen = house.visitor(&store);
+    house.adopt(&mut screen);
+    house.play();
+    screen.says("robot-listening", "Mayoli écoute");
+    house.robot().body.mic_broken = true;
+    house.robot().advance(Event::StopGesture);
+    house.robot().tick(1);
+    screen.wait(|_| house.robot().shelf().current().snapshot().mic == MicState::Open);
+    screen.says("robot-listening", "Mayoli écoute");
+    house.robot().body.mic_broken = false;
+    house.robot().tick(2);
+    screen.says("robot-listening", "Micro coupé");
+    assert!(!house.robot().shelf().is_playing());
+}
+
+#[test]
+fn an_unfinished_recall_list_holds_back_older_lists_and_new_games() {
+    let old = Home::new(recalls(1, None));
+    let house = House::new(old.library.registry(Target::K151).clone());
+    let owner = house.owner();
+    let send = |revision| {
+        let list = recalls(revision, None).list;
+        house.ask(&owner, Request::Notices, list).0.is_ok()
+    };
+    let install = || {
+        let request = Request::Install {
+            replaces: None,
+            interrupt: false,
+        };
+        house.ask(&owner, request, &signed("autre", 1, 1)).0.is_ok()
+    };
+    house.robot().body.storage_broken = true;
+    assert!(!send(3));
+    house.robot().body.storage_broken = false;
+    assert!(!send(2));
+    assert!(!install());
+    assert!(house.robot().body.notices.is_empty());
+    assert!(send(3));
+    assert!(send(2));
+    assert_eq!(house.robot().body.notices, recalls(3, None).list);
+    assert!(install());
+}
+
+#[test]
+fn a_game_with_an_endless_title_leaves_the_robot_manageable() {
+    let house = House::default();
+    let owner = house.owner();
+    let install = Request::Install {
+        replaces: None,
+        interrupt: false,
+    };
+    let game = titled(&"é".repeat(2_000), "autre", 1, 1);
+    let (installed, status) = house.ask(&owner, install, &game);
+    assert_eq!(installed, Ok(Done::Applied));
+    let games = status.unwrap().games;
+    assert!(games.iter().all(|game| game.title.chars().count() <= 100));
 }
 
 #[test]

@@ -31,11 +31,15 @@ impl Default for Home {
 }
 
 pub fn game(id: &str, version: u32, key: u8) -> Vec<u8> {
+    titled(&format!("Le jeu des élèves {id}"), id, version, key)
+}
+
+pub fn titled(title: &str, id: &str, version: u32, key: u8) -> Vec<u8> {
     let original = Package::verify(GAME).unwrap();
     let mut sheet: Value = serde_json::from_slice(original.manifest_json()).unwrap();
     sheet["id"] = json!(id);
     sheet["version"] = json!(version);
-    sheet["title"] = json!(format!("Le jeu des élèves {id}"));
+    sheet["title"] = json!(title);
     sheet["report_url"] = json!("https://example.org/signaler");
     pack(
         &SigningKey::from_bytes(&[key; 32]),

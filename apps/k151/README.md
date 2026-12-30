@@ -35,7 +35,7 @@ authentifié relèvent de [#57](https://github.com/creolabshq/mayoli/issues/57).
 L’option `link` ajoute `src/robot.rs`, le côté robot de la [liaison de réglage](../../crates/host/README.md#control-channel-to-the-robot).
 La [mini-app](../desktop/README.md) l’utilise dans ses tests avec le vrai chiffrement. Le firmware ne l’active pas encore.
 `Robot` tient les droits, le code affiché, l’hôte et les jeux. Appelez `tick` avec l’heure depuis le démarrage, `advance`
-pour chaque événement local et `serve` pour chaque connexion. Implémentez `Body` pour l’écran, le son, le Wi-Fi et la NVS.
+pour chaque événement local et `serve` pour chaque connexion. `tick` réessaie aussi une fermeture du micro qui a échoué. Implémentez `Body` pour l’écran, le son, le Wi-Fi et la NVS.
 
 [#57](https://github.com/creolabshq/mayoli/issues/57) doit encore ajouter :
 
