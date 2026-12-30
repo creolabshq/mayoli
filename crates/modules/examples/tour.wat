@@ -1,0 +1,20 @@
+(module
+  (memory (export "memory") 1)
+  (data (i32.const 0) "tour 0")
+  (func (export "compute")
+    (param $turn i32)
+    (param $question i32)
+    (param $question_index i32)
+    (param $total_questions i32)
+    (param $attempts_used i32)
+    (param $attempts_remaining i32)
+    (param $hints_used i32)
+    (param $hints_remaining i32)
+    (param $score i32)
+    (result i64)
+    (i32.store8
+      (i32.const 5)
+      (i32.add
+        (i32.load8_u (i32.const 5))
+        (i32.add (local.get $turn) (i32.const 1))))
+    (i64.const 6)))

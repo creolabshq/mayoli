@@ -229,7 +229,7 @@ fn same_french_waveforms_with_and_without_silero() {
                     Recording::new(&target.core, request.listen_id, pcm, false).unwrap();
                 let mut relay = Vec::new();
                 target_link
-                    .send(Action::RequestHostTurn(request), &recording, &mut relay)
+                    .send(Action::RequestHostTurn(request), "", &recording, &mut relay)
                     .unwrap();
                 let mut capture = host_link.receive(relay.as_slice()).unwrap();
                 let Action::RequestHostTurn(turn) = capture.action else {

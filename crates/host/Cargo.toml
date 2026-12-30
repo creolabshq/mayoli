@@ -23,6 +23,11 @@ x25519-dalek.workspace = true
 llama-cpp-2 = { workspace = true, optional = true }
 whisper-rs = { workspace = true, optional = true }
 
+[dev-dependencies]
+ed25519-dalek.workspace = true
+serde_json.workspace = true
+wat.workspace = true
+
 [target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
 sha2 = { workspace = true, features = ["asm"] }
 

@@ -1,0 +1,130 @@
+use alloc::string::String;
+use mayoli_core::TurnContext;
+use wasmi::{
+    Config, EnforcedLimits, Engine, ExternType, Linker, Module, StackLimits, Store,
+    StoreLimitsBuilder,
+    core::ValType::{I32, I64},
+};
+use wasmparser::{BinaryReaderError, DataKind, Operator, Parser, Payload};
+
+use crate::{Error, manifest::text};
+
+pub const MAX_WASM_BYTES: usize = 32 * 1024;
+pub const MAX_COMPUTED_BYTES: usize = 1024;
+const PAGE_BYTES: usize = 64 * 1024;
+const MAX_TABLE_ELEMENTS: usize = 1024;
+const STACK: StackLimits = StackLimits {
+    initial_value_stack_height: 128,
+    maximum_value_stack_height: 4096,
+    maximum_recursion_depth: 64,
+};
+
+type State = (i32, i32, i32, i32, i32, i32, i32, i32, i32);
+
+pub(crate) struct Compute(Module);
+
+impl From<wasmi::Error> for Error {
+    fn from(_: wasmi::Error) -> Self {
+        Self::Compute
+    }
+}
+
+impl From<BinaryReaderError> for Error {
+    fn from(_: BinaryReaderError) -> Self {
+        Self::Compute
+    }
+}
+
+impl Compute {
+    pub fn parse(wasm: &[u8]) -> Result<Self, Error> {
+        if !loads_without_panic(wasm)? {
+            return Err(Error::Compute);
+        }
+        let mut config = Config::default();
+        config
+            .consume_fuel(true)
+            .floats(false)
+            .wasm_extended_const(false)
+            .wasm_memory64(false)
+            .ignore_custom_sections(true)
+            .set_cached_stacks(0)
+            .set_stack_limits(STACK)
+            .enforced_limits(EnforcedLimits::strict());
+        let module = Module::new(&Engine::new(&config), wasm)?;
+        let entry = matches!(module.get_export("compute"), Some(ExternType::Func(entry))
+            if entry.params() == [I32; 9] && entry.results() == [I64]);
+        let memory = matches!(module.get_export("memory"), Some(ExternType::Memory(memory))
+            if memory.minimum() <= 1);
+        if module.imports().len() > 0 || !entry || !memory {
+            return Err(Error::Compute);
+        }
+        Ok(Self(module))
+    }
+
+    pub fn run(&self, context: &TurnContext, fuel: u64) -> Result<String, Error> {
+        let engine = self.0.engine();
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(PAGE_BYTES)
+            .table_elements(MAX_TABLE_ELEMENTS)
+            .tables(1)
+            .memories(1)
+            .instances(1)
+            .build();
+        let mut store = Store::new(engine, limits);
+        store.limiter(|limits| limits);
+        store.set_fuel(fuel)?;
+        let instance = Linker::new(engine)
+            .instantiate(&mut store, &self.0)?
+            .start(&mut store)?;
+        let state: State = (
+            context.dialogue_turn.unwrap_or(0).into(),
+            context.current_question.map_or(0, |id| id.raw()).into(),
+            context.question_index.into(),
+            context.total_questions.into(),
+            context.attempts_used.into(),
+            context.attempts_remaining.into(),
+            context.hints_used.into(),
+            context.hints_remaining.into(),
+            context.score.into(),
+        );
+        let output = instance
+            .get_typed_func::<State, i64>(&store, "compute")?
+            .call(&mut store, state)? as u64;
+        let (start, len) = ((output >> 32) as usize, output as u32 as usize);
+        let memory = instance
+            .get_memory(&store, "memory")
+            .ok_or(Error::Compute)?;
+        let bytes = memory
+            .data(&store)
+            .get(start..)
+            .and_then(|bytes| bytes.get(..len))
+            .filter(|bytes| bytes.len() <= MAX_COMPUTED_BYTES)
+            .ok_or(Error::Compute)?;
+        core::str::from_utf8(bytes)
+            .ok()
+            .filter(|value| text(value))
+            .map(String::from)
+            .ok_or(Error::Compute)
+    }
+}
+
+fn loads_without_panic(wasm: &[u8]) -> Result<bool, Error> {
+    for payload in Parser::new(0).parse_all(wasm) {
+        let Payload::DataSection(segments) = payload? else {
+            continue;
+        };
+        for segment in segments {
+            let segment = segment?;
+            let DataKind::Active { offset_expr, .. } = segment.kind else {
+                continue;
+            };
+            let Operator::I32Const { value } = offset_expr.get_operators_reader().read()? else {
+                return Ok(false);
+            };
+            if value as u32 as usize > PAGE_BYTES.saturating_sub(segment.data.len()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}

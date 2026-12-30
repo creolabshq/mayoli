@@ -5,8 +5,9 @@ use mayoli_core::{
     Event, HeadMotion, HostProposal, HostTurnRequest, ListenId, PhaseKind, QuestionId, Reaction,
     ReplyId, RequestAttempt, TargetCapabilities, TurnContext, Verdict, VoiceLink,
 };
+use mayoli_modules::MAX_COMPUTED_BYTES;
 
-use super::{Error, HEADER, Recording};
+use super::{Error, HEADER, MAX_SAMPLES, Recording};
 
 const _: () = assert!(HEADER >= 11 + 3 * mayoli_core::MAX_EFFECTS_PER_BATCH);
 const MALFORMED: u8 = u8::MAX;
@@ -103,16 +104,23 @@ pub(super) fn write_request(
     buf: &mut [u8; HEADER],
     link: VoiceLink,
     action: Action,
+    computed: &str,
     recording: &Recording,
     samples: u32,
 ) -> Result<(), Error> {
     let (listen_id, _) = write_envelope(buf, link, action)?;
-    if recording.destination != link || recording.listen_id != listen_id {
+    if recording.destination != link
+        || recording.listen_id != listen_id
+        || computed.len() > MAX_COMPUTED_BYTES
+    {
         return Err(Error::InvalidInput);
     }
     buf[9..13].copy_from_slice(&samples.to_le_bytes());
     buf[13] = u8::from(recording.clipped);
     let Action::RequestHostTurn(request) = action else {
+        if !computed.is_empty() {
+            return Err(Error::InvalidInput);
+        }
         buf[14] = tag(PHASES, PhaseKind::Paused)?;
         return Ok(());
     };
@@ -170,30 +178,40 @@ pub(super) fn write_request(
         return Err(Error::InvalidInput);
     }
     buf[40] = c.dialogue_turn.unwrap_or(0);
+    buf[41..43].copy_from_slice(&(computed.len() as u16).to_le_bytes());
     Ok(())
 }
 
-pub(super) fn request(
-    buf: &[u8; HEADER],
-    destination: VoiceLink,
-) -> Result<(Action, usize, bool), Error> {
+pub(super) struct Request {
+    pub action: Action,
+    pub computed: usize,
+    pub samples: usize,
+    pub clipped: bool,
+}
+
+pub(super) fn request(buf: &[u8; HEADER], destination: VoiceLink) -> Result<Request, Error> {
     let (listen_id, attempt) = envelope(buf)?;
-    let count = u32::from_le_bytes(buf[9..13].try_into().map_err(|_| Error::Link)?) as usize;
+    let samples = u32::from_le_bytes(buf[9..13].try_into().map_err(|_| Error::Link)?) as usize;
+    let computed = usize::from(u16::from_le_bytes([buf[41], buf[42]]));
+    if !(1..=MAX_SAMPLES).contains(&samples) || computed > MAX_COMPUTED_BYTES {
+        return Err(Error::Link);
+    }
     let clipped = flag(buf[13])?;
     let phase = item(PHASES, buf[14])?;
     if phase == PhaseKind::Paused {
         if buf[15..].iter().any(|byte| *byte != 0) {
             return Err(Error::Link);
         }
-        return Ok((
-            Action::RequestPauseCommand {
+        return Ok(Request {
+            action: Action::RequestPauseCommand {
                 destination,
                 listen_id,
                 attempt,
             },
-            count,
+            computed,
+            samples,
             clipped,
-        ));
+        });
     }
     let context = TurnContext {
         phase,
@@ -247,17 +265,18 @@ pub(super) fn request(
     if previous_rejection.is_some() != (attempt == RequestAttempt::Retry) {
         return Err(Error::Link);
     }
-    Ok((
-        Action::RequestHostTurn(HostTurnRequest {
+    Ok(Request {
+        action: Action::RequestHostTurn(HostTurnRequest {
             destination,
             listen_id,
             attempt,
             context,
             previous_rejection,
         }),
-        count,
+        computed,
+        samples,
         clipped,
-    ))
+    })
 }
 
 pub(super) fn write_reply(

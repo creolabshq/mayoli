@@ -15,7 +15,7 @@ use super::{
     support::{ADULT, capture, connected_slot, dispatch},
 };
 
-fn quiz_source() -> std::result::Result<Value, Box<dyn std::error::Error>> {
+pub fn quiz_source() -> std::result::Result<Value, Box<dyn std::error::Error>> {
     let quiz = Package::verify(fs::read("../../modules/bebes-animaux/quiz.mayoli")?)?;
     Ok(serde_json::from_slice(quiz.manifest_json())?)
 }
@@ -163,6 +163,7 @@ fn supplied_quiz_plays_on_a_target_without_servos() -> Result {
         Limits {
             file: bytes.len(),
             storage: bytes.len(),
+            fuel: 0,
         },
     )?;
     slot.install(ADULT, &bytes, |_, _| Ok(()))?;
@@ -189,7 +190,7 @@ fn supplied_quiz_plays_on_a_target_without_servos() -> Result {
     Ok(())
 }
 
-fn propose(
+pub fn propose(
     slot: &mut Slot<'_>,
     verdict: Verdict,
     items: &[Effect],

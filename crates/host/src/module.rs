@@ -8,7 +8,7 @@ use mayoli_core::{
 };
 use mayoli_modules::{
     Game, Package,
-    instructions::{Instructions, MAX_TURN_BYTES, dialogue_choices},
+    instructions::{self, Instructions, MAX_TURN_BYTES, dialogue_choices},
 };
 use zeroize::Zeroizing;
 
@@ -119,9 +119,13 @@ impl Module {
         Ok((choice.verdict, choice.effects))
     }
 
-    pub fn from_package(package: &Package<'_>, context: TurnContext) -> Result<Self, Error> {
+    pub fn from_package(
+        package: &Package<'_>,
+        context: TurnContext,
+        computed: &str,
+    ) -> Result<Self, Error> {
         let manifest = package.manifest();
-        match (&manifest.game, context.phase) {
+        let mut module = match (&manifest.game, context.phase) {
             (Game::Quiz { animals, .. }, PhaseKind::InQuestion) => {
                 let id = context.current_question.ok_or(Error::InvalidInput)?;
                 let animal = animals
@@ -152,7 +156,14 @@ impl Module {
                 Ok(module)
             }
             _ => Err(Error::InvalidInput),
+        }?;
+        if manifest.computes() {
+            let value = (!computed.is_empty()).then_some(computed);
+            let mut data = Text(std::mem::take(&mut *module.data));
+            instructions::computed(&mut data, value).map_err(|_| Error::OutOfMemory)?;
+            module.data = Zeroizing::new(data.0);
         }
+        Ok(module)
     }
 
     pub fn quiz(context: TurnContext) -> Result<Self, Error> {

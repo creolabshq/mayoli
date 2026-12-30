@@ -1,6 +1,6 @@
 use super::{
     Choose, Heard, NoSpeech,
-    games::{ADULT, capture, dispatch, echo_slot, settle},
+    games::{ADULT, capture, computing, dispatch, echo_slot, settle},
     link,
 };
 use mayoli_core::{Action, Effect, Event, MicState, ReplyId, SpokenPrompt, StepNotice, Verdict};
@@ -19,7 +19,7 @@ fn quiz() -> Result<Package<'static>> {
 #[test]
 fn the_local_judge_plays_the_signed_quiz() -> Result {
     let quiz = quiz()?;
-    super::local::check_quiz(|context| Module::from_package(&quiz, context))?;
+    super::local::check_quiz(|context| Module::from_package(&quiz, context, ""))?;
     Ok(())
 }
 
@@ -38,8 +38,11 @@ fn the_local_judge_plays_both_signed_variants() -> Result {
         dispatch(&mut slot, Event::WakeGesture)?;
         for &word in words {
             let request = capture(&mut slot)?;
-            let module =
-                Module::from_package(slot.active().ok_or(Error::InvalidInput)?, request.context)?;
+            let module = Module::from_package(
+                slot.active().ok_or(Error::InvalidInput)?,
+                request.context,
+                "",
+            )?;
             let proposal = game.turn(
                 request,
                 &module,
@@ -80,13 +83,17 @@ fn signed_dialogue_survives_the_authenticated_round_trip_without_quiz_effects() 
         )?;
         let action = Action::RequestHostTurn(request);
         let mut relay = Vec::new();
-        target.send(action, &recording, &mut relay)?;
+        target.send(action, "", &recording, &mut relay)?;
         let mut audio = host.receive(relay.as_slice())?;
         let Action::RequestHostTurn(turn) = audio.action else {
             return Err(Error::InvalidInput.into());
         };
         assert_eq!(turn.context, request.context);
-        let module = Module::from_package(slot.active().ok_or(Error::InvalidInput)?, turn.context)?;
+        let module = Module::from_package(
+            slot.active().ok_or(Error::InvalidInput)?,
+            turn.context,
+            &audio.computed,
+        )?;
         let engines = Host::new(
             Heard {
                 words: "chat",
@@ -111,7 +118,7 @@ fn signed_dialogue_survives_the_authenticated_round_trip_without_quiz_effects() 
         let step = slot.handle(event).ok_or(Error::InvalidInput)?;
         recording.handle(&step);
         assert_eq!(
-            target.send(action, &recording, &mut Vec::new()),
+            target.send(action, "", &recording, &mut Vec::new()),
             Err(Error::Interrupted)
         );
         let spoken = settle(&mut slot, step)?;
@@ -157,6 +164,86 @@ fn dialogue_rejects_extra_effects_and_retries_the_same_turn() -> Result {
 }
 
 #[test]
+fn a_signed_calculation_reaches_only_the_judge() -> Result {
+    struct Inspect(&'static str);
+    impl mayoli_host::Judge for Inspect {
+        fn choose(
+            &mut self,
+            instructions: &str,
+            _: &str,
+            _: u8,
+            _: &Cancel,
+        ) -> std::result::Result<u8, Error> {
+            assert!(instructions.contains(self.0), "{instructions}");
+            Ok(0)
+        }
+    }
+    let source = Package::verify(std::fs::read("../modules/tests/echo/b.mayoli")?)?;
+    let manifest = serde_json::from_slice(source.manifest_json())?;
+    let tour = include_str!("../../../modules/examples/tour.wat");
+    let endless = tour.replace("(i32.store8", "(loop (br 0)) (i32.store8");
+    let longest = tour.replace(
+        "(i64.const 6)",
+        "(memory.fill (i32.const 0) (i32.const 97) (i32.const 1024)) (i64.const 1024)",
+    );
+    for (program, bytes, seen) in [
+        (tour, 6, "Données calculées par le jeu : « tour 1 »."),
+        (&longest, 1024, "aaaa »."),
+        (&endless, 0, "Données calculées par le jeu : indisponibles."),
+    ] {
+        let mut slot = echo_slot()?;
+        slot.install(ADULT, computing(&manifest, program)?, |_, _| Ok(()))?;
+        dispatch(&mut slot, Event::WakeGesture)?;
+        let request = capture(&mut slot)?;
+        let computed = slot.compute(&request.context).unwrap_or_default();
+        assert_eq!(computed.len(), bytes);
+        let (mut host, mut target) = link::connect(super::voice::LAN);
+        let recording = Recording::new(
+            slot.active_core().ok_or(Error::InvalidInput)?,
+            request.listen_id,
+            vec![7; 320].into(),
+            false,
+        )?;
+        let mut relay = Vec::new();
+        target.send(
+            Action::RequestHostTurn(request),
+            &computed,
+            &recording,
+            &mut relay,
+        )?;
+        assert!(
+            !relay
+                .windows(4)
+                .any(|part| part == b"tour" || part == b"aaaa")
+        );
+        let mut audio = host.receive(relay.as_slice())?;
+        assert_eq!(*audio.computed, computed);
+        let Action::RequestHostTurn(turn) = audio.action else {
+            return Err(Error::InvalidInput.into());
+        };
+        let module = Module::from_package(
+            slot.active().ok_or(Error::InvalidInput)?,
+            turn.context,
+            &audio.computed,
+        )?;
+        let heard = Heard {
+            words: "chat",
+            uncertain: false,
+        };
+        let proposal = Host::new(heard, Inspect(seen)).start()?.turn(
+            turn,
+            &module,
+            audio.input(),
+            &Cancel::default(),
+        )?;
+        let frame = host.reply(audio.action, Ok(proposal))?;
+        dispatch(&mut slot, target.result(&frame)?)?;
+        assert_eq!(slot.snapshot().dialogue_turn, Some(1));
+    }
+    Ok(())
+}
+
+#[test]
 fn the_signed_quiz_supplies_the_rules_and_current_animal_to_the_judge() -> Result {
     struct Inspect;
     impl mayoli_host::Judge for Inspect {
@@ -174,7 +261,7 @@ fn the_signed_quiz_supplies_the_rules_and_current_animal_to_the_judge() -> Resul
     }
     let quiz = quiz()?;
     let (mut target, request) = super::question();
-    let module = Module::from_package(&quiz, request.context)?;
+    let module = Module::from_package(&quiz, request.context, "")?;
     let host = Host::new(NoSpeech, Inspect);
     let proposal = host.start()?.turn(
         request,

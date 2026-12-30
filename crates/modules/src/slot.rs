@@ -1,16 +1,17 @@
 use alloc::{borrow::Cow, boxed::Box, string::String};
 use mayoli_core::{
     Access, Action, ActionFailure, Core, CoreSnapshot, DialogueStep, DrawStrategy, Event,
-    FixedList, ListenId, ListeningIndicator, MAX_STEP_ACTIONS, MicState, QuizConfig,
-    Reauthenticated, ReplyId, RequestAttempt, StartError, StepOutput, TargetCapabilities, Verdict,
-    VoiceLink,
+    FixedList, ListenId, ListeningIndicator, MAX_STEP_ACTIONS, MicState, PhaseKind, QuizConfig,
+    Reauthenticated, ReplyId, RequestAttempt, StartError, StepOutput, TargetCapabilities,
+    TurnContext, Verdict, VoiceLink,
 };
 
-use crate::{Answer, Error, Game, Package, quiz};
+use crate::{Answer, Block, Error, Game, Package, Registry, quiz};
 
 pub struct Limits {
     pub file: usize,
     pub storage: usize,
+    pub fuel: u64,
 }
 
 type Actions = FixedList<Action, MAX_STEP_ACTIONS>;
@@ -32,9 +33,28 @@ pub struct Slot<'a> {
     id: String,
     author: Option<[u8; 32]>,
     limits: Limits,
+    registry: Registry,
     active: Option<Package<'a>>,
     pending: Option<Pending<'a>>,
     core: Core,
+}
+
+fn settings(package: &Package<'_>) -> QuizConfig {
+    match package.manifest().game {
+        Game::Quiz { settings, .. } => settings,
+        Game::Dialogue { .. } => QuizConfig::v1_preset(),
+    }
+}
+
+fn start(
+    config: QuizConfig,
+    target: TargetCapabilities,
+    draw: DrawStrategy,
+) -> Result<Core, Error> {
+    Core::new(config, target, draw).map_err(|error| match error {
+        StartError::MissingEssentialCapability(cap) => Error::Missing(cap),
+        StartError::InvalidConfig(_) => Error::Manifest,
+    })
 }
 
 impl<'a> Slot<'a> {
@@ -43,20 +63,57 @@ impl<'a> Slot<'a> {
         target: TargetCapabilities,
         draw: DrawStrategy,
         limits: Limits,
+        registry: Registry,
     ) -> Result<Self, Error> {
-        let core =
-            Core::new(QuizConfig::v1_preset(), target, draw).map_err(|error| match error {
-                StartError::MissingEssentialCapability(cap) => Error::Missing(cap),
-                StartError::InvalidConfig(_) => Error::Manifest,
-            })?;
         Ok(Self {
             id: id.into(),
             author: None,
             limits,
+            registry,
             active: None,
             pending: None,
-            core,
+            core: start(QuizConfig::v1_preset(), target, draw)?,
         })
+    }
+
+    pub fn restore(
+        bytes: impl Into<Cow<'a, [u8]>>,
+        target: TargetCapabilities,
+        draw: DrawStrategy,
+        limits: Limits,
+        registry: Registry,
+    ) -> Result<Self, Error> {
+        let bytes = bytes.into();
+        if bytes.len() > limits.file {
+            return Err(Error::Resources);
+        }
+        let package = Package::verify(bytes)?;
+        let mut slot = Self::new(&package.manifest().id, target, draw, limits, registry)?;
+        slot.check(&package)?;
+        slot.core = start(settings(&package), target, draw)?;
+        slot.author = Some(package.author_key());
+        slot.active = Some(package);
+        Ok(slot)
+    }
+
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    pub fn block(&self) -> Option<Block<'_>> {
+        self.registry.block(&self.active()?.fingerprint())
+    }
+
+    pub fn apply_notices(&mut self, bytes: &[u8]) -> Result<StepOutput, Error> {
+        self.registry.apply(bytes)?;
+        if !matches!(self.block(), Some(Block::Recalled { .. })) {
+            return Ok(StepOutput {
+                actions: Actions::new(),
+                notice: None,
+            });
+        }
+        self.step(|core| core.handle(Event::StopGesture))
+            .ok_or(Error::Shutdown)
     }
 
     pub fn active(&self) -> Option<&Package<'a>> {
@@ -79,6 +136,12 @@ impl<'a> Slot<'a> {
         snapshot.mic = MicState::Open;
         snapshot.indicator = indicator;
         snapshot
+    }
+
+    pub fn compute(&self, context: &TurnContext) -> Result<String, Error> {
+        self.active()
+            .ok_or(Error::Launch)?
+            .compute(context, self.limits.fuel)
     }
 
     pub fn active_core(&self) -> Option<&Core> {
@@ -151,6 +214,23 @@ impl<'a> Slot<'a> {
             return Err(Error::Space);
         }
         let package = Package::verify(bytes)?;
+        match self.registry.block(&package.fingerprint()) {
+            Some(Block::Recalled { .. }) => return Err(Error::Recalled),
+            Some(Block::Incompatible { .. }) => return Err(Error::Incompatible),
+            None => {}
+        }
+        self.check(&package)?;
+        if self.block().is_none()
+            && self
+                .active()
+                .is_some_and(|p| package.manifest().version <= p.manifest().version)
+        {
+            return Err(Error::Version);
+        }
+        Ok(package)
+    }
+
+    fn check(&self, package: &Package<'_>) -> Result<(), Error> {
         let manifest = package.manifest();
         if manifest.id != self.id {
             return Err(Error::Identity);
@@ -158,14 +238,11 @@ impl<'a> Slot<'a> {
         if self.author.is_some_and(|key| key != package.author_key()) {
             return Err(Error::Author);
         }
-        if self
-            .active()
-            .is_some_and(|p| manifest.version <= p.manifest().version)
-        {
-            return Err(Error::Version);
-        }
         package.check_target(self.core.capabilities())?;
-        Ok(package)
+        if manifest.computes() && self.limits.fuel == 0 {
+            return Err(Error::Resources);
+        }
+        Ok(())
     }
 
     pub fn install(
@@ -182,11 +259,10 @@ impl<'a> Slot<'a> {
             return Err(Error::Launch);
         }
         self.stop(&mut perform)?;
-        let config = match candidate.manifest().game {
-            Game::Quiz { settings, .. } => settings,
-            Game::Dialogue { .. } => QuizConfig::v1_preset(),
-        };
-        let launch = self.core.stage_replacement(config).ok_or(Error::Launch)?;
+        let launch = self
+            .core
+            .stage_replacement(settings(&candidate))
+            .ok_or(Error::Launch)?;
         for &action in &launch.actions {
             let result = perform(&candidate, action);
             let feedback = Self::feedback(&mut self.core, action, result.is_ok())?;
@@ -335,6 +411,22 @@ impl<'a> Slot<'a> {
             _ if self.active_core().is_none() => return None,
             _ => {}
         }
+        let blocked = self.block().is_some();
+        if blocked
+            && matches!(event, Event::Ready | Event::WakeGesture)
+            && matches!(
+                self.core.snapshot().phase,
+                PhaseKind::Booting | PhaseKind::Resting
+            )
+        {
+            return None;
+        }
+        let event = match event {
+            Event::HostProposal(proposal) if blocked => {
+                Event::HostProposal(quiz::decline_new_game(proposal))
+            }
+            _ => event,
+        };
         let game = &self.active.as_ref()?.manifest().game;
         let event = match (game, event) {
             (Game::Dialogue { turns, .. }, Event::WakeGesture) => {

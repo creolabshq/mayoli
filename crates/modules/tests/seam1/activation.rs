@@ -1,10 +1,12 @@
-use super::{ADULT, Result, dispatch, listen, manifest, settle, signed, slot, voice::LAN};
+use super::{
+    ADULT, Result, dispatch, listen, manifest, settle, signed, slot, support::registry, voice::LAN,
+};
 use ed25519_dalek::{Signer, SigningKey};
 use mayoli_core::{
     Action, Capability, CriticalIncident, DrawStrategy, Event, HOST_NOT_READY, ListeningIndicator,
     MicState, RequestAttempt, SpokenPrompt, StepNotice, TargetCapabilities,
 };
-use mayoli_modules::{Answer, Error, Limits, Slot, pack};
+use mayoli_modules::{Answer, Error, Limits, Slot, Target, pack};
 use serde_json::json;
 
 #[test]
@@ -21,7 +23,7 @@ fn incompatible_or_incomplete_transfer_keeps_the_active_game() -> Result {
         .windows(field.len())
         .position(|v| v == field)
         .ok_or(Error::Manifest)?;
-    payload[index + field.len() - 1] = b'2';
+    payload[index + field.len() - 1] = b'3';
     signature.copy_from_slice(&SigningKey::from_bytes(&[1; 32]).sign(payload).to_bytes());
     let mut slot = slot()?;
     slot.install(ADULT, &a, |_, _| Ok(()))?;
@@ -252,7 +254,9 @@ fn protection_and_voice_are_mandatory_even_with_a_fallback() {
             Limits {
                 file: 8192,
                 storage: 8192,
+                fuel: 0,
             },
+            registry(Target::Desktop),
         );
         assert_eq!(result.err(), Some(Error::Missing(missing)));
     }

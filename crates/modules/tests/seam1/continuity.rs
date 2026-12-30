@@ -111,6 +111,7 @@ fn a_dialogue_resumes_on_the_same_turn_only_when_visible_and_in_time() -> Result
         Limits {
             file: game.len(),
             storage: game.len(),
+            fuel: 0,
         },
     )?;
     dispatch(&mut slot, Event::GameVisibility(GameVisibility::Hidden))?;
