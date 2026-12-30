@@ -32,7 +32,7 @@ jobs:
         run: cargo test --workspace
   msrv:
     name: MSRV 1.85 no_std check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
