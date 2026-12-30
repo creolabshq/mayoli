@@ -1,9 +1,9 @@
 use std::num::NonZeroU64;
 
 use mayoli_core::{
-    BatchRejection as Reject, Capability, Command, Effect, EffectBatch, Event, HeadMotion,
+    Action, BatchRejection as Reject, Capability, Command, Effect, EffectBatch, Event, HeadMotion,
     HostProposal, HostTurnRequest, ListenId, PhaseKind, QuestionId, Reaction, ReplyId,
-    RequestAttempt, TargetCapabilities, TurnContext, Verdict,
+    RequestAttempt, TargetCapabilities, TurnContext, Verdict, VoiceLink,
 };
 
 use super::{Error, HEADER};
@@ -64,9 +64,28 @@ fn flag(value: u8) -> Result<bool, Error> {
     item(&[false, true], value)
 }
 
-fn write_envelope(buf: &mut [u8; HEADER], request: HostTurnRequest) {
-    buf[..8].copy_from_slice(&request.listen_id.get().to_le_bytes());
-    buf[8] = u8::from(request.attempt == RequestAttempt::Retry);
+fn write_envelope(
+    buf: &mut [u8; HEADER],
+    link: VoiceLink,
+    action: Action,
+) -> Result<(ListenId, RequestAttempt), Error> {
+    let (destination, listen_id, attempt) = match action {
+        Action::RequestHostTurn(r) if r.context.phase != PhaseKind::Paused => {
+            (r.destination, r.listen_id, r.attempt)
+        }
+        Action::RequestPauseCommand {
+            destination,
+            listen_id,
+            attempt,
+        } => (destination, listen_id, attempt),
+        _ => return Err(Error::InvalidInput),
+    };
+    if destination != link {
+        return Err(Error::InvalidInput);
+    }
+    buf[..8].copy_from_slice(&listen_id.get().to_le_bytes());
+    buf[8] = u8::from(attempt == RequestAttempt::Retry);
+    Ok((listen_id, attempt))
 }
 
 fn envelope(buf: &[u8; HEADER]) -> Result<(ListenId, RequestAttempt), Error> {
@@ -78,19 +97,22 @@ fn envelope(buf: &[u8; HEADER]) -> Result<(ListenId, RequestAttempt), Error> {
 
 pub(super) fn write_request(
     buf: &mut [u8; HEADER],
-    request: HostTurnRequest,
+    link: VoiceLink,
+    action: Action,
     samples: u32,
     clipped: bool,
 ) -> Result<(), Error> {
-    write_envelope(buf, request);
+    write_envelope(buf, link, action)?;
+    buf[9..13].copy_from_slice(&samples.to_le_bytes());
+    buf[13] = u8::from(clipped);
+    let Action::RequestHostTurn(request) = action else {
+        buf[14] = tag(PHASES, PhaseKind::Paused)?;
+        return Ok(());
+    };
     let c = request.context;
     let caps = c.capabilities;
-    buf[9..13].copy_from_slice(&samples.to_le_bytes());
-    buf[13..16].copy_from_slice(&[
-        u8::from(clipped),
-        tag(PHASES, c.phase)?,
-        u8::from(c.current_question.is_some()),
-    ]);
+    buf[14] = tag(PHASES, c.phase)?;
+    buf[15] = u8::from(c.current_question.is_some());
     buf[16..18].copy_from_slice(&c.current_question.map_or(0, QuestionId::raw).to_le_bytes());
     buf[18..20].copy_from_slice(&c.score.to_le_bytes());
     buf[20..32].copy_from_slice(&[
@@ -136,14 +158,34 @@ pub(super) fn write_request(
     buf[33..35].copy_from_slice(&a.to_le_bytes());
     buf[35..37].copy_from_slice(&b.to_le_bytes());
     buf[37..39].copy_from_slice(&d.to_le_bytes());
+    buf[39] = u8::from(caps.requires_visible_window);
     Ok(())
 }
 
-pub(super) fn request(buf: &[u8; HEADER]) -> Result<(HostTurnRequest, usize, bool), Error> {
+pub(super) fn request(
+    buf: &[u8; HEADER],
+    destination: VoiceLink,
+) -> Result<(Action, usize, bool), Error> {
     let (listen_id, attempt) = envelope(buf)?;
     let count = u32::from_le_bytes(buf[9..13].try_into().map_err(|_| Error::Link)?) as usize;
+    let clipped = flag(buf[13])?;
+    let phase = item(PHASES, buf[14])?;
+    if phase == PhaseKind::Paused {
+        if buf[15..].iter().any(|byte| *byte != 0) {
+            return Err(Error::Link);
+        }
+        return Ok((
+            Action::RequestPauseCommand {
+                destination,
+                listen_id,
+                attempt,
+            },
+            count,
+            clipped,
+        ));
+    }
     let context = TurnContext {
-        phase: item(PHASES, buf[14])?,
+        phase,
         current_question: flag(buf[15])?
             .then_some(QuestionId(u16::from_le_bytes([buf[16], buf[17]]))),
         score: u16::from_le_bytes([buf[18], buf[19]]),
@@ -160,6 +202,7 @@ pub(super) fn request(buf: &[u8; HEADER]) -> Result<(HostTurnRequest, usize, boo
             voice_output: flag(buf[29])?,
             listening_indicator: flag(buf[30])?,
             head_motion: flag(buf[31])?,
+            requires_visible_window: flag(buf[39])?,
         },
     };
     let reply = ReplyId(u16::from_le_bytes([buf[33], buf[34]]));
@@ -193,25 +236,27 @@ pub(super) fn request(buf: &[u8; HEADER]) -> Result<(HostTurnRequest, usize, boo
         return Err(Error::Link);
     }
     Ok((
-        HostTurnRequest {
+        Action::RequestHostTurn(HostTurnRequest {
+            destination,
             listen_id,
             attempt,
             context,
             previous_rejection,
-        },
+        }),
         count,
-        flag(buf[13])?,
+        clipped,
     ))
 }
 
 pub(super) fn write_reply(
     buf: &mut [u8; HEADER],
-    request: HostTurnRequest,
+    link: VoiceLink,
+    action: Action,
     decision: Result<HostProposal, Error>,
 ) -> Result<(), Error> {
-    write_envelope(buf, request);
+    let (listen_id, attempt) = write_envelope(buf, link, action)?;
     let p = match decision {
-        Ok(p) if p.listen_id == request.listen_id && p.attempt == request.attempt => p,
+        Ok(p) if p.source == link && p.listen_id == listen_id && p.attempt == attempt => p,
         Ok(_) => return Err(Error::InvalidInput),
         Err(Error::Malformed) => {
             buf[9] = u8::MAX;
@@ -219,6 +264,11 @@ pub(super) fn write_reply(
         }
         Err(e) => return Err(e),
     };
+    if matches!(action, Action::RequestPauseCommand { .. })
+        && !matches!(p.verdict, Verdict::Command(Command::Resume | Command::Stop))
+    {
+        return Err(Error::InvalidInput);
+    }
     buf[9] = tag(VERDICTS, p.verdict)?;
     buf[10] = p.effects.len() as u8;
     for (dst, effect) in buf[11..].chunks_exact_mut(3).zip(&p.effects) {
@@ -247,11 +297,15 @@ pub(super) fn write_reply(
     Ok(())
 }
 
-pub(super) fn reply(buf: &[u8; HEADER]) -> Result<Event, Error> {
+pub(super) fn reply(buf: &[u8; HEADER], source: VoiceLink) -> Result<Event, Error> {
     use Effect::*;
     let (listen_id, attempt) = envelope(buf)?;
     if buf[9] == u8::MAX {
-        return Ok(Event::HostMalformed { listen_id, attempt });
+        return Ok(Event::HostMalformed {
+            source,
+            listen_id,
+            attempt,
+        });
     }
     let verdict = item(VERDICTS, buf[9])?;
     let mut effects = EffectBatch::new();
@@ -278,6 +332,7 @@ pub(super) fn reply(buf: &[u8; HEADER]) -> Result<Event, Error> {
         effects.push(effect).map_err(|_| Error::Link)?;
     }
     Ok(Event::HostProposal(HostProposal {
+        source,
         listen_id,
         attempt,
         verdict,

@@ -5,7 +5,9 @@ pub mod native;
 
 pub use module::Module;
 
-use mayoli_core::{HostProposal, HostTurnRequest};
+use mayoli_core::{
+    Action, BatchRejection, Command, EffectBatch, HostProposal, HostTurnRequest, PhaseKind, Verdict,
+};
 use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,9 +169,56 @@ impl<S: Transcriber, J: Judge> Game<'_, S, J> {
         &mut self,
         request: HostTurnRequest,
         module: &Module,
-        mut input: Input<'_>,
+        input: Input<'_>,
         cancel: &Cancel,
     ) -> Result<HostProposal, Error> {
+        if request.context.phase == PhaseKind::Paused {
+            return Err(Error::InvalidInput);
+        }
+        let (verdict, effects) = self.decide(module, request.previous_rejection, input, cancel)?;
+        Ok(HostProposal {
+            source: request.destination,
+            listen_id: request.listen_id,
+            attempt: request.attempt,
+            verdict,
+            effects,
+        })
+    }
+
+    pub fn pause_command(
+        &mut self,
+        action: Action,
+        input: Input<'_>,
+        cancel: &Cancel,
+    ) -> Result<HostProposal, Error> {
+        let Action::RequestPauseCommand {
+            destination,
+            listen_id,
+            attempt,
+        } = action
+        else {
+            return Err(Error::InvalidInput);
+        };
+        let (verdict, effects) = self.decide(&Module::pause()?, None, input, cancel)?;
+        if !matches!(verdict, Verdict::Command(Command::Resume | Command::Stop)) {
+            return Err(Error::Malformed);
+        }
+        Ok(HostProposal {
+            source: destination,
+            listen_id,
+            attempt,
+            verdict,
+            effects,
+        })
+    }
+
+    fn decide(
+        &mut self,
+        module: &Module,
+        previous_rejection: Option<BatchRejection>,
+        mut input: Input<'_>,
+        cancel: &Cancel,
+    ) -> Result<(Verdict, EffectBatch), Error> {
         cancel.check()?;
         let transcript;
         let (speech, judge) = &mut *self.0;
@@ -188,12 +237,6 @@ impl<S: Transcriber, J: Judge> Game<'_, S, J> {
         if words.len() > MAX_TEXT {
             return Err(Error::InvalidInput);
         }
-        let (verdict, effects) = module.decide(request, judge, words, uncertain, cancel)?;
-        Ok(HostProposal {
-            listen_id: request.listen_id,
-            attempt: request.attempt,
-            verdict,
-            effects,
-        })
+        module.decide(previous_rejection, judge, words, uncertain, cancel)
     }
 }

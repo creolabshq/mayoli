@@ -26,7 +26,9 @@ fn a_truncated_or_modified_model_never_reaches_an_engine() {
 #[path = "../../../core/tests/support/mod.rs"]
 pub mod support;
 
-use mayoli_core::{ASK_REPEAT_UNCLEAR, Effect, Event, HostTurnRequest, Verdict};
+use mayoli_core::{
+    ASK_REPEAT_UNCLEAR, Action, Command, Effect, Event, HostTurnRequest, PhaseKind, Verdict,
+};
 use mayoli_host::{Cancel, Input, Judge, Module, Transcriber, Transcript};
 use support::SimulatedTarget;
 
@@ -60,6 +62,30 @@ fn question() -> (SimulatedTarget, HostTurnRequest) {
     (target, request)
 }
 
+fn paused() -> (SimulatedTarget, Action) {
+    let mut target = SimulatedTarget::v1_robot();
+    target.boot_and_start_quiz();
+    target.submit_turn(
+        Verdict::Command(Command::Pause),
+        &[
+            Effect::EnterPause,
+            Effect::Speak {
+                reply: mayoli_core::PAUSED_PROMPT,
+            },
+        ],
+    );
+    let listen_id = target.active_listen_id();
+    let step = target.dispatch(Event::SpeechCaptured { listen_id });
+    target.settle_adapter();
+    let action = step
+        .actions
+        .iter()
+        .copied()
+        .find(|action| matches!(action, Action::RequestPauseCommand { .. }))
+        .unwrap();
+    (target, action)
+}
+
 #[test]
 fn the_model_alone_decides_and_the_core_alone_scores() {
     let (mut target, request) = question();
@@ -86,33 +112,36 @@ fn the_model_alone_decides_and_the_core_alone_scores() {
     assert_eq!(target.snapshot().score, 1);
 }
 
+struct Heard {
+    words: &'static str,
+    uncertain: bool,
+}
+
+impl Transcriber for Heard {
+    fn french(&mut self, _: &[i16], _: &Cancel) -> Result<Transcript, Error> {
+        Ok(Transcript {
+            words: String::from(self.words).into(),
+            uncertain: self.uncertain,
+        })
+    }
+}
+
 #[test]
 fn incomplete_speech_cannot_score_or_request_confirmation() {
-    struct Heard {
-        uncertain: bool,
-    }
-
-    impl Transcriber for Heard {
-        fn french(&mut self, _: &[i16], _: &Cancel) -> Result<Transcript, Error> {
-            Ok(Transcript {
-                words: String::from("chaton").into(),
-                uncertain: self.uncertain,
-            })
-        }
-    }
-
-    for (uncertain, input) in [
+    for (words, uncertain, input) in [
         (
+            "chaton",
             false,
             Input::Audio {
                 samples: &mut [1; 16],
                 clipped: true,
             },
         ),
-        (true, Input::audio(&mut [1; 16])),
-        (false, Input::text(&mut "  ".to_owned())),
+        ("chaton", true, Input::audio(&mut [1; 16])),
+        (" …", false, Input::audio(&mut [1; 16])),
+        ("", false, Input::text(&mut "  ".to_owned())),
     ] {
-        let host = Host::new(Heard { uncertain }, Choose(Ok(0)));
+        let host = Host::new(Heard { words, uncertain }, Choose(Ok(0)));
         let (mut target, request) = question();
         let proposal = host
             .start()

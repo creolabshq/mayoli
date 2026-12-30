@@ -116,7 +116,8 @@ fn transcribe() -> Result<(), Error> {
             uncertain |= word_probability < 0.25;
         }
     }
-    uncertain |= output.is_empty();
+    let text = std::str::from_utf8(&output).map_err(|_| Error::Engine)?;
+    uncertain |= !text.chars().any(char::is_alphanumeric);
     output.push(u8::from(uncertain));
     common::output(&output)
 }

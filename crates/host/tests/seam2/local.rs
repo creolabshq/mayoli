@@ -18,6 +18,34 @@ fn speech(vad: bool) -> Whisper {
 }
 
 #[test]
+fn only_direct_resume_and_stop_commands_leave_pause() {
+    let host = Host::new(NoSpeech, judge());
+    let mut game = host.start().unwrap();
+    for (sentence, expected) in [
+        ("Reprends", Some(PhaseKind::InQuestion)),
+        ("Arrête", Some(PhaseKind::Resting)),
+        ("Papa a dit stop", None),
+        ("Je ne veux pas arrêter", None),
+        ("Un chaton", None),
+    ] {
+        let (mut target, action) = paused();
+        let decision = game.pause_command(
+            action,
+            Input::text(&mut sentence.to_owned()),
+            &Cancel::default(),
+        );
+        if let Some(phase) = expected {
+            target.step(Event::HostProposal(decision.unwrap()));
+            target.settle_adapter();
+            assert_eq!(target.snapshot().phase, phase);
+        } else {
+            assert_eq!(decision, Err(Error::Malformed));
+        }
+        assert_eq!(target.snapshot().score, 0);
+    }
+}
+
+#[test]
 fn quiz_fr() {
     use Verdict::*;
     let host = Host::new(speech(false), judge());
@@ -102,9 +130,7 @@ struct Observed<'a> {
 impl Transcriber for Observed<'_> {
     fn french(&mut self, samples: &[i16], cancel: &Cancel) -> Result<Transcript, Error> {
         let t = self.engine.french(samples, cancel)?;
-        let heard = t
-            .words
-            .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
+        let heard = t.words.trim_matches(|c: char| !c.is_alphanumeric());
         let known = [
             ("oui", Verdict::AcceptPlay),
             ("non", Verdict::DeclinePlay),
@@ -194,19 +220,19 @@ fn same_french_waveforms_with_and_without_silero() {
                 } else {
                     question()
                 };
-                let (mut host_link, mut target_link) = link::connect();
+                let (mut host_link, mut target_link) = link::connect(request.destination);
                 let mut relay = Vec::new();
-                target_link.send(request, &pcm, false, &mut relay).unwrap();
+                target_link
+                    .send(Action::RequestHostTurn(request), &pcm, false, &mut relay)
+                    .unwrap();
                 let mut capture = host_link.receive(relay.as_slice()).unwrap();
-                let module = Module::quiz(capture.request.context).unwrap();
-                let decision = game.turn(
-                    capture.request,
-                    &module,
-                    capture.input(),
-                    &Cancel::default(),
-                );
+                let Action::RequestHostTurn(turn) = capture.action else {
+                    panic!("expected quiz turn")
+                };
+                let module = Module::quiz(turn.context).unwrap();
+                let decision = game.turn(turn, &module, capture.input(), &Cancel::default());
                 assert!(capture.samples.iter().all(|sample| *sample == 0));
-                let reply = host_link.reply(capture.request, decision).unwrap();
+                let reply = host_link.reply(capture.action, decision).unwrap();
                 let Event::HostProposal(p) = target_link.result(&reply).unwrap() else {
                     panic!("unexpected response")
                 };
@@ -262,6 +288,7 @@ fn written_rules_change_the_order_and_finish_condition() {
             Finished => panic!("game already finished"),
         };
         let request = HostTurnRequest {
+            destination: support::LAN,
             listen_id: ids.allocate(),
             attempt: RequestAttempt::Initial,
             previous_rejection: None,
@@ -286,8 +313,12 @@ fn written_rules_change_the_order_and_finish_condition() {
                 .replace("{annonce}", announced),
             format!("jeu des deux animaux. Premier : {first}. Annonce : {announced}"),
         );
-        let chat = Effect::Speak { reply: ReplyId(16) };
-        let chien = Effect::Speak { reply: ReplyId(17) };
+        let chat = Effect::Speak {
+            reply: ReplyId(u16::MAX - 1),
+        };
+        let chien = Effect::Speak {
+            reply: ReplyId(u16::MAX),
+        };
         module.add('A', Verdict::CorrectAnswer, &[chat]).unwrap();
         module.add('B', Verdict::CorrectAnswer, &[chien]).unwrap();
         module

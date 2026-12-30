@@ -1,21 +1,38 @@
 use mayoli_core::{
-    Action, ActionFailure, Command, Core, DrawStrategy, Effect, Event, ListeningIndicator,
-    MicState, PhaseKind, QUESTION_CAT, QuizConfig, RequestAttempt, STOP_ACK, SpokenPrompt,
-    StepNotice, TRY_AGAIN_AFTER_FAILURE, TargetCapabilities, TurnStageKind, Verdict,
+    Action, ActionFailure, ActionId, Command, Core, Effect, Event, ListeningIndicator, MicState,
+    PhaseKind, QUESTION_CAT, RequestAttempt, STOP_ACK, SpokenPrompt, StepNotice, StepOutput,
+    TRY_AGAIN_AFTER_FAILURE, TurnStageKind, Verdict,
 };
 
 use crate::{SimulatedTarget, ask, confirm, proposal};
 
+fn mic_off_action(output: &StepOutput) -> ActionId {
+    output
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::SetIndicator {
+                action_id,
+                indicator: ListeningIndicator::MicOff,
+            } => Some(*action_id),
+            _ => None,
+        })
+        .expect("mic off indicator")
+}
+
+fn acknowledge_mic_off(core: &mut Core, output: &StepOutput) {
+    let action_id = mic_off_action(output);
+    let done = core.handle(Event::ActionCompleted { action_id });
+    assert!(done.notice.is_none());
+    assert!(done.actions.is_empty());
+}
+
 #[test]
 fn mic_opens_only_after_speech_and_listening_indicator_both_complete() {
-    let mut core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::full_robot(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut core = SimulatedTarget::v1_robot().core;
 
     let ready_out = core.handle(Event::Ready);
+    acknowledge_mic_off(&mut core, &ready_out);
     let wake_speech = ready_out
         .actions
         .iter()
@@ -31,6 +48,7 @@ fn mic_opens_only_after_speech_and_listening_indicator_both_complete() {
     assert_eq!(core.snapshot().mic, MicState::Off);
 
     let wake_out = core.handle(Event::WakeGesture);
+    acknowledge_mic_off(&mut core, &wake_out);
     let offer_speech = wake_out
         .actions
         .iter()
@@ -86,14 +104,10 @@ fn mic_opens_only_after_speech_and_listening_indicator_both_complete() {
 
 #[test]
 fn late_speech_or_indicator_completion_after_stop_never_reopens_mic() {
-    let mut core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::full_robot(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut core = SimulatedTarget::v1_robot().core;
 
     let wake_out = core.handle(Event::WakeGesture);
+    acknowledge_mic_off(&mut core, &wake_out);
     let offer_speech = wake_out
         .actions
         .iter()
@@ -127,6 +141,7 @@ fn late_speech_or_indicator_completion_after_stop_never_reopens_mic() {
         Verdict::AcceptPlay,
         &[Effect::StartGame],
     )));
+    acknowledge_mic_off(&mut core, &accept_out);
     let instructions_speech = accept_out
         .actions
         .iter()
@@ -137,6 +152,7 @@ fn late_speech_or_indicator_completion_after_stop_never_reopens_mic() {
         .expect("instructions speech");
 
     let stop_out = core.handle(Event::StopGesture);
+    acknowledge_mic_off(&mut core, &stop_out);
     assert!(stop_out.actions.contains(&Action::StopSpeech));
     assert_eq!(core.snapshot().phase, PhaseKind::Resting);
     assert_eq!(core.snapshot().mic, MicState::Off);
@@ -153,6 +169,7 @@ fn late_speech_or_indicator_completion_after_stop_never_reopens_mic() {
     assert_eq!(core.snapshot().mic, MicState::Off);
 
     let second_wake = core.handle(Event::WakeGesture);
+    acknowledge_mic_off(&mut core, &second_wake);
     let second_offer_speech = second_wake
         .actions
         .iter()
@@ -244,14 +261,10 @@ fn vocal_stop_ack_completion_never_reopens_mic() {
 
 #[test]
 fn action_failures_keep_mic_closed_and_preserve_progress() {
-    let mut core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::full_robot(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut core = SimulatedTarget::v1_robot().core;
 
     let wake_out = core.handle(Event::WakeGesture);
+    acknowledge_mic_off(&mut core, &wake_out);
     let offer_speech = wake_out
         .actions
         .iter()
@@ -283,15 +296,15 @@ fn action_failures_keep_mic_closed_and_preserve_progress() {
         failed_indicator.notice,
         Some(StepNotice::ListeningIndicatorFailed(indicator_action))
     );
+    assert!(failed_indicator.actions.contains(&Action::AlertAdult(
+        mayoli_core::CriticalIncident::ListeningIndicator
+    )));
+    assert!(failed_indicator.actions.contains(&Action::StopSending));
+    assert!(!core.access().allows(crate::LAN));
     assert_eq!(core.snapshot().phase, PhaseKind::Resting);
     assert_eq!(core.snapshot().mic, MicState::Off);
 
-    let mut speech_fail_core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut speech_fail_core = SimulatedTarget::v1_desktop().core;
     let wake2 = speech_fail_core.handle(Event::WakeGesture);
     let offer_speech2 = wake2
         .actions
@@ -312,13 +325,9 @@ fn action_failures_keep_mic_closed_and_preserve_progress() {
     );
     assert_eq!(speech_fail_core.snapshot().mic, MicState::Off);
 
-    let mut mic_fail = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut mic_fail = SimulatedTarget::v1_desktop().core;
     let w = mic_fail.handle(Event::WakeGesture);
+    acknowledge_mic_off(&mut mic_fail, &w);
     let s = w
         .actions
         .iter()
@@ -354,6 +363,7 @@ fn action_failures_keep_mic_closed_and_preserve_progress() {
         Verdict::AcceptPlay,
         &[Effect::StartGame],
     )));
+    acknowledge_mic_off(&mut mic_fail, &accept);
     let instr = accept
         .actions
         .iter()
@@ -470,14 +480,10 @@ fn head_motion_completion_and_failure_never_open_mic_or_penalize_child() {
 fn failed_brief_instructions_retry_replays_instructions_before_first_question() {
     use mayoli_core::BRIEF_INSTRUCTIONS;
 
-    let mut core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut core = SimulatedTarget::v1_desktop().core;
 
     let wake = core.handle(Event::WakeGesture);
+    acknowledge_mic_off(&mut core, &wake);
     let offer_speech = wake
         .actions
         .iter()
@@ -568,12 +574,7 @@ fn failed_brief_instructions_retry_replays_instructions_before_first_question() 
 fn failed_wake_invitation_can_retry_and_paused_retry_rearms_pause_listening() {
     use mayoli_core::{PAUSED_PROMPT, WAKE_INVITATION};
 
-    let mut core = Core::new(
-        QuizConfig::v1_preset(),
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
-    )
-    .expect("valid core");
+    let mut core = SimulatedTarget::v1_desktop().core;
 
     let first_ready = core.handle(Event::Ready);
     let wake_speech = first_ready
@@ -647,4 +648,33 @@ fn failed_wake_invitation_can_retry_and_paused_retry_rearms_pause_listening() {
         target.snapshot().indicator,
         ListeningIndicator::PausedListening
     );
+}
+
+#[test]
+fn finishing_speech_first_still_requires_a_successful_mic_off_indicator() {
+    for succeeds in [true, false] {
+        let mut target = SimulatedTarget::v1_robot();
+        let wake = target.dispatch(Event::WakeGesture);
+        let off = mic_off_action(&wake);
+        let speech = target.pending_speech.expect("offer");
+        let done = target.dispatch(Event::ActionCompleted { action_id: speech });
+        assert!(done.actions.is_empty());
+        assert_eq!(target.snapshot().mic, MicState::Off);
+        if succeeds {
+            target.settle_adapter();
+            assert_eq!(target.snapshot().mic, MicState::Open);
+        } else {
+            let failed = target.dispatch(Event::ActionFailed {
+                action_id: off,
+                reason: ActionFailure::IndicatorDisplay,
+            });
+            assert_eq!(
+                failed.notice,
+                Some(StepNotice::ListeningIndicatorFailed(off))
+            );
+            target.settle_adapter();
+            assert_eq!(target.snapshot().mic, MicState::Off);
+            assert!(!target.core.access().allows(crate::LAN));
+        }
+    }
 }

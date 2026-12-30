@@ -1,7 +1,9 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
+mod access;
 mod adapter_feedback;
 mod commands;
+mod continuity;
 mod full_quiz;
 mod validation_and_recovery;
 

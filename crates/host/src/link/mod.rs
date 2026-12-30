@@ -2,7 +2,7 @@ mod wire;
 
 use std::io::{Read, Write};
 
-use mayoli_core::{Event, HostProposal, HostTurnRequest};
+use mayoli_core::{Action, Event, HostProposal, Route, VoiceLink};
 use snow::{Builder, HandshakeState, TransportState};
 pub use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
@@ -15,19 +15,21 @@ const HEADER: usize = 64;
 const FRAME: usize = HEADER + TAG;
 type Hello = [u8; 48];
 
-#[derive(Clone, Copy)]
-pub enum Route {
-    Lan,
-    Tailscale,
+pub struct HostLink {
+    transport: TransportState,
+    link: VoiceLink,
 }
 
-pub struct HostLink(TransportState);
-pub struct TargetLink(TransportState);
-pub struct AwaitTarget(HandshakeState);
-pub struct AwaitHost(TransportState);
+pub struct TargetLink {
+    transport: TransportState,
+    link: VoiceLink,
+}
+
+pub struct AwaitTarget(HandshakeState, VoiceLink);
+pub struct AwaitHost(TargetLink);
 
 pub struct Capture {
-    pub request: HostTurnRequest,
+    pub action: Action,
     pub samples: Zeroizing<Vec<i16>>,
     pub clipped: bool,
 }
@@ -71,14 +73,20 @@ impl AwaitTarget {
         let mut state = self.0.into_transport_mode()?;
         let mut confirmation = [0; TAG];
         state.write_message(&[], &mut confirmation)?;
-        Ok((HostLink(state), confirmation))
+        Ok((
+            HostLink {
+                transport: state,
+                link: self.1,
+            },
+            confirmation,
+        ))
     }
 }
 
 impl AwaitHost {
     pub fn finish(mut self, confirmation: &[u8; TAG]) -> Result<TargetLink, Error> {
-        self.0.read_message(confirmation, &mut [])?;
-        Ok(TargetLink(self.0))
+        self.0.transport.read_message(confirmation, &mut [])?;
+        Ok(self.0)
     }
 }
 
@@ -86,20 +94,20 @@ impl HostLink {
     pub fn initiate(
         local: &StaticSecret,
         target: &PublicKey,
-        route: Route,
+        link: VoiceLink,
     ) -> Result<(AwaitTarget, Hello), Error> {
-        let mut state = handshake(local, target, route)?.build_initiator()?;
+        let mut state = handshake(local, target, link.route)?.build_initiator()?;
         let mut hello = [0; 48];
         state.write_message(&[], &mut hello)?;
-        Ok((AwaitTarget(state), hello))
+        Ok((AwaitTarget(state, link), hello))
     }
 
     pub fn receive(&mut self, mut stream: impl Read) -> Result<Capture, Error> {
         let mut frame = [0; FRAME];
         let mut header = Zeroizing::new([0; HEADER]);
         stream.read_exact(&mut frame).map_err(|_| Error::Link)?;
-        self.0.read_message(&frame, header.as_mut())?;
-        let (request, count, clipped) = wire::request(&header)?;
+        self.transport.read_message(&frame, header.as_mut())?;
+        let (action, count, clipped) = wire::request(&header, self.link)?;
         if !(1..=MAX_SAMPLES).contains(&count) {
             return Err(Error::Link);
         }
@@ -113,7 +121,7 @@ impl HostLink {
             let bytes = (count - samples.len()).min(BLOCK) * 2;
             let block = &mut encrypted[..bytes + TAG];
             stream.read_exact(block).map_err(|_| Error::Link)?;
-            self.0.read_message(block, pcm.as_mut())?;
+            self.transport.read_message(block, pcm.as_mut())?;
             samples.extend(
                 pcm[..bytes]
                     .chunks_exact(2)
@@ -121,7 +129,7 @@ impl HostLink {
             );
         }
         Ok(Capture {
-            request,
+            action,
             samples,
             clipped,
         })
@@ -129,13 +137,13 @@ impl HostLink {
 
     pub fn reply(
         &mut self,
-        request: HostTurnRequest,
+        action: Action,
         decision: Result<HostProposal, Error>,
     ) -> Result<[u8; FRAME], Error> {
         let mut frame = [0; FRAME];
         let mut header = Zeroizing::new([0; HEADER]);
-        wire::write_reply(&mut header, request, decision)?;
-        self.0.write_message(header.as_ref(), &mut frame)?;
+        wire::write_reply(&mut header, self.link, action, decision)?;
+        self.transport.write_message(header.as_ref(), &mut frame)?;
         Ok(frame)
     }
 }
@@ -144,19 +152,25 @@ impl TargetLink {
     pub fn accept(
         local: &StaticSecret,
         host: &PublicKey,
-        route: Route,
+        link: VoiceLink,
         hello: &Hello,
     ) -> Result<(AwaitHost, Hello), Error> {
-        let mut state = handshake(local, host, route)?.build_responder()?;
+        let mut state = handshake(local, host, link.route)?.build_responder()?;
         state.read_message(hello, &mut [])?;
         let mut answer = [0; 48];
         state.write_message(&[], &mut answer)?;
-        Ok((AwaitHost(state.into_transport_mode()?), answer))
+        Ok((
+            AwaitHost(TargetLink {
+                transport: state.into_transport_mode()?,
+                link,
+            }),
+            answer,
+        ))
     }
 
     pub fn send(
         &mut self,
-        request: HostTurnRequest,
+        action: Action,
         pcm: &[i16],
         clipped: bool,
         mut stream: impl Write,
@@ -165,9 +179,11 @@ impl TargetLink {
             return Err(Error::InvalidInput);
         }
         let mut header = Zeroizing::new([0; HEADER]);
-        wire::write_request(&mut header, request, pcm.len() as u32, clipped)?;
+        wire::write_request(&mut header, self.link, action, pcm.len() as u32, clipped)?;
         let mut encrypted = [0; BLOCK * 2 + TAG];
-        let len = self.0.write_message(header.as_ref(), &mut encrypted)?;
+        let len = self
+            .transport
+            .write_message(header.as_ref(), &mut encrypted)?;
         stream
             .write_all(&encrypted[..len])
             .map_err(|_| Error::Link)?;
@@ -177,7 +193,7 @@ impl TargetLink {
                 dst.copy_from_slice(&sample.to_le_bytes());
             }
             let len = self
-                .0
+                .transport
                 .write_message(&bytes[..chunk.len() * 2], &mut encrypted)?;
             stream
                 .write_all(&encrypted[..len])
@@ -188,7 +204,7 @@ impl TargetLink {
 
     pub fn result(&mut self, frame: &[u8; FRAME]) -> Result<Event, Error> {
         let mut header = Zeroizing::new([0; HEADER]);
-        self.0.read_message(frame, header.as_mut())?;
-        wire::reply(&header)
+        self.transport.read_message(frame, header.as_mut())?;
+        wire::reply(&header, self.link)
     }
 }
