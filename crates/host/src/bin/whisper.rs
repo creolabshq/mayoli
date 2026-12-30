@@ -34,8 +34,8 @@ fn transcribe() -> Result<(), Error> {
     let weights = common::model("ggml-small.bin", SMALL)?;
     let mut config = WhisperContextParameters::default();
     config.use_gpu(false);
-    let context =
-        WhisperContext::new_with_params(&weights.path, config).map_err(|_| Error::OutOfMemory)?;
+    let path = weights.path.to_str().ok_or(Error::InvalidModel)?;
+    let context = WhisperContext::new_with_params(path, config).map_err(|_| Error::OutOfMemory)?;
     let mut state = context.create_state().map_err(|_| Error::OutOfMemory)?;
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_language(Some("fr"));

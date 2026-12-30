@@ -39,4 +39,6 @@ jobs:
         with:
           targets: riscv32imac-unknown-none-elf
       - name: Check MSRV no_std core
-        run: cargo check -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf
+        run: cargo +1.85.0 check --locked -p mayoli-core --no-default-features --target riscv32imac-unknown-none-elf
+      - name: Check MSRV native voice engines
+        run: cargo +1.85.0 check --locked -p mayoli-host --features native --all-targets
