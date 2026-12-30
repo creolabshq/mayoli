@@ -20,6 +20,7 @@ const PRESENCE_LIMIT: Duration = Duration::from_secs(6);
 const TRANSFER_LIMIT: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(50);
+const CALLERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trouble {
@@ -316,18 +317,56 @@ pub struct Door {
     pub target: PublicKey,
 }
 
-type Visitors = Mutex<Vec<Arc<TcpStream>>>;
+#[derive(Default)]
+struct Visitors {
+    callers: Vec<Arc<TcpStream>>,
+    guest: Option<Arc<TcpStream>>,
+}
+
+impl Visitors {
+    fn wait(&mut self, caller: Arc<TcpStream>) {
+        if self.callers.len() == CALLERS {
+            hang_up(&self.callers.remove(0));
+        }
+        self.callers.push(caller);
+    }
+
+    fn place(&self, caller: &Arc<TcpStream>) -> Option<usize> {
+        self.callers.iter().position(|c| Arc::ptr_eq(c, caller))
+    }
+
+    fn admit(&mut self, caller: &Arc<TcpStream>) -> bool {
+        let Some(place) = self.place(caller) else {
+            return false;
+        };
+        let mut earlier = self.callers.drain(..=place);
+        let guest = earlier.next_back();
+        earlier.chain(self.guest.take()).for_each(|s| hang_up(&s));
+        self.guest = guest;
+        true
+    }
+
+    fn turn_away(&mut self, caller: &Arc<TcpStream>) {
+        hang_up(caller);
+        if let Some(place) = self.place(caller) {
+            self.callers.remove(place);
+        }
+    }
+}
 
 pub struct OpenDoor {
     open: Arc<AtomicBool>,
-    visitors: Arc<Visitors>,
+    visitors: Arc<Mutex<Visitors>>,
     porter: Option<JoinHandle<()>>,
 }
 
 impl Drop for OpenDoor {
     fn drop(&mut self) {
         self.open.store(false, Ordering::Release);
-        lock(&self.visitors).iter().for_each(|s| hang_up(s));
+        let visitors = lock(&self.visitors);
+        let everyone = visitors.callers.iter().chain(&visitors.guest);
+        everyone.for_each(|s| hang_up(s));
+        drop(visitors);
         if let Some(porter) = self.porter.take() {
             drop(porter.join());
         }
@@ -340,35 +379,44 @@ impl Door {
         S: Transcriber + Send + 'static,
         J: Judge + Send + 'static,
     {
-        self.listener.set_nonblocking(true)?;
+        let Self {
+            listener,
+            link,
+            secret,
+            target,
+        } = self;
+        listener.set_nonblocking(true)?;
+        let local = listener.local_addr()?.ip().is_loopback();
         let open = Arc::new(AtomicBool::new(true));
-        let visitors = Arc::new(Visitors::default());
-        let (still_open, admitted) = (open.clone(), visitors.clone());
+        let visitors = Arc::<Mutex<Visitors>>::default();
+        let (still_open, waiting) = (open.clone(), visitors.clone());
         let porter = thread::spawn(move || {
             while still_open.load(Ordering::Acquire) {
-                let Ok((stream, peer)) = self.listener.accept() else {
+                let Ok((stream, peer)) = listener.accept() else {
                     thread::sleep(POLL);
                     continue;
                 };
+                if !local && route_of(peer.ip()) != Some(link.route) {
+                    continue;
+                }
                 let stream = Arc::new(stream);
                 {
-                    let mut admitted = lock(&admitted);
+                    let mut visitors = lock(&waiting);
                     if !still_open.load(Ordering::Acquire) {
                         return;
                     }
-                    admitted.push(stream.clone());
+                    visitors.wait(stream.clone());
                 }
-                let link = self.greet(&stream, peer.ip());
-                let mut admitted = lock(&admitted);
-                let Some(link) = link else {
-                    admitted.pop();
-                    hang_up(&stream);
-                    continue;
-                };
-                let previous = admitted.len() - 1;
-                admitted.drain(..previous).for_each(|s| hang_up(&s));
                 let (service, open) = (service.clone(), still_open.clone());
-                thread::spawn(move || host(&stream, link, &service, &open));
+                let (visitors, secret) = (waiting.clone(), secret.clone());
+                thread::spawn(move || match greet(&stream, link, &secret, &target) {
+                    Some(link) => {
+                        if lock(&visitors).admit(&stream) {
+                            host(&stream, link, &service, &open);
+                        }
+                    }
+                    None => lock(&visitors).turn_away(&stream),
+                });
             }
         });
         Ok(OpenDoor {
@@ -377,22 +425,23 @@ impl Door {
             porter: Some(porter),
         })
     }
+}
 
-    fn greet(&self, stream: &TcpStream, peer: IpAddr) -> Option<HostLink> {
-        let local = self.listener.local_addr().ok()?.ip();
-        if !local.is_loopback() && route_of(peer) != Some(self.link.route) {
-            return None;
-        }
-        stream.set_nonblocking(false).ok()?;
-        deadlines(stream, TRANSFER_LIMIT).ok()?;
-        let (waiting, hello) = HostLink::initiate(&self.secret, &self.target, self.link).ok()?;
-        (&*stream).write_all(&hello).ok()?;
-        let mut answer = [0; 48];
-        (&*stream).read_exact(&mut answer).ok()?;
-        let (link, confirmation) = waiting.finish(&answer).ok()?;
-        (&*stream).write_all(&confirmation).ok()?;
-        Some(link)
-    }
+fn greet(
+    mut stream: &TcpStream,
+    link: VoiceLink,
+    secret: &StaticSecret,
+    target: &PublicKey,
+) -> Option<HostLink> {
+    stream.set_nonblocking(false).ok()?;
+    deadlines(stream, TRANSFER_LIMIT).ok()?;
+    let (waiting, hello) = HostLink::initiate(secret, target, link).ok()?;
+    stream.write_all(&hello).ok()?;
+    let mut answer = [0; 48];
+    stream.read_exact(&mut answer).ok()?;
+    let (link, confirmation) = waiting.finish(&answer).ok()?;
+    stream.write_all(&confirmation).ok()?;
+    Some(link)
 }
 
 fn send(

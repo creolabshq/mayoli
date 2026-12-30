@@ -1,5 +1,4 @@
-use std::thread;
-
+use rune::credentials::Credentials;
 use rune::privacy::{Permission, PermissionStatus, open_privacy_settings, request, status};
 use rune::{El, LiveRegion, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
@@ -34,6 +33,7 @@ const GUESTS: [(Option<Network>, &str, &str); 3] = [
     ),
 ];
 
+const NOT_SAVED: &str = "Le trousseau du système a refusé l’enregistrement.";
 const LEAVES_HOME: &str =
     "La voix peut quitter la maison. Elle reste chiffrée entre les deux ordinateurs.";
 
@@ -57,32 +57,36 @@ pub(super) struct Panel {
 
 impl Mayoli {
     pub(super) fn ask_adult(&mut self) {
-        let (app, store) = (self.app.clone(), self.outside.store.clone());
+        self.adult_request += 1;
+        let (app, request) = (self.app.clone(), self.adult_request);
         (self.outside.authenticate)(Box::new(move |approved| {
-            if !approved {
-                return app.update(|s, _| {
-                    s.notice = Some("Ces réglages sont réservés à un adulte.".to_owned());
-                });
-            }
-            let settings = Settings::load(&store).and_then(|stored| match stored {
-                Some(settings) => Ok(settings),
-                None => {
-                    let settings = Settings::default();
-                    settings.save(&store).map(|()| settings)
-                }
-            });
-            app.update(move |s, _| match settings {
-                Ok(settings) if s.window.shown => {
-                    s.notice = None;
-                    s.panel = Some(Panel::new(settings));
-                    s.report_visibility();
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    s.notice = Some("Le trousseau du système est inaccessible.".to_owned());
-                }
+            app.update(move |s, _| match approved {
+                _ if s.adult_request != request => {}
+                true => s.open_panel(request),
+                false => s.notice = Some("Ces réglages sont réservés à un adulte.".to_owned()),
             });
         }));
+    }
+
+    fn open_panel(&self, request: u64) {
+        let load = |store: &Credentials| match Settings::load(store)? {
+            Some(settings) => Ok(settings),
+            None => {
+                let settings = Settings::default();
+                settings.save(store).map(|()| settings)
+            }
+        };
+        self.with_store(load, move |s, settings| match settings {
+            _ if s.adult_request != request => {}
+            Ok(settings) => {
+                s.notice = None;
+                s.panel = Some(Panel::new(settings));
+                s.report_visibility();
+            }
+            Err(_) => {
+                s.notice = Some("Le trousseau du système est inaccessible.".to_owned());
+            }
+        });
     }
 
     pub(super) fn close_panel(&mut self) {
@@ -99,20 +103,17 @@ impl Mayoli {
                 return;
             }
         };
-        let (app, store) = (self.app.clone(), self.outside.store.clone());
-        thread::spawn(move || {
-            let saved = settings.save(&store);
-            app.update(move |s, _| match (saved, &mut s.panel) {
-                (Ok(()), _) => {
+        self.with_store(
+            move |store| settings.save(store).map(|()| settings),
+            |s, saved| match (saved, &mut s.panel) {
+                (Ok(settings), _) => {
                     s.close_panel();
                     s.apply(Some(&settings));
                 }
-                (Err(_), Some(panel)) => {
-                    panel.message = Some("Le trousseau du système a refusé l’enregistrement.");
-                }
-                (Err(_), None) => {}
-            });
-        });
+                (Err(_), Some(panel)) => panel.message = Some(NOT_SAVED),
+                (Err(_), None) => s.notice = Some(NOT_SAVED.to_owned()),
+            },
+        );
     }
 
     fn allow_mic(&mut self) {

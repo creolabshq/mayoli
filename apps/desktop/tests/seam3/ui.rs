@@ -1,4 +1,5 @@
 use std::num::NonZeroU64;
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::Duration;
@@ -323,6 +324,36 @@ fn only_a_verified_adult_opens_the_settings_and_the_game_waits_meanwhile() {
         Input::Visibility(GameVisibility::Visible)
     ));
     assert_eq!(screen.rt.find("panel"), None);
+}
+
+#[test]
+fn an_approval_from_before_the_window_left_never_opens_the_settings() {
+    static ANSWER: Mutex<Option<Answer>> = Mutex::new(None);
+    let mut screen = Screen::open(&Credentials::memory(), |answer| {
+        *ANSWER.lock().unwrap() = Some(answer);
+    });
+    screen.next();
+    screen.dialled();
+    let ask = |screen: &mut Screen| {
+        screen.click("adult");
+        screen.frame();
+        ANSWER.lock().unwrap().take().unwrap()
+    };
+    let leave = |screen: &mut Screen| {
+        screen.change(|s| {
+            s.power(PowerEvent::ScreenLocked);
+            s.power(PowerEvent::ScreenUnlocked);
+        });
+    };
+    let answer = ask(&mut screen);
+    leave(&mut screen);
+    answer(true);
+    assert!(!screen.until("panel"));
+    ask(&mut screen)(true);
+    leave(&mut screen);
+    assert!(!screen.until("panel"));
+    ask(&mut screen)(true);
+    assert!(screen.until("panel"));
 }
 
 #[test]

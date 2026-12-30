@@ -70,3 +70,16 @@ fn speech_is_finished_only_once_its_last_sample_was_heard() {
     assert!(played.chunks(2).all(|frame| frame[0] == frame[1]));
     assert!(played.iter().any(|&s| (0.2..0.3).contains(&s)));
 }
+
+#[test]
+fn a_loudspeaker_with_whole_number_samples_plays_the_same_voice() {
+    let loudest = [255; 800];
+    let voice = || Voice::new(&[&loudest], 8_000).unwrap();
+    let (mut exact, mut short, mut long) = ([0.0; 800], [0_i16; 800], [0_i32; 800]);
+    voice().fill(&mut exact, 1, Duration::ZERO);
+    voice().fill(&mut short, 1, Duration::ZERO);
+    voice().fill(&mut long, 1, Duration::ZERO);
+    assert_eq!(exact, [0.992_187_5; 800]);
+    assert_eq!(short, [32_512; 800]);
+    assert_eq!(long, [2_130_706_432; 800]);
+}

@@ -1,4 +1,5 @@
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
@@ -227,6 +228,25 @@ fn a_host_busy_with_another_game_says_so_and_serves_once_free() {
 }
 
 #[test]
+fn silent_strangers_neither_delay_nor_disconnect_the_approved_computer() {
+    let computer = Scripted::new(INTEGRATED);
+    let strangers = || (0..12).map(|_| TcpStream::connect(computer.address).unwrap());
+    let _before = strangers().collect::<Vec<_>>();
+    let mut game = visible();
+    let news = choose(&mut game, computer.dial());
+    assert_eq!(news.recv_timeout(Duration::from_secs(4)), Ok(Ok(())));
+    computer.start_quiz(&mut game);
+    let during = strangers().collect::<Vec<_>>();
+    let mut oldest = &during[0];
+    oldest
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    oldest.read_to_end(&mut Vec::new()).unwrap();
+    computer.answer(&mut game, 0, |state| state.question_index == 1);
+    assert!(news.try_iter().all(|health| health.is_ok()));
+}
+
+#[test]
 fn leaving_the_game_interrupts_the_engines_and_the_next_turn_still_works() {
     let computer = Scripted::new(INTEGRATED);
     let mut game = visible();
@@ -328,7 +348,6 @@ fn a_silent_host_loses_the_link_even_without_a_closed_connection() {
     let mut game = visible();
     choose(&mut game, dial);
     let (mut stream, _) = listener.accept().unwrap();
-    use std::io::{Read, Write};
     let (waiting, hello) =
         HostLink::initiate(&host, &PublicKey::from(&target), INTEGRATED).unwrap();
     stream.write_all(&hello).unwrap();

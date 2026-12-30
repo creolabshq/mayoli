@@ -1,6 +1,6 @@
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
 use mayoli_core::{
@@ -56,6 +56,7 @@ static ATTENTIVE: Icon = Icon::svg("attentive", include_str!("../assets/signs/at
 static PAUSED: Icon = Icon::svg("paused", include_str!("../assets/signs/paused.svg"));
 
 pub type Answer = Box<dyn FnOnce(bool) + Send>;
+type StoreJob = Box<dyn FnOnce(&Credentials) + Send>;
 
 pub struct Outside {
     pub inputs: Sender<Input>,
@@ -81,6 +82,7 @@ impl Window {
 pub struct Mayoli {
     app: AppHandle<Self>,
     outside: Outside,
+    store: Sender<StoreJob>,
     window: Window,
     reported: GameVisibility,
     state: Option<CoreSnapshot>,
@@ -90,6 +92,7 @@ pub struct Mayoli {
     notice: Option<String>,
     mic_refused: bool,
     speaker_missing: bool,
+    adult_request: u64,
     panel: Option<Panel>,
     discarded: TextEdit,
     lent: Option<OpenDoor>,
@@ -104,9 +107,13 @@ pub fn app(outside: Outside) -> App<Mayoli> {
     };
     let app = App::new(spec);
     let (handle, ready) = (app.handle(), app.handle());
+    let (store, jobs) = channel::<StoreJob>();
+    let credentials = outside.store.clone();
+    thread::spawn(move || jobs.iter().for_each(|job| job(&credentials)));
     app.init(move || Mayoli {
         app: handle,
         outside,
+        store,
         window: Window::default(),
         reported: GameVisibility::Hidden,
         state: None,
@@ -116,6 +123,7 @@ pub fn app(outside: Outside) -> App<Mayoli> {
         notice: None,
         mic_refused: false,
         speaker_missing: false,
+        adult_request: 0,
         panel: None,
         discarded: TextEdit::default(),
         lent: None,
@@ -134,14 +142,23 @@ impl Mayoli {
 
     fn open(&mut self) {
         self.seen(true);
-        let (app, store) = (self.app.clone(), self.outside.store.clone());
-        thread::spawn(move || {
-            let settings = Settings::load(&store);
-            app.update(move |s, _| match settings {
-                Ok(settings) => s.apply(settings.as_ref()),
-                Err(_) => s.notice = Some("Les réglages sont illisibles.".to_owned()),
-            });
+        self.with_store(Settings::load, |s, settings| match settings {
+            Ok(settings) => s.apply(settings.as_ref()),
+            Err(_) => s.notice = Some("Les réglages sont illisibles.".to_owned()),
         });
+    }
+
+    fn with_store<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Credentials) -> T + Send + 'static,
+        then: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        let app = self.app.clone();
+        let job = move |store: &Credentials| {
+            let done = work(store);
+            app.update(move |s, _| then(s, done));
+        };
+        drop(self.store.send(Box::new(job)));
     }
 
     fn close(&mut self) {
@@ -196,6 +213,7 @@ impl Mayoli {
     fn report_visibility(&mut self) {
         let away = self.window.away();
         if away {
+            self.adult_request += 1;
             self.panel = None;
         }
         let visibility = if self.window.locked || self.window.asleep {

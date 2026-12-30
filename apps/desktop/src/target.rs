@@ -44,6 +44,7 @@ pub enum Input {
         failure: Option<ActionFailure>,
     },
     Heard(ListenId, Hearing),
+    MicLost(ActionId),
     HostChosen(Dial),
     Authenticated(VoiceLink),
     Host(Event),
@@ -54,7 +55,8 @@ pub trait Devices {
     fn show(&mut self, action_id: ActionId, indicator: ListeningIndicator);
     fn play(&mut self, action_id: ActionId, clips: &[&[u8]]);
     fn silence(&mut self);
-    fn open_mic(&mut self, listen_id: ListenId) -> bool;
+    fn open_mic(&mut self, action_id: ActionId, listen_id: ListenId) -> bool;
+    fn lose_mic(&mut self);
     fn close_mic(&mut self) -> Option<Capture>;
     fn leave_host(&mut self);
     fn dial(&mut self, dial: Dial);
@@ -159,6 +161,16 @@ impl<D: Devices> Target<D> {
             }
             Input::Heard(listen_id, Hearing::Silence) => {
                 self.advance(Event::SilenceTimeout { listen_id });
+            }
+            Input::MicLost(action_id) => {
+                let lost = self.slot.handle(Event::ActionFailed {
+                    action_id,
+                    reason: ActionFailure::MicrophoneCapture,
+                });
+                if let Some(step) = lost.filter(|step| step.notice.is_none()) {
+                    self.devices.lose_mic();
+                    self.perform(step);
+                }
             }
             Input::HostChosen(dial) => {
                 self.advance(Event::ProtectionRestored);
@@ -278,8 +290,8 @@ impl<D: Devices> Target<D> {
                     listen_id,
                     ..
                 } => {
-                    let open =
-                        self.slot.access().allows(destination) && self.devices.open_mic(listen_id);
+                    let open = self.slot.access().allows(destination)
+                        && self.devices.open_mic(action_id, listen_id);
                     let failure = (!open).then_some(ActionFailure::MicrophoneCapture);
                     self.finish(action_id, failure);
                 }

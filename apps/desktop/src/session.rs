@@ -57,14 +57,19 @@ impl Devices for Computer {
         self.sound.silence();
     }
 
-    fn open_mic(&mut self, listen_id: ListenId) -> bool {
+    fn open_mic(&mut self, action_id: ActionId, listen_id: ListenId) -> bool {
         let allowed = matches!(
             status(Permission::Microphone),
             PermissionStatus::Granted | PermissionStatus::Unsupported
         );
-        let open = allowed && self.sound.open_mic(listen_id);
+        let open = allowed && self.sound.open_mic(action_id, listen_id);
         self.app.update_if(move |s, _| s.mic_opened(open));
         open
+    }
+
+    fn lose_mic(&mut self) {
+        drop(self.sound.close_mic());
+        self.app.update_if(|s, _| s.mic_opened(false));
     }
 
     fn close_mic(&mut self) -> Option<Capture> {

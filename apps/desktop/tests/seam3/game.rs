@@ -32,6 +32,8 @@ pub struct Simulated {
     pub silenced: usize,
     pub mic: Option<ListenId>,
     pub mic_broken: bool,
+    pub mic_action: Option<ActionId>,
+    pub mic_losses: usize,
     pub voice: Vec<f32>,
     pub asked: Vec<(Action, Arc<Recording>)>,
     pub hung_up: usize,
@@ -76,13 +78,19 @@ impl Devices for Simulated {
         self.silenced += 1;
     }
 
-    fn open_mic(&mut self, listen_id: ListenId) -> bool {
+    fn open_mic(&mut self, action_id: ActionId, listen_id: ListenId) -> bool {
         assert!(matches!(
             self.sign,
             Some(ListeningIndicator::Attentive | ListeningIndicator::PausedListening)
         ));
         self.mic = (!self.mic_broken).then_some(listen_id);
+        self.mic_action = Some(action_id);
         self.mic.is_some()
+    }
+
+    fn lose_mic(&mut self) {
+        self.mic = None;
+        self.mic_losses += 1;
     }
 
     fn close_mic(&mut self) -> Option<Capture> {
@@ -146,6 +154,8 @@ impl Game {
             silenced: 0,
             mic: None,
             mic_broken: false,
+            mic_action: None,
+            mic_losses: 0,
             voice: vec![0.5; 320],
             asked: Vec::new(),
             hung_up: 0,
@@ -526,4 +536,34 @@ fn a_failed_microphone_or_loudspeaker_never_leaves_the_mic_open() {
     });
     assert_eq!(game.target.devices().mic, None);
     assert_eq!(game.state().mic, MicState::Off);
+}
+
+#[test]
+fn a_microphone_lost_while_listening_closes_and_the_next_gesture_opens_another() {
+    let mut game = Game::open();
+    game.start_quiz();
+    let question = game.target.devices().mic_action.unwrap();
+    game.send(Input::MicLost(question));
+    assert_eq!(game.target.devices().mic, None);
+    assert_eq!(game.target.devices().sign, Some(ListeningIndicator::MicOff));
+    assert_eq!(game.state().stage, TurnStageKind::WaitingForRetryGesture);
+    game.send(Input::Tap);
+    game.send(Input::MicLost(question));
+    assert!(game.target.devices().mic.is_some());
+    assert_eq!(game.state().stage, TurnStageKind::Listening);
+    game.answer(
+        Verdict::Command(Command::Pause),
+        &[
+            Effect::Speak {
+                reply: PAUSED_PROMPT,
+            },
+            Effect::EnterPause,
+        ],
+    );
+    assert_eq!(game.state().indicator, ListeningIndicator::PausedListening);
+    let pause = game.target.devices().mic_action.unwrap();
+    game.send(Input::MicLost(pause));
+    assert_eq!(game.target.devices().mic, None);
+    assert_eq!(game.target.devices().sign, Some(ListeningIndicator::MicOff));
+    assert_eq!(game.target.devices().mic_losses, 2);
 }

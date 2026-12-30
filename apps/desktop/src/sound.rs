@@ -3,13 +3,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{ErrorKind, Stream, StreamConfig};
+use cpal::{Device, ErrorKind, FromSample, I24, SampleFormat, SizedSample, Stream, StreamConfig};
 use mayoli_core::{ActionFailure, ActionId, ListenId};
 
-use crate::ear::{Capture, Ear, Hearing, resample};
+use crate::ear::{Capture, Ear, resample};
 use crate::target::Input;
 
 const CLIP_RATE: usize = 8_000;
+const LOUDEST: f32 = 1.0 - f32::EPSILON;
 
 pub struct Voice {
     samples: Vec<f32>,
@@ -32,11 +33,17 @@ impl Voice {
         })
     }
 
-    pub fn fill(&mut self, output: &mut [f32], channels: usize, delay: Duration) -> bool {
+    pub fn fill<T: Copy + FromSample<f32>>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        delay: Duration,
+    ) -> bool {
         let unheard = (delay.as_secs_f64() * self.rate as f64) as usize;
         let heard = self.written.saturating_sub(unheard);
         for frame in output.chunks_mut(channels) {
-            frame.fill(self.samples.get(self.written).copied().unwrap_or(0.0));
+            let level = self.samples.get(self.written).copied().unwrap_or(0.0);
+            frame.fill(T::from_sample_(level.clamp(-LOUDEST, LOUDEST)));
             self.written += 1;
         }
         heard >= self.samples.len()
@@ -84,7 +91,24 @@ impl Sound {
 
     fn speak(&self, action_id: ActionId, clips: &[&[u8]]) -> Option<Stream> {
         let device = cpal::default_host().default_output_device()?;
-        let config: StreamConfig = device.default_output_config().ok()?.into();
+        let supported = device.default_output_config().ok()?;
+        let speak = match supported.sample_format() {
+            SampleFormat::F32 => Self::speak_in::<f32>,
+            SampleFormat::I32 => Self::speak_in::<i32>,
+            SampleFormat::I24 => Self::speak_in::<I24>,
+            SampleFormat::I16 => Self::speak_in::<i16>,
+            _ => return None,
+        };
+        speak(self, &device, supported.config(), action_id, clips)
+    }
+
+    fn speak_in<T: SizedSample + FromSample<f32>>(
+        &self,
+        device: &Device,
+        config: StreamConfig,
+        action_id: ActionId,
+        clips: &[&[u8]],
+    ) -> Option<Stream> {
         let mut voice = Voice::new(clips, config.sample_rate as usize)?;
         let channels = usize::from(config.channels);
         let mut done = Some(self.inputs.clone());
@@ -92,7 +116,7 @@ impl Sound {
         let stream = device
             .build_output_stream(
                 config,
-                move |output: &mut [f32], info| {
+                move |output: &mut [T], info| {
                     let time = info.timestamp();
                     let delay = time.playback.saturating_duration_since(time.callback);
                     if voice.fill(output, channels, delay)
@@ -123,24 +147,45 @@ impl Sound {
         self.speech = None;
     }
 
-    pub fn open_mic(&mut self, listen_id: ListenId) -> bool {
-        self.mic = self.listen(listen_id);
+    pub fn open_mic(&mut self, action_id: ActionId, listen_id: ListenId) -> bool {
+        self.mic = self.listen(action_id, listen_id);
         self.mic.is_some()
     }
 
-    fn listen(&self, listen_id: ListenId) -> Option<Listening> {
+    fn listen(&self, action_id: ActionId, listen_id: ListenId) -> Option<Listening> {
         let device = cpal::default_host().default_input_device()?;
-        let config: StreamConfig = device.default_input_config().ok()?.into();
+        let supported = device.default_input_config().ok()?;
+        let listen = match supported.sample_format() {
+            SampleFormat::F32 => Self::listen_in::<f32>,
+            SampleFormat::I32 => Self::listen_in::<i32>,
+            SampleFormat::I24 => Self::listen_in::<I24>,
+            SampleFormat::I16 => Self::listen_in::<i16>,
+            _ => return None,
+        };
+        listen(self, &device, supported.config(), action_id, listen_id)
+    }
+
+    fn listen_in<T: SizedSample>(
+        &self,
+        device: &Device,
+        config: StreamConfig,
+        action_id: ActionId,
+        listen_id: ListenId,
+    ) -> Option<Listening>
+    where
+        f32: FromSample<T>,
+    {
         let channels = usize::from(config.channels);
         let ear = Arc::new(Mutex::new(Some(Ear::new(config.sample_rate as usize))));
         let (hearing, heard, failed) = (ear.clone(), self.inputs.clone(), self.inputs.clone());
         let stream = device
             .build_input_stream(
                 config,
-                move |input: &[f32], _| {
-                    let mono = input
-                        .chunks_exact(channels)
-                        .map(|frame| frame.iter().sum::<f32>() / channels as f32);
+                move |input: &[T], _| {
+                    let mono = input.chunks_exact(channels).map(|frame| {
+                        let levels = frame.iter().map(|&level| f32::from_sample_(level));
+                        levels.sum::<f32>() / channels as f32
+                    });
                     let mut ear = hearing.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(result) = ear.as_mut().and_then(|ear| ear.hear(mono)) {
                         drop(heard.send(Input::Heard(listen_id, result)));
@@ -148,7 +193,7 @@ impl Sound {
                 },
                 move |error| {
                     if fatal(&error) {
-                        drop(failed.send(Input::Heard(listen_id, Hearing::Silence)));
+                        drop(failed.send(Input::MicLost(action_id)));
                     }
                 },
                 None,
