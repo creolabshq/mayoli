@@ -54,7 +54,7 @@ pub struct Robot<B> {
     secret: StaticSecret,
     shelf: Shelf<'static>,
     registry: Registry,
-    unfinished_list: u32,
+    unfinished: Option<Registry>,
     mic_stuck: bool,
     now_ms: u64,
     last_device: u16,
@@ -84,7 +84,7 @@ impl<B: Body> Robot<B> {
             secret,
             shelf,
             registry,
-            unfinished_list: 0,
+            unfinished: None,
             mic_stuck: false,
             now_ms: 0,
             last_device: 0,
@@ -362,9 +362,10 @@ impl<B: Body> Robot<B> {
                 if installed.is_some() {
                     self.may_interrupt(interrupt)?;
                     let body = &mut self.body;
-                    self.shelf
-                        .remove(by, &id, |package, action| body.perform(package, action))
-                        .map_err(failed)?;
+                    let removed = self
+                        .shelf
+                        .remove(by, &id, |package, action| body.perform(package, action));
+                    self.settle(removed)?;
                 }
             }
             Request::PlayNext(id) => self.shelf.choose(&id).map_err(failed)?,
@@ -386,6 +387,12 @@ impl<B: Body> Robot<B> {
             return Err(Refusal::Playing);
         }
         Ok(())
+    }
+
+    fn settle(&mut self, change: Result<(), mayoli_modules::Error>) -> Result<(), Refusal> {
+        self.mic_stuck |= change == Err(mayoli_modules::Error::Shutdown);
+        self.mic_stuck &= self.shelf.current().snapshot().mic == MicState::Open;
+        change.map_err(failed)
     }
 
     fn installed(&self, id: &str) -> Option<[u8; 32]> {
@@ -414,7 +421,7 @@ impl<B: Body> Robot<B> {
         interrupt: bool,
         file: Vec<u8>,
     ) -> Result<(), Refusal> {
-        if self.unfinished_list > self.registry.revision() {
+        if self.unfinished.is_some() {
             return Err(Refusal::Failed(UNFINISHED.to_owned()));
         }
         let candidate = Package::verify(&file).map_err(failed)?;
@@ -428,9 +435,10 @@ impl<B: Body> Robot<B> {
         self.shelf.prepare(&file).map_err(failed)?;
         self.may_interrupt(interrupt)?;
         let body = &mut self.body;
-        self.shelf
-            .install(by, file, |package, action| body.perform(package, action))
-            .map_err(failed)
+        let installed = self
+            .shelf
+            .install(by, file, |package, action| body.perform(package, action));
+        self.settle(installed)
     }
 
     fn enforce(&mut self, list: &[u8]) -> Result<(), Refusal> {
@@ -438,19 +446,22 @@ impl<B: Body> Robot<B> {
             Err(mayoli_modules::Error::Version) => return Ok(()),
             next => next.map_err(failed)?,
         };
-        if next.revision() < self.unfinished_list {
+        if self.unfinished.as_ref().is_some_and(|unfinished| {
+            next.revision() != unfinished.revision() && unfinished.apply(list).is_err()
+        }) {
             return Err(Refusal::Failed(UNFINISHED.to_owned()));
         }
-        self.unfinished_list = next.revision();
         let stored = self.body.store_notices(list);
         let body = &mut self.body;
-        self.shelf
+        let enforced = self
+            .shelf
             .enforce(&next, |package, action| body.perform(package, action))
-            .map_err(failed)?;
-        if !stored {
-            return Err(failed(mayoli_modules::Error::Space));
+            .and(stored.then_some(()).ok_or(mayoli_modules::Error::Space));
+        if let Err(refusal) = self.settle(enforced) {
+            self.unfinished = Some(next);
+            return Err(refusal);
         }
-        self.registry = next;
+        (self.registry, self.unfinished) = (next, None);
         Ok(())
     }
 

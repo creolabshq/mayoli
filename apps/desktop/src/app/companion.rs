@@ -250,6 +250,9 @@ impl Mayoli {
     }
 
     pub(super) fn cancel(&mut self, planned: Planned) {
+        if !self.awaits(&planned) {
+            return;
+        }
         self.cancelled.push(planned.clone());
         let saved = planned.clone();
         self.record(

@@ -572,6 +572,35 @@ fn an_unfinished_recall_list_holds_back_older_lists_and_new_games() {
 }
 
 #[test]
+fn a_recall_that_cannot_stop_its_game_is_never_lifted_and_retries_alone() {
+    let old = Home::new(recalls(1, None));
+    let house = House::new(old.library.registry(Target::K151).clone());
+    let store = Credentials::memory();
+    let mut screen = Screen::among(house.around(old), &store, adult, TALL);
+    house.adopt(&mut screen);
+    let owner = saved(&store).secret();
+    let send = |revision, recalled| {
+        let list = recalls(revision, recalled).list;
+        house.ask(&owner, Request::Notices, list).0.is_ok()
+    };
+    house.play();
+    screen.says("robot-listening", "Mayoli écoute");
+    house.robot().body.mic_broken = true;
+    assert!(!send(3, Some(GAME)));
+    assert!(!send(4, None));
+    assert_eq!(house.robot().body.notices, recalls(3, Some(GAME)).list);
+    house.robot().body.mic_broken = false;
+    house.robot().tick(1);
+    assert_eq!(
+        house.robot().shelf().current().snapshot().mic,
+        MicState::Off
+    );
+    assert!(send(3, Some(GAME)));
+    assert!(!send(4, None));
+    assert!(send(4, Some(GAME)));
+}
+
+#[test]
 fn a_game_with_an_endless_title_leaves_the_robot_manageable() {
     let house = House::default();
     let owner = house.owner();

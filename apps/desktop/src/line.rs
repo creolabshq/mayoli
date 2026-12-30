@@ -164,10 +164,13 @@ impl Connection {
     }
 
     fn rehearse(&self, link: VoiceLink, package: &Package<'_>) -> Result<(), Trouble> {
-        self.stream
-            .set_read_timeout(Some(DECISION_LIMIT))
-            .map_err(|_| Trouble::Unreachable)?;
+        let wait = |limit| {
+            let set = self.stream.set_read_timeout(Some(limit));
+            set.map_err(|_| Trouble::Unreachable)
+        };
+        wait(DECISION_LIMIT)?;
         self.next()?;
+        wait(PRESENCE_LIMIT)?;
         let capabilities = TargetCapabilities::desktop();
         let (action, recording) =
             Recording::rehearsal(package, link, capabilities).map_err(Trouble::Host)?;
