@@ -1,11 +1,9 @@
-use mayoli_core::{
-    Action, DrawStrategy, Event, MicState, ReplyId, SpokenPrompt, StepOutput, TargetCapabilities,
-};
+use mayoli_core::{Action, Event, MicState, ReplyId, SpokenPrompt, StepOutput};
 use mayoli_modules::{Answer, Error, Game, Limits, Package, Slot};
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::Path};
 
-use super::{Result, settle};
+use super::{ADULT, Result, connected_slot, settle, voice::LAN};
 
 fn binaries() -> std::io::Result<[[u8; 32]; 2]> {
     let runner = env::current_exe()?;
@@ -21,16 +19,14 @@ fn same_binaries_and_sounds_new_rules() -> Result {
     let before = binaries()?;
     let a = fs::read("tests/echo/a.mayoli")?;
     let b = fs::read("tests/echo/b.mayoli")?;
-    let mut slot = Slot::new(
+    let mut slot = connected_slot(
         "echo",
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
         Limits {
-            file: 256_000,
-            storage: 512_000,
+            file: 400_000,
+            storage: 800_000,
         },
     )?;
-    slot.install(&a, |_, _| Ok(()))?;
+    slot.install(ADULT, &a, |_, _| Ok(()))?;
     let old = slot.active().ok_or(Error::Launch)?;
     let new = Package::verify(&b)?;
     assert_ne!(old.manifest().rules, new.manifest().rules);
@@ -42,30 +38,30 @@ fn same_binaries_and_sounds_new_rules() -> Result {
     let animals = ["chat", "chien"];
     for first in animals {
         for second in animals {
-            assert_eq!(wake(&mut slot)?, Some(16));
-            assert_eq!(say(&mut slot, first)?, Some(17));
+            assert_eq!(wake(&mut slot)?, Some(30));
+            assert_eq!(say(&mut slot, first)?, Some(31));
             assert_eq!(say(&mut slot, second)?, None);
             assert_eq!(slot.snapshot().mic, MicState::Off);
         }
     }
     assert_eq!(slot.snapshot().games_completed, 4);
-    slot.install(&b, |_, _| Ok(()))?;
+    slot.install(ADULT, &b, |_, _| Ok(()))?;
     for (index, first) in animals.into_iter().enumerate() {
         let other = animals[1 - index];
         for second in animals {
             for third in animals {
-                assert_eq!(wake(&mut slot)?, Some(18));
+                assert_eq!(wake(&mut slot)?, Some(32));
                 assert_eq!(
                     say(&mut slot, first)?,
-                    Some(if index == 0 { 17 } else { 16 })
+                    Some(if index == 0 { 31 } else { 30 })
                 );
-                assert_eq!(say(&mut slot, second)?, Some(19));
+                assert_eq!(say(&mut slot, second)?, Some(33));
                 let result = say(&mut slot, third)?;
                 if second == other && third == first {
                     assert_eq!(result, None);
                 } else {
-                    assert_eq!(result, Some(20));
-                    assert_eq!(say(&mut slot, other)?, Some(19));
+                    assert_eq!(result, Some(34));
+                    assert_eq!(say(&mut slot, other)?, Some(33));
                     assert_eq!(say(&mut slot, first)?, None);
                 }
                 assert_eq!(slot.snapshot().mic, MicState::Off);
@@ -112,6 +108,7 @@ fn say(slot: &mut Slot<'_>, word: &str) -> std::result::Result<Option<u16>, Erro
         })
         .ok_or(Error::Launch)?;
     assert_eq!(request.context.dialogue_turn, slot.snapshot().dialogue_turn);
+    assert_eq!(request.destination, LAN);
     settle(slot, captured)?;
     let Game::Dialogue { words, .. } = &slot.active().ok_or(Error::Launch)?.manifest().game else {
         return Err(Error::Manifest);
@@ -122,7 +119,7 @@ fn say(slot: &mut Slot<'_>, word: &str) -> std::result::Result<Option<u16>, Erro
         .position(|w| w == word)
         .ok_or(Error::Manifest)?;
     let output = slot
-        .answer(listen_id, request.attempt, Answer::Word(choice as u8))
+        .answer(LAN, listen_id, request.attempt, Answer::Word(choice as u8))
         .ok_or(Error::Launch)?;
     play(slot, output)
 }

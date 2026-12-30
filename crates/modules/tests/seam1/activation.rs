@@ -1,33 +1,11 @@
-use super::{Result, manifest, settle};
+use super::{ADULT, Result, dispatch, listen, manifest, settle, signed, slot, voice::LAN};
 use ed25519_dalek::{Signer, SigningKey};
 use mayoli_core::{
-    Action, Capability, DrawStrategy, Event, ListeningIndicator, MicState, RequestAttempt,
-    StepNotice, TargetCapabilities,
+    Action, Capability, CriticalIncident, DrawStrategy, Event, HOST_NOT_READY, ListeningIndicator,
+    MicState, RequestAttempt, SpokenPrompt, StepNotice, TargetCapabilities,
 };
 use mayoli_modules::{Answer, Error, Limits, Slot, pack};
 use serde_json::json;
-
-fn slot<'a>() -> std::result::Result<Slot<'a>, Error> {
-    Slot::new(
-        "echo",
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
-        Limits {
-            file: 8192,
-            storage: 8192,
-        },
-    )
-}
-
-fn signed(version: u32, key: u8, samples: usize) -> std::result::Result<Vec<u8>, Error> {
-    let mut input = manifest();
-    input["version"] = json!(version);
-    pack(
-        &SigningKey::from_bytes(&[key; 32]),
-        &input.to_string(),
-        |_| Ok(vec![20; samples]),
-    )
-}
 
 #[test]
 fn incompatible_or_incomplete_transfer_keeps_the_active_game() -> Result {
@@ -46,7 +24,7 @@ fn incompatible_or_incomplete_transfer_keeps_the_active_game() -> Result {
     payload[index + field.len() - 1] = b'2';
     signature.copy_from_slice(&SigningKey::from_bytes(&[1; 32]).sign(payload).to_bytes());
     let mut slot = slot()?;
-    slot.install(&a, |_, _| Ok(()))?;
+    slot.install(ADULT, &a, |_, _| Ok(()))?;
     let listening = listen(&mut slot)?;
     for (bytes, error) in [
         (&b[..b.len() - 1], Error::Signature),
@@ -56,12 +34,15 @@ fn incompatible_or_incomplete_transfer_keeps_the_active_game() -> Result {
         (&incompatible[..], Error::Contract),
         (&a[..], Error::Version),
     ] {
-        assert_eq!(slot.install(bytes, |_, _| Err(Error::Launch)), Err(error));
+        assert_eq!(
+            slot.install(ADULT, bytes, |_, _| Err(Error::Launch)),
+            Err(error)
+        );
         assert_eq!(slot.active().ok_or(Error::Launch)?.bytes(), a);
         assert_eq!(slot.snapshot().active_listen_id, Some(listening));
     }
     let step = slot
-        .answer(listening, RequestAttempt::Initial, Answer::Word(0))
+        .answer(LAN, listening, RequestAttempt::Initial, Answer::Word(0))
         .ok_or(Error::Launch)?;
     settle(&mut slot, step)?;
     assert_eq!(slot.snapshot().games_completed, 1);
@@ -73,10 +54,10 @@ fn failed_shutdown_must_finish_before_switching() -> Result {
     let a = signed(1, 1, 800)?;
     let b = signed(2, 1, 800)?;
     let mut slot = slot()?;
-    slot.install(&a, |_, _| Ok(()))?;
+    slot.install(ADULT, &a, |_, _| Ok(()))?;
     let id = listen(&mut slot)?;
     assert_eq!(
-        slot.install(&b, |_, action| {
+        slot.install(ADULT, &b, |_, action| {
             assert!(!matches!(action, Action::SetIndicator { .. }));
             if matches!(action, Action::CloseMic { .. }) {
                 Err(Error::Shutdown)
@@ -90,11 +71,11 @@ fn failed_shutdown_must_finish_before_switching() -> Result {
     assert_eq!(slot.snapshot().mic, MicState::Open);
     assert_eq!(slot.snapshot().indicator, ListeningIndicator::Attentive);
     assert!(
-        slot.answer(id, RequestAttempt::Initial, Answer::Stop)
+        slot.answer(LAN, id, RequestAttempt::Initial, Answer::Stop)
             .is_none()
     );
     let mut closed = false;
-    slot.install(&b, |_, action| {
+    slot.install(ADULT, &b, |_, action| {
         if let Action::CloseMic { listen_id } = action {
             closed = listen_id == Some(id);
         }
@@ -110,7 +91,7 @@ fn failed_shutdown_must_finish_before_switching() -> Result {
 #[test]
 fn removal_drains_a_close_already_requested_by_capture() -> Result {
     let mut slot = slot()?;
-    slot.install(signed(1, 1, 800)?, |_, _| Ok(()))?;
+    slot.install(ADULT, signed(1, 1, 800)?, |_, _| Ok(()))?;
     let id = listen(&mut slot)?;
     let capture = slot
         .handle(Event::SpeechCaptured { listen_id: id })
@@ -122,26 +103,35 @@ fn removal_drains_a_close_already_requested_by_capture() -> Result {
     assert_eq!(capture.actions.get(0), Some(&close));
     assert_eq!(slot.snapshot().mic, MicState::Open);
     assert!(
-        slot.answer(id, RequestAttempt::Initial, Answer::Stop)
+        slot.answer(LAN, id, RequestAttempt::Initial, Answer::Stop)
             .is_none()
     );
+    let mut actions = Vec::new();
     assert_eq!(
-        slot.remove(|_, action| {
-            assert_eq!(action, close);
-            Err(Error::Shutdown)
+        slot.remove(ADULT, |_, action| {
+            actions.push(action);
+            if action == close {
+                Err(Error::Shutdown)
+            } else {
+                Ok(())
+            }
         }),
         Err(Error::Shutdown)
     );
-    assert!(slot.active().is_some());
-    let mut actions = Vec::new();
-    slot.remove(|_, action| {
-        actions.push(action);
-        Ok(())
-    })?;
     assert_eq!(actions.first(), Some(&close));
+    assert!(actions.contains(&Action::StopSending));
     assert!(actions.contains(&Action::ClearExchange {
         listen_id: Some(id)
     }));
+    assert!(slot.active().is_some());
+    actions.clear();
+    slot.remove(ADULT, |_, action| {
+        actions.push(action);
+        Ok(())
+    })?;
+    assert!(
+        matches!(actions.as_slice(), [first, Action::SetIndicator {indicator: ListeningIndicator::MicOff, ..}] if first == &close)
+    );
     assert_eq!(slot.snapshot().mic, MicState::Off);
     assert!(slot.active().is_none());
     Ok(())
@@ -152,9 +142,9 @@ fn failed_launch_cleanup_blocks_use_until_the_candidate_stops() -> Result {
     for first_install in [true, false] {
         let mut slot = slot()?;
         if !first_install {
-            slot.install(signed(1, 1, 800)?, |_, _| Ok(()))?;
+            slot.install(ADULT, signed(1, 1, 800)?, |_, _| Ok(()))?;
         }
-        let result = slot.install(signed(2, 1, 800)?, |_, action| match action {
+        let result = slot.install(ADULT, signed(2, 1, 800)?, |_, action| match action {
             Action::SetIndicator { .. } if first_install => Err(Error::Launch),
             Action::Speak { .. } => Err(Error::Launch),
             Action::StopSpeech => Err(Error::Shutdown),
@@ -171,7 +161,24 @@ fn failed_launch_cleanup_blocks_use_until_the_candidate_stops() -> Result {
             Ok(())
         })?;
         assert!(stopped);
-        if !first_install {
+        if first_install {
+            assert_eq!(
+                slot.snapshot().incident,
+                Some(CriticalIncident::ListeningIndicator)
+            );
+            assert!(!slot.access().allows(LAN));
+            assert_eq!(
+                slot.install(ADULT, signed(2, 1, 800)?, |_, _| Ok(())),
+                Err(Error::Launch)
+            );
+            dispatch(&mut slot, Event::ProtectionRestored)?;
+            slot.install(ADULT, signed(2, 1, 800)?, |_, _| Ok(()))?;
+            assert_eq!(
+                dispatch(&mut slot, Event::WakeGesture)?,
+                [SpokenPrompt::Reply(HOST_NOT_READY)]
+            );
+            assert_eq!(slot.snapshot().mic, MicState::Off);
+        } else {
             listen(&mut slot)?;
         }
     }
@@ -225,12 +232,15 @@ fn target_checks_game_identity_and_declared_servo_requirement() -> Result {
     let mut slot = slot()?;
     let required = pack(&key, &input.to_string(), |_| Ok(vec![12; 800]))?;
     assert_eq!(
-        slot.install(required, |_, _| Ok(())),
+        slot.install(ADULT, required, |_, _| Ok(())),
         Err(Error::Missing(Capability::HeadMotion))
     );
     input["id"] = json!("another-game");
     let other = pack(&key, &input.to_string(), |_| Ok(vec![12; 800]))?;
-    assert_eq!(slot.install(other, |_, _| Ok(())), Err(Error::Identity));
+    assert_eq!(
+        slot.install(ADULT, other, |_, _| Ok(())),
+        Err(Error::Identity)
+    );
     assert!(slot.active().is_none());
     Ok(())
 }
@@ -240,10 +250,10 @@ fn first_playback_failure_rolls_back_and_stale_events_cannot_reopen_the_mic() ->
     let a = signed(1, 1, 800)?;
     let b = signed(2, 1, 800)?;
     let mut slot = slot()?;
-    slot.install(&a, |_, _| Ok(()))?;
+    slot.install(ADULT, &a, |_, _| Ok(()))?;
     let completed = listen(&mut slot)?;
     let finish = slot
-        .answer(completed, RequestAttempt::Initial, Answer::Word(0))
+        .answer(LAN, completed, RequestAttempt::Initial, Answer::Word(0))
         .ok_or(Error::Launch)?;
     settle(&mut slot, finish)?;
     let resting = slot.snapshot();
@@ -252,7 +262,7 @@ fn first_playback_failure_rolls_back_and_stale_events_cannot_reopen_the_mic() ->
     let mut closed = false;
     let mut cleared = false;
     let mut failed_speech = None;
-    let result = slot.install(&b, |package, action| {
+    let result = slot.install(ADULT, &b, |package, action| {
         match action {
             Action::CloseMic { listen_id } => closed = listen_id == Some(first),
             Action::ClearExchange { listen_id } => cleared = listen_id == Some(first),
@@ -270,14 +280,19 @@ fn first_playback_failure_rolls_back_and_stale_events_cannot_reopen_the_mic() ->
     assert_eq!(slot.active().ok_or(Error::Launch)?.bytes(), a);
     assert_eq!(slot.snapshot(), resting);
     let wake = slot.handle(Event::WakeGesture).ok_or(Error::Launch)?;
-    let Some(&Action::Speak { action_id, .. }) = wake.actions.get(0) else {
-        return Err(Error::Launch.into());
-    };
+    let action_id = wake
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Speak { action_id, .. } => Some(*action_id),
+            _ => None,
+        })
+        .ok_or(Error::Launch)?;
     assert!(action_id > failed_speech.ok_or(Error::Launch)?);
     settle(&mut slot, wake)?;
     let second = slot.snapshot().active_listen_id.ok_or(Error::Launch)?;
     assert_ne!(first, second);
-    slot.install(&b, |_, _| Ok(()))?;
+    slot.install(ADULT, &b, |_, _| Ok(()))?;
     assert_eq!(slot.snapshot().games_completed, 0);
     let third = listen(&mut slot)?;
     let stale = slot
@@ -286,7 +301,7 @@ fn first_playback_failure_rolls_back_and_stale_events_cannot_reopen_the_mic() ->
     assert_eq!(stale.notice, Some(StepNotice::IgnoredStaleListenId(second)));
     assert_eq!(slot.snapshot().active_listen_id, Some(third));
     let mut stopped = false;
-    slot.remove(|_, action| {
+    slot.remove(ADULT, |_, action| {
         stopped |= matches!(action, Action::CloseMic { listen_id: Some(id) } if id == third);
         Ok(())
     })?;
@@ -294,13 +309,8 @@ fn first_playback_failure_rolls_back_and_stale_events_cannot_reopen_the_mic() ->
     assert_eq!(slot.snapshot().mic, MicState::Off);
     assert!(slot.handle(Event::WakeGesture).is_none());
     assert_eq!(
-        slot.install(signed(3, 2, 800)?, |_, _| Ok(())),
+        slot.install(ADULT, signed(3, 2, 800)?, |_, _| Ok(())),
         Err(Error::Author)
     );
     Ok(())
-}
-
-fn listen(slot: &mut Slot<'_>) -> std::result::Result<mayoli_core::ListenId, Error> {
-    super::dispatch(slot, Event::WakeGesture)?;
-    slot.snapshot().active_listen_id.ok_or(Error::Launch)
 }

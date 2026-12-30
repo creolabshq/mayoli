@@ -2,10 +2,11 @@ use alloc::{string::String, vec::Vec};
 use core::num::NonZeroU8;
 
 use mayoli_core::{
-    BABY_ANIMALS_CATALOG, Difficulty, Effect, EffectBatch, HOST_NOT_READY, HeadMotion, HintPolicy,
-    HostProposal, PAUSED_PROMPT, QuizConfig, ReplyId, SpokenPrompt, TRY_AGAIN_AFTER_FAILURE,
-    Verdict, WAKE_INVITATION, ask_question, confirm_correct, give_hint,
-    questions_for_difficulty_count, reveal_after_errors, reveal_skipped,
+    BABY_ANIMALS_CATALOG, Difficulty, Effect, EffectBatch, HOST_DISCONNECTED, HOST_NOT_READY,
+    HeadMotion, HintPolicy, HostProposal, PAUSED_PROMPT, QuizConfig, RESUME_ACK, RESUME_GESTURE,
+    ReplyId, SpokenPrompt, TRY_AGAIN_AFTER_FAILURE, Verdict, WAKE_INVITATION, ask_question,
+    confirm_correct, give_hint, questions_for_difficulty_count, reveal_after_errors,
+    reveal_skipped,
 };
 use serde::{Deserialize, Deserializer, de};
 
@@ -95,6 +96,20 @@ pub enum Gesture {
 pub const CHARACTER_WAKE: ReplyId = ReplyId(21);
 pub const CHARACTER_RETRY: ReplyId = ReplyId(24);
 pub const CHARACTER_PAUSE: ReplyId = ReplyId(25);
+pub const CHARACTER_DISCONNECTED: ReplyId = ReplyId(26);
+pub const CHARACTER_RESUME: ReplyId = ReplyId(27);
+pub const DIALOGUE_REPLIES: [ReplyId; 10] = [
+    WAKE_INVITATION,
+    TRY_AGAIN_AFTER_FAILURE,
+    RESUME_ACK,
+    HOST_NOT_READY,
+    HOST_DISCONNECTED,
+    RESUME_GESTURE,
+    CHARACTER_WAKE,
+    CHARACTER_RETRY,
+    CHARACTER_DISCONNECTED,
+    CHARACTER_RESUME,
+];
 pub const POINTS: u16 = 100;
 pub const TOTAL: u16 = 200;
 
@@ -108,9 +123,15 @@ fn max_questions() -> u16 {
 
 pub fn replies() -> impl Iterator<Item = ReplyId> {
     let maximum = max_questions();
-    (WAKE_INVITATION.raw()..=HOST_NOT_READY.raw())
+    (WAKE_INVITATION.raw()..=RESUME_GESTURE.raw())
         .map(ReplyId)
-        .chain([CHARACTER_WAKE, CHARACTER_RETRY, CHARACTER_PAUSE])
+        .chain([
+            CHARACTER_WAKE,
+            CHARACTER_RETRY,
+            CHARACTER_PAUSE,
+            CHARACTER_DISCONNECTED,
+            CHARACTER_RESUME,
+        ])
         .chain((POINTS..=POINTS + maximum).map(ReplyId))
         .chain((TOTAL + 1..=TOTAL + maximum).map(ReplyId))
         .chain(BABY_ANIMALS_CATALOG.iter().flat_map(|entry| {
@@ -134,11 +155,13 @@ impl Package<'_> {
     ) -> Result<impl Iterator<Item = &[u8]>, Error> {
         let quiz = matches!(self.manifest().game, Game::Quiz { .. });
         let (first, last) = match prompt {
-            SpokenPrompt::Reply(id) if quiz && gesture == Gesture::Character => (
+            SpokenPrompt::Reply(id) if gesture == Gesture::Character => (
                 match id {
                     WAKE_INVITATION => CHARACTER_WAKE,
                     TRY_AGAIN_AFTER_FAILURE => CHARACTER_RETRY,
-                    PAUSED_PROMPT => CHARACTER_PAUSE,
+                    PAUSED_PROMPT if quiz => CHARACTER_PAUSE,
+                    HOST_DISCONNECTED => CHARACTER_DISCONNECTED,
+                    RESUME_GESTURE => CHARACTER_RESUME,
                     other => other,
                 },
                 None,

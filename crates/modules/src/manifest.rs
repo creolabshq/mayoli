@@ -1,5 +1,5 @@
 use alloc::{string::String, vec::Vec};
-use mayoli_core::{QuizConfig, TRY_AGAIN_AFTER_FAILURE, WAKE_INVITATION};
+use mayoli_core::{QuizConfig, ReplyId};
 use serde::Deserialize;
 
 use crate::{Error, quiz};
@@ -130,8 +130,6 @@ impl Manifest {
                 return Err(Error::Reply(reply.id));
             }
         }
-        manifest.require_reply(WAKE_INVITATION.raw())?;
-        manifest.require_reply(TRY_AGAIN_AFTER_FAILURE.raw())?;
         match &manifest.game {
             Game::Quiz { animals, .. } => {
                 quiz::check_animals(animals)?;
@@ -140,6 +138,9 @@ impl Manifest {
                 }
             }
             Game::Dialogue { words, turns } => {
+                for id in quiz::DIALOGUE_REPLIES {
+                    manifest.require_reply(id.raw())?;
+                }
                 if !(1..=16).contains(&words.len()) || !(1..=64).contains(&turns.len()) {
                     return Err(Error::Resources);
                 }
@@ -149,6 +150,9 @@ impl Manifest {
                     }
                 }
                 for turn in turns {
+                    if quiz::DIALOGUE_REPLIES.contains(&ReplyId(turn.prompt)) {
+                        return Err(Error::Reply(turn.prompt));
+                    }
                     manifest.require_reply(turn.prompt)?;
                     if turn.next.len() != words.len()
                         || turn

@@ -1,14 +1,14 @@
 use ed25519_dalek::SigningKey;
 use mayoli_core::{
-    DrawStrategy, Effect, EffectBatch, Event, HeadMotion, HostProposal, QUESTION_CAT, QUESTION_DOG,
-    QUESTION_HORSE, QuizConfig, RequestAttempt, SpokenPrompt, TargetCapabilities, Verdict,
-    WAKE_INVITATION, confirm_correct, reply_text,
+    Effect, EffectBatch, Event, HeadMotion, HostProposal, QUESTION_CAT, QUESTION_DOG,
+    QUESTION_HORSE, QuizConfig, RequestAttempt, SpokenPrompt, Verdict, WAKE_INVITATION,
+    confirm_correct, reply_text,
 };
 use mayoli_modules::{Error, Game, Gesture, Limits, Package, Slot, pack};
 use serde_json::Value;
 use std::fs;
 
-use super::{Result, dispatch};
+use super::{ADULT, Result, connected_slot, dispatch, voice::LAN};
 
 #[test]
 fn quiz_accepts_any_catalog_order_but_requires_each_id_once() -> Result {
@@ -61,16 +61,14 @@ fn supplied_quiz_plays_on_a_target_without_servos() -> Result {
         .count(),
         2
     );
-    let mut slot = Slot::new(
+    let mut slot = connected_slot(
         "bebes-animaux",
-        TargetCapabilities::desktop(),
-        DrawStrategy::CatalogOrder,
         Limits {
             file: bytes.len(),
             storage: bytes.len(),
         },
     )?;
-    slot.install(&bytes, |_, _| Ok(()))?;
+    slot.install(ADULT, &bytes, |_, _| Ok(()))?;
     dispatch(&mut slot, Event::WakeGesture)?;
     propose(&mut slot, Verdict::AcceptPlay, &[Effect::StartGame])?;
     assert_eq!(slot.snapshot().current_question, Some(QUESTION_CAT));
@@ -108,6 +106,7 @@ fn propose(
     dispatch(
         slot,
         Event::HostProposal(HostProposal {
+            source: LAN,
             listen_id,
             attempt: RequestAttempt::Initial,
             verdict,

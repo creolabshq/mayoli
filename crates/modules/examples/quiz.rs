@@ -2,7 +2,8 @@ use std::{env, error::Error, fs::File, io::Write};
 
 use mayoli_core::{BABY_ANIMALS_CATALOG, QuizConfig, ReplyId, reply_text};
 use mayoli_modules::quiz::{
-    CHARACTER_PAUSE, CHARACTER_RETRY, CHARACTER_WAKE, POINTS, TOTAL, replies,
+    CHARACTER_DISCONNECTED, CHARACTER_PAUSE, CHARACTER_RESUME, CHARACTER_RETRY, CHARACTER_WAKE,
+    POINTS, TOTAL, replies,
 };
 use serde_json::json;
 
@@ -17,6 +18,12 @@ fn line(id: ReplyId) -> Result<String, Box<dyn Error>> {
         }
         CHARACTER_PAUSE => {
             "Pour reprendre, dis-le-moi, clique sur moi ou appuie sur Entrée.".into()
+        }
+        CHARACTER_DISCONNECTED => {
+            "Je ne peux plus t’entendre. Je garde ta partie. Pour arrêter, clique sur le bouton d’arrêt ou appuie sur Échap.".into()
+        }
+        CHARACTER_RESUME => {
+            "Je suis là. Clique sur moi ou appuie sur Entrée pour continuer.".into()
         }
         ReplyId(n) if n > TOTAL => format!("sur {} ! On rejoue ?", n - TOTAL),
         ReplyId(n) if n >= POINTS => {
@@ -46,13 +53,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let game = json!({
         "id": "bebes-animaux",
         "contract": 1,
-        "version": 1,
+        "version": 2,
         "author": "Mayoli",
         "title": "Les bébés animaux",
         "language": "fr",
         "minimum_age": 5,
         "reading_required": false,
-        "changes": "Première version. 22 animaux, trois niveaux, indices et partie de cinq questions par défaut.",
+        "changes": "Ajout des annonces de coupure et de reprise pour le robot et l’ordinateur.",
         "hardware": "StackChan K151 ou ordinateur avec micro, haut-parleur et repère d’écoute. Hôte vocal local sur téléphone ou ordinateur.",
         "report_url": "https://github.com/creolabshq/mayoli/issues",
         "capabilities": {

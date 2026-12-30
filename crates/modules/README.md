@@ -47,18 +47,39 @@ Pour une mise à jour, gardez l’identifiant et la clé et augmentez la version
 Les longueurs comptent les octets du contenu. Le fichier se termine après le dernier son. La version 1 accepte au plus 8 Mio par fichier, 32 Kio de JSON, 192 répliques et 15 secondes par son. La cible fixe ses propres limites dans `Limits`, selon la mémoire et le stockage réellement disponibles.
 
 - Le manifeste déclare `contract` (1), `id` (1 à 64 lettres minuscules ASCII ou chiffres, groupes séparés par un tiret), `version` (u32 positif), `title`, `author`, `changes`, `minimum_age`, `language`, `reading_required`, `hardware` et éventuellement `report_url` en HTTPS. La cible n’ouvre aucun lien.
-- `rules` contient les règles destinées à l’hôte. `capabilities` exige `voice_input`, `voice_output` et `listening_indicator` à `required`. Pour `head_motion`, choisissez `required` ou `voice` pour accepter la confirmation parlée. Chaque entrée de `replies` contient un `id` u16 positif unique et un `text`. Les répliques 1 (réveil) et 4 (nouvel essai) sont obligatoires.
+- `rules` contient les règles destinées à l’hôte. `capabilities` exige `voice_input`, `voice_output` et `listening_indicator` à `required`. Pour `head_motion`, choisissez `required` ou `voice` pour accepter la confirmation parlée. Chaque entrée de `replies` contient un `id` u16 positif unique et un `text`.
 - Dans `game.dialogue`, l’hôte identifie un des 1 à 16 `words`. Le cœur commence au tour 0. Chaque élément de `turns` donne la réplique `prompt` et une destination `next` par mot, dans le même ordre. Un indice désigne le prochain tour, `null` termine la partie. Le dialogue contient au plus 64 tours. Un doute fait répéter le tour courant. Aucune transcription ne revient à la cible.
 - Dans `game.quiz`, `animals` associe à chaque identifiant du cœur un nom, une réponse et des synonymes. Chaque identifiant doit figurer une seule fois, dans l’ordre de votre choix. `settings` fixe questions, difficulté, essais, indices et points après indice. Pour générer un manifeste neuf à partir du catalogue et des répliques du cœur, lancez `cargo run -p mayoli-modules --example quiz -- target/game.json`. Les extraits fournis ont été synthétisés localement avec eSpeak NG en français. Réutilisez les fichiers extraits pour les répliques inchangées.
+
+### Annonces obligatoires
+
+Les deux types de jeux fournissent les annonces suivantes. Dans un dialogue, réservez ces dix identifiants aux annonces du cœur. Choisissez d’autres identifiants pour les répliques `prompt`. Les fichiers A et B utilisent 30 à 34.
+
+| Annonce | Robot | Ordinateur |
+| --- | --- | --- |
+| Invitation à jouer | 1 | 21 |
+| Nouvel essai après un échec | 4 | 24 |
+| Reprise automatique | 6 | 6 |
+| Hôte indisponible au réveil | 15 | 15 |
+| Liaison interrompue | 16 | 26 |
+| Geste requis pour reprendre | 17 | 27 |
+
+Pour le quiz, le générateur inclut aussi les consignes de pause des deux appareils et toutes les réponses du catalogue. `Package::playback` choisit la variante selon `Gesture::Head` ou `Gesture::Character`.
 
 ## Activation sur la cible
 
 Le stockage fournit au `Slot` un fichier complet immuable ou un tampon dont il cède la propriété. Le slot vérifie le candidat avant de toucher à la partie. Sa limite de stockage inclut le fichier actif et le candidat. La première activation réussie lie la clé à l’identifiant pendant la vie du slot, même après retrait.
 
-Pendant le jeu, si `handle` ou `answer` renvoie `CloseMic`, l’adaptateur termine ou annule toute ouverture en cours pour cette écoute et ferme le micro. Il appelle ensuite `Slot::mic_closed(listen_id)` et exécute les actions renvoyées. Le slot attend cette confirmation avant de signaler la coupure ou de solliciter l’hôte. Une confirmation en retard ou en double reste sans effet.
+Dès le démarrage, transmettez à `Slot::handle` les événements du cœur, y compris `TimeAdvanced` avant chaque entrée et les événements d’accès. Sur ordinateur, signalez la visibilité réelle de la fenêtre avec `GameVisibility`. Le lancement exige une fenêtre visible et un écran déverrouillé. L’installation et le retrait exigent un appareil de configuration appairé et une nouvelle authentification (`Reauthenticated`).
 
-L’adaptateur exécute chaque action de `install`, `remove` et `stop` de façon synchrone. Il renvoie le résultat réel. Il doit pouvoir fermer deux fois la même écoute sans erreur. Si un arrêt échoue, rappelez `stop` pour reprendre à l’action en échec, y compris après un premier lancement sans jeu actif. Le slot suspend les événements et conserve le dernier état connu jusqu’à la fin de l’arrêt.
+L’hôte vocal a besoin d’un accord pour le trajet choisi. Signalez sa présence par `HostReady` et toute coupure par `LinkLost`. Transmettez la source authentifiée, l’identifiant d’écoute et la tentative avec chaque proposition ou réponse à `Slot::answer`. Le cœur gère le délai de reprise et le geste requis après une interruption.
 
-L’indicateur micro coupé et la première réplique doivent réussir avant la bascule. L’ancien fichier et son historique de parties restent disponibles en cas d’échec. L’adaptateur gère la persistance sur le support physique.
+Quand `handle` ou `answer` renvoie `CloseMic`, terminez ou annulez toute ouverture en cours pour cette écoute et fermez le micro. Une fois le micro fermé, appelez `Slot::mic_closed(listen_id)` et exécutez les actions renvoyées. Le slot attend cette confirmation avant d’afficher le repère « micro coupé » ou de solliciter l’hôte. Une confirmation en retard ou en double reste sans effet.
+
+Pendant la fermeture, continuez à transmettre les changements de droits, de liaison et de visibilité. Exécutez immédiatement `StopSending`, `ClearExchange` et `AlertAdult`, même si la fermeture échoue. Après un incident critique, vérifiez les corrections localement avant de signaler `ProtectionRestored`. Un nouvel accord est requis pour la voix.
+
+Exécutez chaque action de `install`, `remove` et `stop` de façon synchrone et renvoyez son résultat réel. Fermer deux fois la même écoute doit être sans effet indésirable. Si un arrêt échoue, rappelez `stop` pour terminer les actions en attente, y compris après un premier lancement sans jeu actif.
+
+Le repère « micro coupé » et la première réplique doivent réussir avant la bascule. Un échec de lecture conserve l’ancien fichier et son historique. Un défaut du repère déclenche un incident critique. L’adaptateur gère la persistance sur le support physique.
 
 La preuve `cargo test -p mayoli-modules --test seam1 same_binaries -- --nocapture` charge les deux fichiers externes dans le même moteur avec un hôte simulé. Elle compare les sons et les empreintes des deux exécutables, puis contrôle les huit suites de trois mots de B.

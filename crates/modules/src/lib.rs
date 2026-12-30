@@ -28,6 +28,7 @@ pub enum Error {
     Reply(u16),
     Resources,
     Space,
+    AccessDenied,
     Shutdown,
     Launch,
 }
