@@ -2,23 +2,26 @@
 
 mod budget;
 pub mod display;
+mod host;
 mod servo;
 
 pub use budget::{Budget, Heap, Sample, Trial};
 pub use servo::Calibration;
 
 use mayoli_core::{
-    Action, ActionFailure, ActionId, Command, Core, CoreSnapshot, DrawStrategy, Effect,
-    EffectBatch, Event, HeadMotion, HostProposal, HostTurnRequest, ListenId, ListenMode,
-    ListeningIndicator, PAUSED_PROMPT, PhaseKind, QuizConfig, SpokenPrompt, TargetCapabilities,
-    Verdict,
+    Access, AccessEvent, Action, ActionFailure, ActionId, Command, Core, CoreSnapshot,
+    CriticalIncident, DrawStrategy, Event, FixedList, HeadMotion, ListenId, ListenMode,
+    ListeningIndicator, MAX_STEP_ACTIONS, QuizConfig, SpokenPrompt, StepNotice, TargetCapabilities,
 };
+
+type Actions = FixedList<Action, MAX_STEP_ACTIONS>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     Withdrawn,
     HeadContact,
     Action(ActionFailure),
+    Incident(CriticalIncident),
     Driver(i32),
     Hardware,
     Protocol,
@@ -29,10 +32,12 @@ pub trait Board {
     fn show(&mut self, indicator: ListeningIndicator) -> Result<(), Fault>;
     fn play(&mut self, prompt: SpokenPrompt) -> Result<(), Fault>;
     fn playback_finished(&mut self) -> Result<bool, Fault>;
+    fn prepare_mic(&mut self) -> Result<(), Fault>;
     fn open_mic(&mut self) -> Result<(), Fault>;
     fn sample(&mut self) -> Result<(), Fault>;
     fn stop_audio(&mut self) -> Result<(), Fault>;
     fn revoke(&mut self) -> Result<(), Fault>;
+    fn alert_adult(&mut self, incident: CriticalIncident);
     fn start_motion(&mut self, motion: HeadMotion) -> Result<(), Fault>;
     fn motion_finished(&mut self) -> Result<bool, Fault>;
     fn disarm(&mut self) -> Result<(), Fault>;
@@ -71,14 +76,14 @@ enum Audio {
     Playing(ActionId),
     Capturing {
         listen_id: ListenId,
-        deadline: u64,
-        pause: bool,
+        capture_until: Option<u64>,
     },
 }
 
 pub struct Bench {
     core: Core,
     audio: Audio,
+    pending_command: Option<(ListenId, Command)>,
     motion: Option<ActionId>,
     touch: Touch,
     outcome: Option<Result<(), Fault>>,
@@ -98,14 +103,17 @@ impl Bench {
             )
             .map_err(|_| Fault::Protocol)?,
             audio: Audio::Idle,
+            pending_command: None,
             motion: None,
             touch: Touch::Up,
             outcome: None,
         };
-        if let Err(fault) = bench.dispatch(board, Event::Ready) {
-            bench.stop(board, fault)?;
-        }
+        bench.input(board, Event::Ready)?;
         Ok(bench)
+    }
+
+    pub fn access(&self) -> &Access {
+        self.core.access()
     }
 
     pub fn snapshot(&self) -> CoreSnapshot {
@@ -132,42 +140,51 @@ impl Bench {
         } else {
             match self.touch.update(board.now_ms(), head) {
                 Some(Event::StopGesture) => Err(Fault::HeadContact),
-                Some(event) => self.dispatch(board, event),
+                Some(event) => self.dispatch(board, Some(event)),
                 None => self.poll(board),
             }
         };
-        if let Err(fault) = result {
-            let outcome = self.stop(board, fault);
-            self.outcome = Some(outcome);
-            return outcome;
-        }
-        Ok(())
+        self.finish_step(board, result)
     }
 
-    fn stop(&mut self, board: &mut impl Board, cause: Fault) -> Result<(), Fault> {
+    fn input(&mut self, board: &mut impl Board, event: Event) -> Result<(), Fault> {
+        if let Some(result) = self.outcome {
+            return result;
+        }
+        let result = self.dispatch(board, Some(event));
+        self.finish_step(board, result)
+    }
+
+    fn finish_step(
+        &mut self,
+        board: &mut impl Board,
+        result: Result<(), Fault>,
+    ) -> Result<(), Fault> {
+        let Err(cause) = result else { return Ok(()) };
         let disarmed = board.disarm();
-        let outcome = if cause == Fault::HeadContact {
+        let stop = if self.snapshot().incident.is_some() {
+            Ok(())
+        } else if cause == Fault::HeadContact {
+            self.dispatch(board, Some(Event::StopGesture))
+        } else {
+            self.dispatch(board, Some(Event::Access(AccessEvent::RevokeVoiceLocally)))
+        };
+        let revoked = if cause == Fault::HeadContact && self.snapshot().incident.is_none() {
             Ok(())
         } else {
             board.revoke().and(Err(cause))
         };
-        if let Some(action_id) = self.motion.take() {
-            let _cancelled = self.core.handle(Event::ActionFailed {
-                action_id,
-                reason: ActionFailure::HeadActuator,
-            });
-        }
-        let stop = self.dispatch(board, Event::StopGesture);
-        disarmed?;
-        stop?;
+        let outcome = disarmed.and(stop).and(revoked);
+        self.outcome = Some(outcome);
         outcome
     }
 
     fn poll(&mut self, board: &mut impl Board) -> Result<(), Fault> {
+        self.dispatch(board, None)?;
         if let Some(action_id) = self.motion {
             if board.motion_finished()? {
                 self.motion = None;
-                self.dispatch(board, Event::ActionCompleted { action_id })?;
+                self.dispatch(board, Some(Event::ActionCompleted { action_id }))?;
             }
         }
         let event = match self.audio {
@@ -179,39 +196,83 @@ impl Bench {
                     self.audio = Audio::Idle;
                     Event::ActionCompleted { action_id }
                 }
-                Err(_) => {
-                    self.audio = Audio::Idle;
-                    Event::ActionFailed {
-                        action_id,
-                        reason: ActionFailure::SpeechPlayback,
-                    }
-                }
+                Err(_) => return Err(Fault::Action(ActionFailure::SpeechPlayback)),
             },
             Audio::Capturing {
                 listen_id,
-                deadline,
-                pause,
+                capture_until,
             } => {
-                if board.now_ms() < deadline {
-                    return board.sample();
+                if capture_until.is_none_or(|end| board.now_ms() < end) {
+                    board.sample()?;
+                    return self.dispatch(board, None);
                 }
-                if pause {
-                    Event::PauseListenElapsed { listen_id }
-                } else {
-                    Event::SpeechCaptured { listen_id }
-                }
+                Event::SpeechCaptured { listen_id }
             }
         };
-        self.dispatch(board, event)
+        self.dispatch(board, Some(event))
     }
 
-    fn dispatch(&mut self, board: &mut impl Board, event: Event) -> Result<(), Fault> {
-        let mut actions = self.core.handle(event).actions;
-        let transition_at = board.now_ms();
-        let mut failure = match event {
-            Event::ActionFailed { reason, .. } => Some(Fault::Action(reason)),
-            _ => None,
+    fn enqueue(
+        &mut self,
+        board: &impl Board,
+        event: Option<Event>,
+        actions: &mut Actions,
+    ) -> Result<(), Fault> {
+        let clock = Event::TimeAdvanced {
+            now_ms: board.now_ms(),
         };
+        for input in [Some(clock), event].into_iter().flatten() {
+            let mut output = self.core.handle(input);
+            match (output.notice, input) {
+                (Some(StepNotice::AccessDenied), Event::CriticalIncident(_)) => continue,
+                (
+                    Some(StepNotice::IgnoredStaleActionId(_)),
+                    Event::ActionFailed {
+                        reason: ActionFailure::IndicatorDisplay,
+                        ..
+                    },
+                ) => {
+                    output = self.core.handle(Event::CriticalIncident(
+                        CriticalIncident::ListeningIndicator,
+                    ));
+                }
+                (
+                    Some(
+                        StepNotice::AccessDenied
+                        | StepNotice::ControllerLimitReached
+                        | StepNotice::BatchRejected { .. },
+                    ),
+                    _,
+                ) => return Err(Fault::Protocol),
+                _ => {}
+            }
+            for &next in &output.actions {
+                actions.push(next).map_err(|_| Fault::Protocol)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn disarm(&mut self, board: &mut impl Board, actions: &mut Actions) -> Result<(), Fault> {
+        let result = board.disarm();
+        if let Some(action_id) = self.motion.take() {
+            self.enqueue(
+                board,
+                Some(Event::ActionFailed {
+                    action_id,
+                    reason: ActionFailure::HeadActuator,
+                }),
+                actions,
+            )?;
+        }
+        result
+    }
+
+    fn dispatch(&mut self, board: &mut impl Board, event: Option<Event>) -> Result<(), Fault> {
+        let mut actions = Actions::new();
+        self.enqueue(board, event, &mut actions)?;
+        let mut alerted = None;
+        let mut failure = None;
         while let Some(action) = actions.pop_front() {
             let feedback = match action {
                 Action::SetIndicator {
@@ -239,22 +300,35 @@ impl Bench {
                     action_id,
                     listen_id,
                     mode,
+                    destination,
                 } => {
-                    let pause = mode == ListenMode::PauseCommandsOnly;
                     let result = match failure {
-                        None => board.open_mic(),
                         Some(fault) => Err(fault),
+                        None if !self.can_send_to(destination) => Err(Fault::Protocol),
+                        None => board.prepare_mic(),
+                    };
+                    let result = if result.is_ok() {
+                        self.enqueue(board, None, &mut actions)?;
+                        if self.snapshot().active_listen_id != Some(listen_id) {
+                            self.enqueue(
+                                board,
+                                Some(Event::ActionFailed {
+                                    action_id,
+                                    reason: ActionFailure::MicrophoneCapture,
+                                }),
+                                &mut actions,
+                            )?;
+                            continue;
+                        }
+                        board.open_mic()
+                    } else {
+                        result
                     };
                     if result.is_ok() {
-                        let deadline = if pause {
-                            transition_at.saturating_add(29_900)
-                        } else {
-                            board.now_ms().saturating_add(3_000)
-                        };
                         self.audio = Audio::Capturing {
                             listen_id,
-                            pause,
-                            deadline,
+                            capture_until: (mode != ListenMode::PauseCommandsOnly)
+                                .then(|| board.now_ms().saturating_add(3_000)),
                         };
                     } else if let Err(fault) = board.stop_audio() {
                         failure.get_or_insert(fault);
@@ -264,20 +338,51 @@ impl Bench {
                     feedback(action_id, result, ActionFailure::MicrophoneCapture)
                 }
                 Action::CloseMic { .. } | Action::StopSpeech => {
-                    if let Err(fault) = board.stop_audio() {
+                    let stopped = if self.motion.is_some() {
+                        self.disarm(board, &mut actions)
+                    } else {
+                        board.stop_audio()
+                    };
+                    if let Err(fault) = stopped {
                         failure.get_or_insert(fault);
                     }
                     let previous = std::mem::replace(&mut self.audio, Audio::Idle);
                     if let Audio::Playing(action_id) = previous {
-                        let _cancelled = self.core.handle(Event::ActionFailed {
-                            action_id,
-                            reason: ActionFailure::SpeechPlayback,
-                        });
+                        self.enqueue(
+                            board,
+                            Some(Event::ActionFailed {
+                                action_id,
+                                reason: ActionFailure::SpeechPlayback,
+                            }),
+                            &mut actions,
+                        )?;
                     }
                     continue;
                 }
-                Action::RequestHostTurn(_) if failure.is_some() => continue,
-                Action::RequestHostTurn(request) => synthetic_turn(request)?,
+                Action::RequestHostTurn(_) | Action::RequestPauseCommand { .. }
+                    if failure.is_some() =>
+                {
+                    continue;
+                }
+                Action::RequestHostTurn(request) => self.synthetic_turn(request)?,
+                Action::RequestPauseCommand {
+                    destination,
+                    listen_id,
+                    attempt,
+                } => {
+                    if self.snapshot().active_listen_id != Some(listen_id) {
+                        continue;
+                    }
+                    self.synthetic_pause(destination, listen_id, attempt)?
+                }
+                Action::AlertAdult(incident) => {
+                    if alerted != Some(incident) {
+                        board.alert_adult(incident);
+                        alerted = Some(incident);
+                    }
+                    failure.get_or_insert(Fault::Incident(incident));
+                    continue;
+                }
                 Action::HeadMotion { action_id, motion } => {
                     let result = match failure {
                         None => board.start_motion(motion),
@@ -292,15 +397,21 @@ impl Bench {
                     }
                     feedback(action_id, result, ActionFailure::HeadActuator)
                 }
-                Action::ClearExchange { .. } | Action::Express(_) => continue,
+                Action::StopSending | Action::ClearExchange { .. } => {
+                    self.pending_command = None;
+                    continue;
+                }
+                Action::Express(_) => continue,
             };
             if let Event::ActionFailed { reason, .. } = feedback {
+                if reason == ActionFailure::HeadActuator || self.motion.is_some() {
+                    if let Err(fault) = self.disarm(board, &mut actions) {
+                        failure.get_or_insert(fault);
+                    }
+                }
                 failure.get_or_insert(Fault::Action(reason));
             }
-            let output = self.core.handle(feedback);
-            for &next in &output.actions {
-                actions.push(next).map_err(|_| Fault::Protocol)?;
-            }
+            self.enqueue(board, Some(feedback), &mut actions)?;
         }
         failure.map_or(Ok(()), Err)
     }
@@ -311,35 +422,4 @@ fn feedback(action_id: ActionId, result: Result<(), Fault>, reason: ActionFailur
         Ok(()) => Event::ActionCompleted { action_id },
         Err(_) => Event::ActionFailed { action_id, reason },
     }
-}
-
-fn synthetic_turn(request: HostTurnRequest) -> Result<Event, Fault> {
-    let mut effects = EffectBatch::new();
-    let mut push = |effect| effects.push(effect).map_err(|_| Fault::Protocol);
-    let verdict = match request.context.phase {
-        PhaseKind::OfferPlay => {
-            if request.context.capabilities.head_motion {
-                push(Effect::HeadMotion(HeadMotion::Nod))?;
-            }
-            push(Effect::StartGame)?;
-            Verdict::AcceptPlay
-        }
-        PhaseKind::InQuestion => {
-            if request.context.capabilities.head_motion {
-                push(Effect::HeadMotion(HeadMotion::Tilt))?;
-            }
-            push(Effect::Speak {
-                reply: PAUSED_PROMPT,
-            })?;
-            push(Effect::EnterPause)?;
-            Verdict::Command(Command::Pause)
-        }
-        _ => return Err(Fault::Protocol),
-    };
-    Ok(Event::HostProposal(HostProposal {
-        listen_id: request.listen_id,
-        attempt: request.attempt,
-        verdict,
-        effects,
-    }))
 }

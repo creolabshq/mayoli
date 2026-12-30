@@ -10,6 +10,24 @@ répliques, valide les propositions simulées et décide quand ouvrir le micro.
 Les tests hôte remplacent la carte via `Board`. Seul `firmware/` exige Xtensa.
 Il compile le cœur sans options par défaut et utilise `std` pour ESP-IDF 6.1.1.
 
+## Accès et voix sur le banc
+
+`Bench::start` signale `Ready` sans accorder de trajet. Au lancement explicite
+d’un essai, `src/host.rs` simule en mémoire un premier appareil de configuration,
+son code à usage unique et sa réauthentification. Il sélectionne cet appareil
+fictif comme hôte et autorise uniquement son trajet LAN à la révision courante
+de `Access`. Il signale ensuite sa présence par `HostReady`. Une reconnexion
+confirme seulement la présence du même hôte sur le même trajet.
+
+Ce scénario de [#50](https://github.com/creolabshq/mayoli/issues/50) ne crée
+aucun droit sur un appareil réel. Aucun accord positif ne va en NVS.
+Le banc vérifie la destination de chaque écoute et requête. La source des
+propositions est l’hôte simulé. Le Wi-Fi reste en balayage passif.
+Le banc ne conserve et ne transmet aucun son capturé. Seule une commande
+de pause simulée peut attendre la fermeture du micro. `StopSending` et
+`ClearExchange` l’annulent. Les essais réseau avec un hôte authentifié
+relèvent de [#57](https://github.com/creolabshq/mayoli/issues/57).
+
 ## Compiler sans robot
 
 Depuis la racine, `cargo test -p mayoli-k151` exerce le banc et le rendu 320 × 240.
@@ -74,16 +92,21 @@ les synthétiseurs. Cette sélection couvre le scénario du banc.
 | 2 · proposition du jeu | 49 978 |
 | 3 · consignes | 237 620 |
 | 5 · pause | 95 962 |
+| 6 · reprise | 34 260 |
+| 7 · arrêt | 51 770 |
+| 15 · hôte indisponible | 115 680 |
+| 16 · coupure | 178 804 |
+| 17 · geste demandé | 95 218 |
 | 1001 · question sur le chat | 66 212 |
-| **PCM embarqué** | **511 044** |
-| **Image applicative de référence, PCM inclus** | **1 690 000** |
+| **PCM embarqué** | **986 776** |
+| **Image applicative de référence, PCM inclus** | **2 176 224** |
 
 ## Essais sur carte à effectuer après autorisation
 
 Isoler le banc des conversations. Utiliser un son synthétique extérieur à niveau
 modéré et une alimentation stable. Retirer la microSD. Ouvrir uniquement le
 port USB Serial/JTAG réservé au robot. Les commandes sont des caractères ASCII
-minuscules, traités entre les essais. Aucun essai ne démarre seul.
+minuscules. Envoyer `r`, `f`, `s` et `m` entre les essais. Aucun essai ne démarre seul.
 
 1. Comparer les journaux du FT6336U et du [BSP CoreS3 4.1.0](https://github.com/espressif/esp-bsp/blob/299f29dc50455c5d696f576ff69d82d09c5c0e33/bsp/m5stack_core_s3/src/bsp_display.c#L36-L109)
    à la révision physique. `0x10` correspond à ILI9342C, `0x12` à ILI9342E.
@@ -100,9 +123,10 @@ minuscules, traités entre les essais. Aucun essai ne démarre seul.
    complet du repère à l’écran, confirmé par le pilote SPI pour chaque bande.
    Le banc simule « oui » puis « pause » après deux fenêtres de 3 s.
    Chacune commence une fois le DMA amorcé et le micro prêt.
-   Le banc ferme l’écoute de pause à 29,9 s, délai compté
-   dès le début du changement de repère. Vérifier encore l’écoute à 29 s
-   et le micro coupé à 30 s. La cadence réelle reste à chronométrer.
+   Le cœur compte les 30 s dès l’entrée en pause, annonce comprise.
+   Le banc lui transmet le temps monotone par `TimeAdvanced`, même en silence
+   et entre l’amorçage et l’ouverture du micro. Vérifier encore l’écoute à 29 s
+   et le micro coupé à 30 s. Mesurer sur carte le délai réel de coupure.
 4. Si l’essai est complet, le son audible sans perte et la calibration vérifiée,
    dégager les deux axes. Envoyer `f` puis `m`. Refaire le même geste.
    Le banc exige un essai immobile valide depuis le démarrage. Il lit les deux
@@ -130,13 +154,33 @@ minuscules, traités entre les essais. Aucun essai ne démarre seul.
    le banc réessaie et n’affiche le micro barré qu’après confirmation.
    Recontrôler le masque après redémarrage sur une nouvelle copie privée
    de la NVS avec `nvs_tool.py`.
-   Le banc ne délivre aucun accord et n’envoie aucun enregistrement.
-   La gestion partagée des accords relève de [#50](https://github.com/creolabshq/mayoli/issues/50).
 6. À la distance réelle de jeu, dans plusieurs éclairages, faire identifier
    dans le désordre **micro barré** (coupé), **yeux et sourire** (écoute)
    et **yeux et deux barres** (pause avec écoute). Tester sans son, lecture,
    couleur ou mouvement, avec chaque réglage. Noter distance, angle, contraste
    mesuré (cible ≥ 3:1) et confusions. Refaire le contrôle après redémarrage.
+
+### Coupures et incidents simulés
+
+Utiliser des essais immobiles séparés. Une coupure ou une commande de pause
+invalide la série pour le calcul des budgets et l’autorisation des moteurs.
+
+- Envoyer `d` avant le geste de réveil. Vérifier le message d’indisponibilité
+  et le micro coupé. Envoyer `h` pour confirmer la présence de l’hôte.
+  La proposition de jeu doit suivre sans autre geste.
+- Pendant l’écoute, envoyer `d`. Vérifier l’arrêt du micro et le message
+  de coupure. Renvoyer `h` après 59 s, puis après 60 s dans un autre essai.
+  Au premier retour, écouter la reprise et la question. Au second, vérifier
+  que le micro reste coupé jusqu’au geste de tête. Tester aussi le retrait
+  vocal par l’écran avant de renvoyer `h`. Il doit rester définitif pour cet essai.
+- Pendant l’écoute de pause, `c` simule « reprends » et `a` simule « arrête ».
+  Seul le cœur valide la commande pour l’écoute en cours. Vérifier que la
+  reprise conserve la question et que l’arrêt termine le jeu.
+- Envoyer `x` pour simuler une copie imprévue. Vérifier l’alerte adulte sur USB,
+  l’arrêt du banc et le même masque nul qu’après un retrait. Toute panne
+  du repère d’écoute déclenche aussi une alerte. Le banc ne signale jamais
+  automatiquement `ProtectionRestored`. Vérifier localement la correction
+  avant tout redémarrage et demander un nouvel accord avant un nouvel essai.
 
 ## Relevés à publier
 
@@ -185,7 +229,9 @@ identifiant de carte, audio, SSID ou image mémoire.
   indépendant n’a été qualifié. `unsupported_or_unreadable` signale un
   format inconnu ou une erreur de lecture et interdit aussi tout budget de paquet.
 - Uniquement sur un vrai volume `assets=spiffs`, `package_space` vaut le
-  total SPIFFS moins l’occupation. Le pilote refuse toute écriture et
+  total SPIFFS moins l’occupation. Si la validation du conteneur échoue,
+  le pilote exige un montage et une mesure SPIFFS réussis avant de publier
+  un espace disponible. Il refuse toute écriture et
   tout effacement, y compris les réparations au montage. Sur 4 Mio,
   réserver 1 Mio pour la [marge SPIFFS](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32s3/api-reference/storage/spiffs.html)
   et 256 Kio pour les métadonnées et les mises à jour. Diviser le reste positif

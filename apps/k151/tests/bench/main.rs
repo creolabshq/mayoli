@@ -1,5 +1,7 @@
 use mayoli_core::{
-    ActionFailure, HeadMotion, ListeningIndicator, MicState, PhaseKind, SpokenPrompt,
+    ActionFailure, Command, CriticalIncident, HOST_DISCONNECTED, HOST_NOT_READY, HeadMotion,
+    LinkFailure, ListeningIndicator, MicState, PhaseKind, RESUME_ACK, RESUME_GESTURE, Route,
+    SpokenPrompt, TurnStageKind, VoiceLink,
 };
 use mayoli_k151::{Bench, Board, Fault};
 
@@ -7,14 +9,21 @@ use mayoli_k151::{Bench, Board, Fault};
 struct Rig {
     now: u64,
     setup_ms: u64,
+    display_ms: u64,
+    opened: u32,
+    withdraw_during_setup: bool,
+    prompts: Vec<SpokenPrompt>,
+    alerts: Vec<CriticalIncident>,
     mic: bool,
     playing: bool,
     fail_audio: bool,
     fail_open: bool,
     fail_stop: bool,
-    fail_display: bool,
+    display_failures: u8,
     head_contact: bool,
     moving: bool,
+    motion_pending: bool,
+    fail_power_readback: bool,
     fail_disarm: bool,
     shown: Option<ListeningIndicator>,
     motion: Vec<HeadMotion>,
@@ -41,15 +50,19 @@ impl Board for Rig {
 
     fn show(&mut self, indicator: ListeningIndicator) -> Result<(), Fault> {
         assert!(indicator != ListeningIndicator::MicOff || !self.mic);
-        if self.fail_display {
+        assert!(!self.moving || self.fail_disarm);
+        self.now += self.display_ms;
+        if self.display_failures > 0 {
+            self.display_failures -= 1;
             return Err(Fault::Hardware);
         }
         self.shown = Some(indicator);
         Ok(())
     }
 
-    fn play(&mut self, _: SpokenPrompt) -> Result<(), Fault> {
+    fn play(&mut self, prompt: SpokenPrompt) -> Result<(), Fault> {
         assert!(!self.mic);
+        self.prompts.push(prompt);
         self.playing = true;
         Ok(())
     }
@@ -61,6 +74,14 @@ impl Board for Rig {
         Ok(!self.playing)
     }
 
+    fn prepare_mic(&mut self) -> Result<(), Fault> {
+        self.now += self.setup_ms;
+        if self.withdraw_during_setup {
+            return Err(Fault::Withdrawn);
+        }
+        Ok(())
+    }
+
     fn open_mic(&mut self) -> Result<(), Fault> {
         assert!(!self.playing && !self.moving);
         assert!(matches!(
@@ -68,7 +89,7 @@ impl Board for Rig {
             Some(ListeningIndicator::Attentive | ListeningIndicator::PausedListening)
         ));
         self.mic = true;
-        self.now += self.setup_ms;
+        self.opened += 1;
         if self.fail_open {
             return Err(Fault::Hardware);
         }
@@ -94,6 +115,10 @@ impl Board for Rig {
         Ok(())
     }
 
+    fn alert_adult(&mut self, incident: CriticalIncident) {
+        self.alerts.push(incident);
+    }
+
     fn start_motion(&mut self, motion: HeadMotion) -> Result<(), Fault> {
         assert!(!self.mic);
         if self.head_contact {
@@ -101,10 +126,16 @@ impl Board for Rig {
         }
         self.motion.push(motion);
         self.moving = true;
+        if self.fail_power_readback {
+            return Err(Fault::Driver(9));
+        }
         Ok(())
     }
 
     fn motion_finished(&mut self) -> Result<bool, Fault> {
+        if self.motion_pending {
+            return Ok(false);
+        }
         self.moving = false;
         Ok(true)
     }
@@ -119,9 +150,149 @@ impl Board for Rig {
     }
 }
 
+fn connected(rig: &mut Rig, motion: bool) -> Result<Bench, Fault> {
+    let mut bench = Bench::start(rig, motion)?;
+    bench.connect_simulated_host(rig)?;
+    Ok(bench)
+}
+
 fn wake(bench: &mut Bench, rig: &mut Rig) -> Result<(), Fault> {
     rig.tick(bench, 10, true, false)?;
     rig.tick(bench, 120, false, false)
+}
+
+#[test]
+fn local_readiness_and_simulated_presence_are_separate() {
+    let mut rig = Rig::default();
+    let mut bench = Bench::start(&mut rig, false).unwrap();
+    assert!(bench.access().controllers().is_empty());
+    wake(&mut bench, &mut rig).unwrap();
+    assert_eq!(
+        rig.prompts.last(),
+        Some(&SpokenPrompt::Reply(HOST_NOT_READY))
+    );
+    rig.playing = false;
+    rig.tick(&mut bench, 200, false, false).unwrap();
+    assert!(!rig.mic);
+    assert_eq!(bench.snapshot().stage, TurnStageKind::WaitingForHost);
+    bench.connect_simulated_host(&mut rig).unwrap();
+    let link = bench.snapshot().connected.unwrap();
+    assert!(bench.access().allows(link));
+    assert!(!bench.access().allows(VoiceLink {
+        route: Route::Tailscale,
+        ..link
+    }));
+    assert!(rig.playing && !rig.mic);
+    rig.playing = false;
+    rig.tick(&mut bench, 300, false, false).unwrap();
+    assert!(rig.mic);
+}
+
+#[test]
+fn interrupted_capture_needs_the_same_link_and_a_gesture_after_a_minute() {
+    for (cause, reconnect_at, prompt) in [
+        (LinkFailure::Disconnected, 60_299, RESUME_ACK),
+        (LinkFailure::Disconnected, 60_300, RESUME_GESTURE),
+        (LinkFailure::PresenceExpired, 60_000, RESUME_GESTURE),
+    ] {
+        let mut rig = Rig::default();
+        let mut bench = connected(&mut rig, false).unwrap();
+        let link = bench.snapshot().connected.unwrap();
+        wake(&mut bench, &mut rig).unwrap();
+        rig.playing = false;
+        rig.tick(&mut bench, 200, false, false).unwrap();
+        let old_listen = bench.snapshot().active_listen_id.unwrap();
+        rig.now = 300;
+        bench.link_lost(&mut rig, cause).unwrap();
+        assert_eq!(
+            rig.prompts.last(),
+            Some(&SpokenPrompt::Reply(HOST_DISCONNECTED))
+        );
+        assert!(!rig.mic && bench.access().allows(link));
+        assert_eq!(bench.snapshot().connected, None);
+        rig.now = reconnect_at;
+        bench.connect_simulated_host(&mut rig).unwrap();
+        assert_eq!(rig.prompts.last(), Some(&SpokenPrompt::Reply(prompt)));
+        rig.playing = false;
+        rig.tick(&mut bench, reconnect_at + 100, false, false)
+            .unwrap();
+        if prompt == RESUME_GESTURE {
+            assert!(!rig.mic && !rig.playing);
+            rig.tick(&mut bench, reconnect_at + 150, true, false)
+                .unwrap();
+            rig.tick(&mut bench, reconnect_at + 250, false, false)
+                .unwrap();
+        }
+        assert!(rig.playing && !rig.mic);
+        rig.playing = false;
+        rig.tick(&mut bench, reconnect_at + 400, false, false)
+            .unwrap();
+        assert!(rig.mic);
+        assert_ne!(bench.snapshot().active_listen_id, Some(old_listen));
+    }
+}
+
+#[test]
+fn withdrawal_during_muted_setup_or_while_disconnected_revokes_the_grant() {
+    for withdraw_during_setup in [false, true] {
+        let mut rig = Rig {
+            withdraw_during_setup,
+            routes: 3,
+            ..Rig::default()
+        };
+        let mut bench = connected(&mut rig, false).unwrap();
+        let link = bench.snapshot().connected.unwrap();
+        wake(&mut bench, &mut rig).unwrap();
+        if !withdraw_during_setup {
+            bench
+                .link_lost(&mut rig, LinkFailure::Disconnected)
+                .unwrap();
+        }
+        rig.playing = false;
+        assert_eq!(
+            rig.tick(&mut bench, 200, false, !withdraw_during_setup),
+            Err(Fault::Withdrawn)
+        );
+        assert!(!bench.access().allows(link));
+        assert_eq!(rig.routes, 0);
+        assert_eq!(rig.opened, 0);
+        assert!(rig.alerts.is_empty());
+    }
+}
+
+#[test]
+fn critical_incident_cancels_the_exchange_and_blocks_reconnection() {
+    let mut rig = Rig {
+        routes: 3,
+        ..Rig::default()
+    };
+    let mut bench = connected(&mut rig, false).unwrap();
+    let link = bench.snapshot().connected.unwrap();
+    wake(&mut bench, &mut rig).unwrap();
+    rig.playing = false;
+    rig.tick(&mut bench, 200, false, false).unwrap();
+    let other = VoiceLink {
+        route: Route::Tailscale,
+        ..link
+    };
+    bench
+        .critical_incident(&mut rig, CriticalIncident::HostIdentity(other))
+        .unwrap();
+    assert!(rig.mic && rig.alerts.is_empty());
+    let incident = CriticalIncident::HostIdentity(link);
+    assert_eq!(
+        bench.critical_incident(&mut rig, incident),
+        Err(Fault::Incident(incident))
+    );
+    assert!(!rig.mic && !rig.playing);
+    assert_eq!(rig.alerts, [incident]);
+    assert_eq!(rig.routes, 0);
+    assert!(!bench.access().allows(link));
+    assert_eq!(bench.snapshot().incident, Some(incident));
+    assert_eq!(
+        bench.connect_simulated_host(&mut rig),
+        Err(Fault::Incident(incident))
+    );
 }
 
 #[test]
@@ -130,8 +301,9 @@ fn awaits_playback_and_display_then_withdraws_both_routes_offline() {
         routes: 3,
         ..Rig::default()
     };
-    let mut bench = Bench::start(&mut rig, false).unwrap();
+    let mut bench = connected(&mut rig, false).unwrap();
     wake(&mut bench, &mut rig).unwrap();
+    let link = bench.snapshot().connected.unwrap();
     rig.tick(&mut bench, 320, false, false).unwrap();
     assert!(rig.playing && !rig.mic);
     rig.playing = false;
@@ -140,6 +312,12 @@ fn awaits_playback_and_display_then_withdraws_both_routes_offline() {
     assert_eq!(rig.shown, Some(ListeningIndicator::Attentive));
     assert_eq!(rig.tick(&mut bench, 351, true, true), Err(Fault::Withdrawn));
     assert_eq!(rig.routes, 0);
+    assert!(!bench.access().allows(link));
+    assert_eq!(bench.snapshot().connected, None);
+    assert_eq!(
+        bench.connect_simulated_host(&mut rig),
+        Err(Fault::Withdrawn)
+    );
     assert!(!rig.mic);
     assert_eq!(rig.shown, Some(ListeningIndicator::MicOff));
     assert_eq!(bench.snapshot().phase, PhaseKind::Resting);
@@ -158,7 +336,7 @@ fn mic_off_requires_confirmed_shutdown_even_after_partial_start() {
             routes: 3,
             ..Rig::default()
         };
-        let mut bench = Bench::start(&mut rig, false).unwrap();
+        let mut bench = connected(&mut rig, false).unwrap();
         wake(&mut bench, &mut rig).unwrap();
         rig.playing = false;
         let result = rig
@@ -181,7 +359,7 @@ fn stopping_the_invitation_requires_a_new_trial_before_another_wake() {
         routes: 3,
         ..Rig::default()
     };
-    let mut bench = Bench::start(&mut rig, false).unwrap();
+    let mut bench = connected(&mut rig, false).unwrap();
     rig.tick(&mut bench, 100, true, false).unwrap();
     rig.tick(&mut bench, 1100, true, false).unwrap();
     assert!(bench.stopped());
@@ -199,7 +377,7 @@ fn capture_time_excludes_setup_and_motor_stop_survives_power_off_failure() {
         routes: 3,
         ..Rig::default()
     };
-    let mut bench = Bench::start(&mut rig, true).unwrap();
+    let mut bench = connected(&mut rig, true).unwrap();
     wake(&mut bench, &mut rig).unwrap();
     rig.playing = false;
     rig.tick(&mut bench, 200, false, false).unwrap();
@@ -207,6 +385,7 @@ fn capture_time_excludes_setup_and_motor_stop_survives_power_off_failure() {
     assert!(rig.mic);
     rig.tick(&mut bench, 3300, false, false).unwrap();
     assert!(!rig.mic && rig.moving && rig.playing);
+    let link = bench.snapshot().connected.unwrap();
     rig.fail_disarm = true;
     assert_eq!(
         rig.tick(&mut bench, 3301, true, false),
@@ -214,7 +393,37 @@ fn capture_time_excludes_setup_and_motor_stop_survives_power_off_failure() {
     );
     assert!(bench.stopped());
     assert!(!rig.playing);
+    assert!(bench.access().allows(link));
     assert_eq!(rig.routes, 3);
+}
+
+#[test]
+fn disarms_before_redrawing_on_partial_motor_start_or_playback_failure() {
+    for fail_power_readback in [true, false] {
+        let mut rig = Rig {
+            fail_power_readback,
+            motion_pending: true,
+            ..Rig::default()
+        };
+        let mut bench = connected(&mut rig, true).unwrap();
+        wake(&mut bench, &mut rig).unwrap();
+        rig.playing = false;
+        rig.tick(&mut bench, 200, false, false).unwrap();
+        let start = rig.tick(&mut bench, 3200, false, false);
+        if fail_power_readback {
+            assert_eq!(start, Err(Fault::Action(ActionFailure::HeadActuator)));
+        } else {
+            start.unwrap();
+            assert!(rig.moving && rig.playing);
+            rig.fail_audio = true;
+            assert_eq!(
+                rig.tick(&mut bench, 3300, false, false),
+                Err(Fault::Action(ActionFailure::SpeechPlayback))
+            );
+        }
+        assert!(bench.stopped());
+        assert!(!rig.moving && !rig.playing && !rig.mic);
+    }
 }
 
 #[test]
@@ -223,15 +432,20 @@ fn failed_sign_stops_the_session_before_capture() {
         routes: 3,
         ..Rig::default()
     };
-    let mut bench = Bench::start(&mut rig, false).unwrap();
+    let mut bench = connected(&mut rig, false).unwrap();
     wake(&mut bench, &mut rig).unwrap();
     rig.playing = false;
-    rig.fail_display = true;
+    rig.display_failures = 2;
     assert_eq!(
         rig.tick(&mut bench, 500, false, false),
         Err(Fault::Action(ActionFailure::IndicatorDisplay))
     );
     assert_eq!(bench.snapshot().mic, MicState::Off);
+    assert_eq!(
+        bench.snapshot().incident,
+        Some(CriticalIncident::ListeningIndicator)
+    );
+    assert_eq!(rig.alerts, [CriticalIncident::ListeningIndicator]);
     assert_eq!(rig.routes, 0);
     assert!(!rig.mic);
 }
@@ -239,7 +453,7 @@ fn failed_sign_stops_the_session_before_capture() {
 #[test]
 fn playback_failure_stops_dma_and_cannot_arm_the_microphone() {
     let mut rig = Rig::default();
-    let mut bench = Bench::start(&mut rig, false).unwrap();
+    let mut bench = connected(&mut rig, false).unwrap();
     wake(&mut bench, &mut rig).unwrap();
     rig.fail_audio = true;
     assert_eq!(
@@ -257,15 +471,15 @@ fn pause_has_its_own_sign_and_closes_without_an_answer() {
             setup_ms: 100,
             ..Rig::default()
         };
-        let mut bench = Bench::start(&mut rig, motion).unwrap();
+        let mut bench = connected(&mut rig, motion).unwrap();
         wake(&mut bench, &mut rig).unwrap();
-        for now in [200, 3300, 3400, 3500, 6600, 6700] {
+        for now in [200, 3300, 3400, 3500, 6600, 9400] {
             rig.playing = false;
             rig.tick(&mut bench, now, false, false).unwrap();
         }
         assert!(rig.mic);
         assert_eq!(rig.shown, Some(ListeningIndicator::PausedListening));
-        rig.tick(&mut bench, 35_700, false, false).unwrap();
+        rig.tick(&mut bench, 36_599, false, false).unwrap();
         assert!(rig.mic);
         rig.tick(&mut bench, 36_600, false, false).unwrap();
         assert!(!rig.mic);
@@ -280,9 +494,84 @@ fn pause_has_its_own_sign_and_closes_without_an_answer() {
 }
 
 #[test]
+fn pause_only_forwards_resume_and_stop_before_expiry() {
+    for (command, sent_at, expected) in [
+        (Command::Resume, 7000, TurnStageKind::Speaking),
+        (Command::Stop, 7000, TurnStageKind::Speaking),
+        (Command::Skip, 7000, TurnStageKind::Listening),
+        (Command::Resume, 36_350, TurnStageKind::PausedMicOff),
+    ] {
+        let mut rig = Rig::default();
+        let mut bench = pause_announcement(&mut rig).unwrap();
+        rig.playing = false;
+        rig.tick(&mut bench, 6500, false, false).unwrap();
+        rig.display_ms = 50;
+        rig.now = sent_at;
+        bench.pause_command(&mut rig, command).unwrap();
+        assert_eq!(bench.snapshot().stage, expected);
+        assert_eq!(rig.mic, expected == TurnStageKind::Listening);
+        assert_eq!(
+            bench.snapshot().phase,
+            match (command, expected) {
+                (Command::Resume, TurnStageKind::Speaking) => PhaseKind::InQuestion,
+                (Command::Stop, TurnStageKind::Speaking) => PhaseKind::Resting,
+                _ => PhaseKind::Paused,
+            }
+        );
+    }
+}
+
+fn pause_announcement(rig: &mut Rig) -> Result<Bench, Fault> {
+    let mut bench = connected(rig, false)?;
+    wake(&mut bench, rig)?;
+    for now in [200, 3200, 3300, 3400, 6400] {
+        rig.playing = false;
+        rig.tick(&mut bench, now, false, false)?;
+    }
+    assert!(rig.playing);
+    Ok(bench)
+}
+
+#[test]
+fn a_failed_indicator_still_alerts_when_the_pause_expires_during_transfer() {
+    let mut rig = Rig::default();
+    let mut bench = pause_announcement(&mut rig).unwrap();
+    rig.display_ms = 50;
+    rig.display_failures = 1;
+    rig.playing = false;
+    assert_eq!(
+        rig.tick(&mut bench, 36_350, false, false),
+        Err(Fault::Action(ActionFailure::IndicatorDisplay))
+    );
+    assert_eq!(rig.alerts, [CriticalIncident::ListeningIndicator]);
+    assert_eq!(
+        bench.snapshot().incident,
+        Some(CriticalIncident::ListeningIndicator)
+    );
+    assert_eq!(rig.opened, 2);
+}
+
+#[test]
+fn expiry_during_speech_display_or_muted_setup_prevents_unmuting() {
+    for (finish_speech, display_ms, setup_ms) in [(36_400, 0, 0), (36_350, 50, 0), (36_350, 0, 50)]
+    {
+        let mut rig = Rig::default();
+        let mut bench = pause_announcement(&mut rig).unwrap();
+        rig.display_ms = display_ms;
+        rig.setup_ms = setup_ms;
+        rig.playing = false;
+        rig.tick(&mut bench, finish_speech, false, false).unwrap();
+        assert_eq!(bench.snapshot().stage, TurnStageKind::PausedMicOff);
+        assert!(!rig.mic && !rig.playing);
+        assert_eq!(rig.opened, 2);
+        assert_eq!(rig.shown, Some(ListeningIndicator::MicOff));
+    }
+}
+
+#[test]
 fn holding_the_head_interrupts_speech_and_release_does_not_restart() {
     let mut rig = Rig::default();
-    let mut bench = Bench::start(&mut rig, false).unwrap();
+    let mut bench = connected(&mut rig, false).unwrap();
     wake(&mut bench, &mut rig).unwrap();
     rig.tick(&mut bench, 200, true, false).unwrap();
     rig.tick(&mut bench, 1200, true, false).unwrap();
@@ -298,7 +587,7 @@ fn head_contact_during_motor_start_cancels_the_turn_without_revoking_voice() {
         routes: 3,
         ..Rig::default()
     };
-    let mut bench = Bench::start(&mut rig, true).unwrap();
+    let mut bench = connected(&mut rig, true).unwrap();
     wake(&mut bench, &mut rig).unwrap();
     rig.playing = false;
     rig.tick(&mut bench, 200, false, false).unwrap();

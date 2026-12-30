@@ -21,6 +21,7 @@ esp_err_t k151_flash_space(uint32_t *packed_used, uint32_t *spiffs_free);
 #define K151_I2S_DESCRIPTORS 6
 esp_err_t k151_audio_init(void);
 esp_err_t k151_audio_start(bool capture);
+esp_err_t k151_audio_unmute(void);
 esp_err_t k151_audio_stop(void);
 esp_err_t k151_audio_write(const uint8_t *pcm, size_t bytes);
 esp_err_t k151_audio_read(uint16_t *peak);

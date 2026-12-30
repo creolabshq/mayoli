@@ -39,6 +39,8 @@ cargo +esp clippy --release --locked --all-targets -- -D warnings
 
 Build offline from the robot. Before any physical write, verify the [official recovery path and the two factory servo zeros](apps/k151/RECOVERY.md) on the reserved device and obtain authorization. Never erase NVS or format assets on failure. Keep dumps and credentials outside the repository. Use synthetic sound only. Report build sizes separately from physical measurements. Run the stationary trial before enabling motors. Keep budgets provisional until measured on hardware.
 
+Keep the simulated device, pairing and voice grant in `apps/k151/src/host.rs`. Never persist a simulated grant or derive presence from Wi-Fi scans. Let `mayoli-core` own pause and resume deadlines. Exercise interruptions with `cargo test -p mayoli-k151 --test bench` and the [USB scenarios](apps/k151/README.md#coupures-et-incidents-simulés).
+
 ## Rust conventions
 
 - **Explicit state machines:** model every lifecycle mode and turn stage as a Rust `enum` whose variants hold only valid state data, updated via total `match` transitions (`Core::handle(&mut self, Event) -> StepOutput`). Keep clocks, I/O, audio, and network at adapter boundaries; `clippy.toml` forbids ambient `std::env::var`, `SystemTime::now`, and `Instant::now`.

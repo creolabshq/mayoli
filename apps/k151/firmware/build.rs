@@ -1,8 +1,8 @@
 use std::{env, error::Error, fs, path::PathBuf, process::Command};
 
 use mayoli_core::{
-    BRIEF_INSTRUCTIONS, OFFER_GAME, PAUSED_PROMPT, QUESTION_CAT, WAKE_INVITATION, ask_question,
-    reply_text,
+    BRIEF_INSTRUCTIONS, HOST_DISCONNECTED, HOST_NOT_READY, OFFER_GAME, PAUSED_PROMPT, QUESTION_CAT,
+    RESUME_ACK, RESUME_GESTURE, STOP_ACK, WAKE_INVITATION, ask_question, reply_text,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -16,6 +16,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         BRIEF_INSTRUCTIONS,
         ask_question(QUESTION_CAT).ok_or("missing question")?,
         PAUSED_PROMPT,
+        HOST_NOT_READY,
+        HOST_DISCONNECTED,
+        RESUME_ACK,
+        RESUME_GESTURE,
+        STOP_ACK,
     ] {
         let text = reply_text(id).ok_or("missing prompt")?;
         let file = format!("{}.pcm", id.raw());

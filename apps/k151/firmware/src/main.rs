@@ -1,17 +1,20 @@
-mod platform;
-
-use std::{io::Write, ptr, thread, time::Duration};
+use std::{ptr, thread, time::Duration};
 
 use esp_idf_sys as sys;
-use mayoli_core::{ListeningIndicator, PhaseKind, TurnStageKind};
+use mayoli_core::{
+    Command, CriticalIncident, LinkFailure, ListeningIndicator, PhaseKind, TurnStageKind,
+};
 use mayoli_k151::{Bench, Board, Fault, Trial};
 use platform::{CLIPS, Robot, check, controls, memory, now_ms};
 
 macro_rules! report {
     ($($arg:tt)*) => {{
+        use std::io::Write;
         let _sent = writeln!(std::io::stdout().lock(), $($arg)*);
     }};
 }
+
+mod platform;
 
 fn main() {
     sys::link_patches();
@@ -28,6 +31,7 @@ fn run() -> Result<(), Fault> {
     if let Err(fault) = check(unsafe { sys::k151_screen_init() })
         .and_then(|()| robot.show(ListeningIndicator::MicOff))
     {
+        robot.alert_adult(CriticalIncident::ListeningIndicator);
         robot.revoke()?;
         return Err(fault);
     }
@@ -54,6 +58,11 @@ fn run() -> Result<(), Fault> {
     result
 }
 
+fn key() -> Option<u8> {
+    let mut byte = 0u8;
+    (unsafe { sys::read(0, ptr::from_mut(&mut byte).cast(), 1) } == 1).then_some(byte)
+}
+
 fn console(robot: &mut Robot, reduced: &mut bool, free: u32) -> Result<(), Fault> {
     if unsafe { sys::fcntl(0, sys::F_SETFL as i32, sys::O_NONBLOCK as i32) } < 0 {
         return Err(Fault::Hardware);
@@ -65,8 +74,7 @@ fn console(robot: &mut Robot, reduced: &mut bool, free: u32) -> Result<(), Fault
             robot.revoke()?;
             return Err(Fault::Withdrawn);
         }
-        let mut key = 0u8;
-        if unsafe { sys::read(0, ptr::from_mut(&mut key).cast(), 1) } == 1 {
+        if let Some(key) = key() {
             match key {
                 b'r' | b'f' => {
                     let value = key == b'r';
@@ -127,6 +135,8 @@ fn scans() -> Result<u32, Fault> {
 
 fn exercise(robot: &mut Robot, motion: bool, trial: &mut Trial) -> Result<u32, Fault> {
     let mut bench = Bench::start(robot, motion)?;
+    bench.connect_simulated_host(robot)?;
+    let mut interrupted = false;
     let mut at_wake = None;
     let start = now_ms();
     loop {
@@ -135,20 +145,44 @@ fn exercise(robot: &mut Robot, motion: bool, trial: &mut Trial) -> Result<u32, F
         if bench.stopped() {
             return Ok(0);
         }
+        match key() {
+            Some(b'd') => {
+                interrupted = true;
+                bench.link_lost(robot, LinkFailure::Disconnected)?;
+            }
+            Some(b'h') => bench.connect_simulated_host(robot)?,
+            Some(key @ (b'c' | b'a')) => {
+                interrupted = true;
+                let command = if key == b'c' {
+                    Command::Resume
+                } else {
+                    Command::Stop
+                };
+                bench.pause_command(robot, command)?;
+            }
+            Some(b'x') => bench.critical_incident(robot, CriticalIncident::UnexpectedCopy)?,
+            _ => {}
+        }
         if robot.moving_during_playback() {
             trial.overlap += 1;
         }
         trial.record(memory());
         let state = bench.snapshot();
         if state.phase == PhaseKind::Resting {
-            if at_wake.is_some() || now_ms() - start > 30_000 {
+            if (at_wake.is_some() && state.stage == TurnStageKind::Idle)
+                || (at_wake.is_none() && now_ms() - start > 30_000)
+            {
                 return Ok(0);
             }
         } else {
             let count = scans()?;
             let first = *at_wake.get_or_insert(count);
             if state.stage == TurnStageKind::PausedMicOff {
-                return Ok(count.wrapping_sub(first));
+                return Ok(if interrupted {
+                    0
+                } else {
+                    count.wrapping_sub(first)
+                });
             }
         }
         thread::sleep(Duration::from_millis(1));

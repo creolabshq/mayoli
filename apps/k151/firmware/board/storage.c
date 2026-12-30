@@ -86,7 +86,7 @@ esp_err_t k151_flash_space(uint32_t *packed_used, uint32_t *spiffs_free) {
     if (status != ESP_OK) return status;
     bool valid = valid_assets(&header, payload);
     esp_partition_munmap(mapping);
-    if (!valid) return ESP_ERR_INVALID_RESPONSE;
+    if (!valid) return measure_spiffs(assets, spiffs_free);
     *packed_used = sizeof header + header.length;
     return ESP_OK;
 }

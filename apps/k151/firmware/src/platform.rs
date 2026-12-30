@@ -1,11 +1,18 @@
 use esp_idf_sys as sys;
-use mayoli_core::{HeadMotion, ListeningIndicator, ReplyId, SpokenPrompt};
+use mayoli_core::{CriticalIncident, HeadMotion, ListeningIndicator, ReplyId, SpokenPrompt};
 use mayoli_k151::{Board, Calibration, Fault, Heap, Sample, display};
 
 pub static CLIPS: &[(ReplyId, &[u8])] = include!(concat!(env!("OUT_DIR"), "/clips.rs"));
 
 pub fn check(result: sys::esp_err_t) -> Result<(), Fault> {
     sys::esp!(result).map_err(|error| Fault::Driver(error.code()))
+}
+
+fn check_capture(result: sys::esp_err_t) -> Result<(), Fault> {
+    match result {
+        sys::ESP_ERR_NOT_ALLOWED => Err(Fault::Withdrawn),
+        _ => check(result),
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -139,11 +146,15 @@ impl Board for Robot {
         Ok(false)
     }
 
-    fn open_mic(&mut self) -> Result<(), Fault> {
+    fn prepare_mic(&mut self) -> Result<(), Fault> {
         if controls()?.1 {
             return Err(Fault::Withdrawn);
         }
-        check(unsafe { sys::k151_audio_start(true) })
+        check_capture(unsafe { sys::k151_audio_start(true) })
+    }
+
+    fn open_mic(&mut self) -> Result<(), Fault> {
+        check_capture(unsafe { sys::k151_audio_unmute() })
     }
 
     fn sample(&mut self) -> Result<(), Fault> {
@@ -159,6 +170,12 @@ impl Board for Robot {
 
     fn revoke(&mut self) -> Result<(), Fault> {
         check(unsafe { sys::k151_revoke() })
+    }
+
+    fn alert_adult(&mut self, incident: CriticalIncident) {
+        report!(
+            "Alerte adulte. Voix bloquée ({incident:?}). Vérifier la protection avant tout nouvel essai."
+        );
     }
 
     fn disarm(&mut self) -> Result<(), Fault> {

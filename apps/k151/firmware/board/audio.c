@@ -97,7 +97,7 @@ esp_err_t k151_audio_read(uint16_t *peak) {
 static esp_err_t check_withdrawal(void) {
     bool head, withdraw;
     CHECK(k151_controls(&head, &withdraw));
-    return withdraw ? ESP_ERR_INVALID_STATE : ESP_OK;
+    return withdraw ? ESP_ERR_NOT_ALLOWED : ESP_OK;
 }
 
 esp_err_t k151_audio_start(bool capture) {
@@ -124,7 +124,11 @@ esp_err_t k151_audio_start(bool capture) {
     CHECK(check_withdrawal());
     mic_pending = true;
     CHECK(mic->enable(mic, true));
-    CHECK(mic->set_mic_gain(mic, 18));
+    return mic->set_mic_gain(mic, 18);
+}
+
+esp_err_t k151_audio_unmute(void) {
+    if (!rx_on || !mic_pending) return ESP_ERR_INVALID_STATE;
     CHECK(check_withdrawal());
     return mic->mute_mic(mic, false);
 }
