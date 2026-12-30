@@ -18,7 +18,7 @@ The robot listens on TCP port 47152 (`PORT`). Each frame starts with a big-endia
 - **Joining.** A gesture on the robot opens a window of two minutes and three attempts. [SPAKE2](https://www.rfc-editor.org/rfc/rfc9382.html) turns the six-digit code into a key, so someone on the network cannot test codes offline. That key protects a [Noise](https://noiseprotocol.org/noise.html) `XXpsk0` handshake in which both sides learn their long-term X25519 key. The first device gets access at once. The next ones wait for the approval of a device that already has access.
 - **Voice host.** An adult invites a host from the app. The code appears in the app, not on the robot. The host proves it with `adult::join_as_host`, waits for the approval and gets no configuration right.
 - **Sessions.** Known devices use Noise `IK`. The robot checks the access again for every request.
-- **Files.** The robot accepts or refuses the size, version and space before the bytes travel. It verifies the package again before it touches the installed game.
+- **Files.** The robot accepts or refuses the size, the space and a recalled file before the bytes travel. It verifies the package, its author and its version before it stops a game or touches the installed one.
 
 ## Adult side
 
@@ -34,9 +34,12 @@ A removal or an installation becomes a `Change`. It stays visible until the robo
 
 Implement `Board` for the screen, the Wi-Fi, the flash and the game actions. `Robot` owns the only `Core` that decides on access and copies its decisions to each game `Slot`.
 
-- `store` must replace a file atomically. `promote` moves the staged game to its place after its first launch succeeded.
+- `store` must replace a file atomically. `promote` moves the staged game to its place after its first launch succeeded. `erase_game` succeeds if the file is already gone. If one of them fails, the robot keeps the installed game and the app offers a new attempt.
+- Give every stored game to `Robot::open`. It skips a file that no longer opens, and the adult can install the game again.
+- `perform` runs the closing orders of a stopped game at once. For `CloseMic`, also cancel an `OpenMic` that is still in progress.
 - Send the host, link, gesture and action events to `Robot::event`. Drain `next_action` after each event and after each network request.
-- Close the microphone, then call `mic_closed`.
+- Close the microphone, then call `mic_closed`. No game starts while a microphone has not confirmed that it is closed.
+- A game that reports an incident cuts the voice for all games. Only `ProtectionRestored` and a new consent bring it back.
 - Call `pairing_gesture`, `withdraw_voice` and `reset` only for a gesture on the robot.
 - Advertise `hostname(&key)` with mDNS. The apps try it when the last address stops answering.
 

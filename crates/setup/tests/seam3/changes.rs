@@ -1,15 +1,16 @@
 use ed25519_dalek::SigningKey;
-use mayoli_core::{Difficulty, Event};
+use mayoli_core::{Action, Difficulty, Event, TurnStageKind};
 use mayoli_modules::quiz::{DIALOGUE_REPLIES, Settings};
 use mayoli_modules::{Hex, Package, Part, pack};
 use mayoli_setup::adult::{Change, Command, Offer, Plan, Reach};
+use mayoli_setup::robot::Robot;
 use mayoli_setup::{Network, Trouble};
 use serde_json::json;
 
 use crate::Result;
 use crate::host::authorize;
 use crate::phone::{Home, Phone, QUIZ, home_wifi};
-use crate::support::lock;
+use crate::support::{Bench, lock};
 
 pub fn echo(version: u32, author: u8, computes: bool) -> Result<Vec<u8>> {
     let mut replies = vec![json!({"id": 30, "text": "Bonjour !"})];
@@ -153,7 +154,8 @@ fn a_damaged_or_foreign_file_never_enters_the_library() -> Result {
 
 #[test]
 fn an_update_keeps_its_author_and_replaces_only_an_older_version() -> Result {
-    let (home, phone) = paired()?;
+    let (mut home, phone) = paired()?;
+    phone.ask(home_wifi(&home))?;
     let (first, second) = (echo(1, 4, false)?, echo(2, 4, false)?);
     let stranger = echo(3, 5, false)?;
     for file in [&first, &second, &stranger] {
@@ -180,6 +182,18 @@ fn an_update_keeps_its_author_and_replaces_only_an_older_version() -> Result {
     })?;
     assert!(robot.changes.is_empty());
     assert_eq!(lock(&home.flash).games.get("echo"), Some(&second));
+
+    phone.ask(remove(&home, "echo"))?;
+    phone.status(&home, |status| status.games.is_empty())?;
+    home.restart()?;
+    phone.ask(install(&home, &stranger)?)?;
+    let change = failed_change(&phone, &home, Trouble::Author)?;
+    phone.ask(Command::Cancel {
+        robot: home.key(),
+        change: change.id,
+    })?;
+    phone.ask(install(&home, &first)?)?;
+    assert_eq!(phone.installed(&home, "echo")?.version, 1);
     Ok(())
 }
 
@@ -306,6 +320,158 @@ fn a_failed_first_launch_or_a_full_robot_keeps_the_installed_version() -> Result
     phone.status(&home, |status| {
         status.games.iter().any(|game| game.version == 2)
     })?;
+    Ok(())
+}
+
+#[test]
+fn a_change_that_does_not_reach_the_flash_is_never_shown_as_done() -> Result {
+    let (home, phone) = paired()?;
+    let (first, second) = (echo(1, 4, false)?, echo(2, 4, false)?);
+    import(&phone, &first)?;
+    import(&phone, &second)?;
+    phone.ask(install(&home, &first)?)?;
+    phone.installed(&home, "echo")?;
+
+    lock(&home.flash).stuck = true;
+    phone.ask(install(&home, &second)?)?;
+    let update = failed_change(&phone, &home, Trouble::Storage)?;
+    phone.ask(apply(&home, update.id, false))?;
+    failed_change(&phone, &home, Trouble::Storage)?;
+    assert_eq!(phone.installed(&home, "echo")?.version, 1);
+    lock(&home.flash).stuck = false;
+    phone.ask(apply(&home, update.id, false))?;
+    phone.status(&home, |status| {
+        status.games.iter().any(|game| game.version == 2)
+    })?;
+    assert_eq!(lock(&home.flash).games.get("echo"), Some(&second));
+
+    lock(&home.flash).stuck = true;
+    phone.ask(remove(&home, "echo"))?;
+    let removal = failed_change(&phone, &home, Trouble::Storage)?;
+    phone.ask(apply(&home, removal.id, false))?;
+    failed_change(&phone, &home, Trouble::Storage)?;
+    phone.installed(&home, "echo")?;
+    lock(&home.flash).stuck = false;
+    phone.ask(apply(&home, removal.id, false))?;
+    phone.status(&home, |status| status.games.is_empty())?;
+    assert!(lock(&home.flash).games.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_tuned_quiz_can_become_another_kind_of_game() -> Result {
+    let (mut home, phone) = paired()?;
+    phone.ask(home_wifi(&home))?;
+    let quiz = Package::verify(QUIZ)?;
+    let manifest = String::from_utf8(quiz.manifest_json().to_vec())?;
+    let manifest = manifest.replace("bebes-animaux", "echo");
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let quiz = pack(&key, &manifest, |part| {
+        Ok(quiz.part(part).unwrap_or_default().to_vec())
+    })?;
+    let dialogue = echo(3, 4, false)?;
+    import(&phone, &quiz)?;
+    import(&phone, &dialogue)?;
+    phone.ask(install(&home, &quiz)?)?;
+    let settings = phone.installed(&home, "echo")?.settings;
+    phone.ask(Command::Tune {
+        robot: home.key(),
+        game: "echo".to_owned(),
+        settings: settings.ok_or(Trouble::Settings)?,
+    })?;
+
+    phone.ask(install(&home, &dialogue)?)?;
+    phone.status(&home, |status| {
+        status.games.iter().any(|game| game.version == 3)
+    })?;
+    phone.robot(&home, |robot| robot.changes.is_empty())?;
+    home.restart()?;
+    phone.robot(&home, |robot| robot.reach != Reach::Online)?;
+    assert_eq!(phone.installed(&home, "echo")?.version, 3);
+    Ok(())
+}
+
+#[test]
+fn stopping_a_game_leaves_no_order_to_open_the_microphone() -> Result {
+    let (home, phone) = paired()?;
+    let link = authorize(&phone, &home, Network::Lan)?;
+    phone.ask(install(&home, QUIZ)?)?;
+    phone.installed(&home, "bebes-animaux")?;
+    lock(&home.toy.robot).board().asleep = true;
+    home.play(link)?;
+    let orders = |robot: &mut Robot<Bench>| std::iter::from_fn(|| robot.next_action()).collect();
+    let mut robot = lock(&home.toy.robot);
+    while !matches!(
+        robot.playing_slot().map(|slot| slot.snapshot().stage),
+        Some(TurnStageKind::Listening)
+    ) {
+        let waiting: Vec<_> = orders(&mut robot);
+        for action in waiting {
+            if let Action::Speak { action_id, .. } | Action::SetIndicator { action_id, .. } = action
+            {
+                robot.event(Event::ActionCompleted { action_id })?;
+            }
+        }
+    }
+    drop(robot);
+
+    phone.ask(remove(&home, "bebes-animaux"))?;
+    let change = only_change(&phone, &home)?;
+    phone.ask(apply(&home, change.id, true))?;
+    phone.status(&home, |status| status.games.is_empty())?;
+    let left = orders(&mut lock(&home.toy.robot));
+    assert!(!left.iter().any(|a| matches!(a, Action::OpenMic { .. })));
+    Ok(())
+}
+
+#[test]
+fn a_microphone_that_does_not_close_blocks_the_change_until_it_does() -> Result {
+    let (home, phone) = paired()?;
+    let link = authorize(&phone, &home, Network::Lan)?;
+    let file = echo(1, 4, false)?;
+    import(&phone, &file)?;
+    phone.ask(install(&home, QUIZ)?)?;
+    phone.installed(&home, "bebes-animaux")?;
+    home.play(link)?;
+    phone.status(&home, |status| status.listening)?;
+
+    lock(&home.toy.robot).board().jammed_mic = true;
+    phone.ask(install(&home, &file)?)?;
+    let change = only_change(&phone, &home)?;
+    phone.ask(apply(&home, change.id, true))?;
+    failed_change(&phone, &home, Trouble::Launch)?;
+    phone.ask(apply(&home, change.id, false))?;
+    failed_change(&phone, &home, Trouble::Launch)?;
+    let status = phone.online(&home)?;
+    assert!(status.listening && status.games.len() == 1);
+
+    lock(&home.toy.robot).board().jammed_mic = false;
+    phone.ask(apply(&home, change.id, false))?;
+    phone.installed(&home, "echo")?;
+    home.play(link)?;
+    phone.status(&home, |status| status.listening)?;
+    Ok(())
+}
+
+#[test]
+fn a_damaged_game_does_not_keep_the_robot_from_starting() -> Result {
+    let (mut home, phone) = paired()?;
+    phone.ask(home_wifi(&home))?;
+    let file = echo(1, 4, false)?;
+    import(&phone, &file)?;
+    phone.ask(install(&home, &file)?)?;
+    phone.ask(install(&home, QUIZ)?)?;
+    phone.installed(&home, "bebes-animaux")?;
+    if let Some(stored) = lock(&home.flash).games.get_mut("echo") {
+        stored.truncate(90);
+    }
+
+    home.restart()?;
+    let status = phone.status(&home, |status| status.games.len() == 1)?;
+    assert_eq!(status.next.as_deref(), Some("bebes-animaux"));
+    phone.ask(install(&home, &file)?)?;
+    phone.installed(&home, "echo")?;
+    assert_eq!(lock(&home.flash).games.get("echo"), Some(&file));
     Ok(())
 }
 

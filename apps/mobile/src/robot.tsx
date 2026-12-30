@@ -30,7 +30,7 @@ const waiting = ({ reach, status }: RobotView) => {
   return "Application en cours…";
 };
 
-const Planned = ({ change, view }: { change: Change; view: RobotView }) => {
+export const Planned = ({ change, view }: { change: Change; view: RobotView }) => {
   const label = changeText(change);
   const target = { robot: view.key, change: change.id };
   return (

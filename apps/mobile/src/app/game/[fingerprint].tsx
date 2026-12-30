@@ -1,10 +1,10 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { Linking } from "react-native";
 
-import { send, useMayoli } from "../../native/core";
-import { Install } from "../../offer";
-import { Alert, Button, Card, Heading, Muted, Screen, Strong, Text } from "../../ui";
-import { megabytes, robotName } from "../../words";
+import { type Offer, type RobotView, type Sheet, send, useMayoli } from "../../native/core";
+import { Planned } from "../../robot";
+import { Action, Alert, Button, Card, Heading, Muted, Screen, Strong, Text } from "../../ui";
+import { languageName, megabytes, robotName, troubles } from "../../words";
 
 const Fact = ({ name, value }: { name: string; value: string }) => (
   <Text selectable>
@@ -12,6 +12,25 @@ const Fact = ({ name, value }: { name: string; value: string }) => (
     {value}
   </Text>
 );
+
+type InstallProps = { offer: Offer; robot: RobotView; sheet: Sheet };
+
+const Install = ({ offer, robot, sheet }: InstallProps) => {
+  const planned = robot.changes.find(
+    ({ plan }) => plan.type === "install" && plan.fingerprint === sheet.fingerprint,
+  );
+  if (planned) return <Planned change={planned} view={robot} />;
+  if (offer.installed) return <Muted>Installé</Muted>;
+  if (offer.trouble) return <Muted>{troubles[offer.trouble]}</Muted>;
+  const update = robot.status?.games.some(({ id }) => id === sheet.id);
+  return (
+    <Action
+      command={{ type: "install", robot: robot.key, fingerprint: sheet.fingerprint }}
+      hint={robotName(robot.key)}
+      label={update ? `Mettre à jour vers la version ${sheet.version}` : "Installer"}
+    />
+  );
+};
 
 export default function Game() {
   const router = useRouter();
@@ -26,6 +45,7 @@ export default function Game() {
     );
   }
   const { reportUrl } = sheet;
+  const official = library.some((other) => other.bundled && other.authorKey === sheet.authorKey);
   return (
     <Screen>
       <Card>
@@ -34,9 +54,16 @@ export default function Game() {
         {sheet.blocked && <Alert>{`Jeu bloqué par Mayoli : ${sheet.blocked}`}</Alert>}
         <Text>{sheet.changes}</Text>
         <Fact name="Âge" value={`dès ${sheet.minimumAge} ans`} />
+        <Fact name="Langue" value={languageName(sheet.language)} />
         <Fact name="Lecture" value={sheet.readingRequired ? "nécessaire" : "pas nécessaire"} />
         <Fact name="Matériel" value={sheet.hardware} />
         <Fact name="Taille" value={megabytes(sheet.size)} />
+        {!official && (
+          <Text>
+            La signature prouve que ce fichier vient de son auteur et n’a pas changé. Mayoli n’a pas
+            vérifié ce jeu.
+          </Text>
+        )}
       </Card>
       {robots.map((robot) => {
         const offer = robot.offers.find((other) => other.fingerprint === fingerprint);

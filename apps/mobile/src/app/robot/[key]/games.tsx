@@ -1,9 +1,9 @@
 import { useRouter } from "expo-router";
 
 import { type RobotView, type Status, useMayoli } from "../../../native/core";
-import { Install } from "../../../offer";
 import { RobotScreen } from "../../../robot";
 import { Action, Alert, Button, Card, Heading, Muted, Row, Text } from "../../../ui";
+import { troubles } from "../../../words";
 
 const Installed = ({ robot, status }: { robot: RobotView; status: Status }) => {
   const router = useRouter();
@@ -49,11 +49,12 @@ const Available = ({ robot }: { robot: RobotView }) => {
       const sheet = library.find(({ fingerprint }) => fingerprint === offer.fingerprint);
       return (
         sheet && (
-          <Card key={offer.fingerprint}>
-            <Heading>{sheet.title}</Heading>
-            <Muted>{`Version ${sheet.version}, par ${sheet.author}. ${sheet.changes}`}</Muted>
-            <Install offer={offer} robot={robot} sheet={sheet} />
-          </Card>
+          <Row
+            detail={`Version ${sheet.version}, par ${sheet.author}. ${offer.trouble ? troubles[offer.trouble] : "Voir la fiche pour l’installer"}`}
+            href={{ pathname: "/game/[fingerprint]", params: { fingerprint: sheet.fingerprint } }}
+            key={sheet.fingerprint}
+            title={sheet.title}
+          />
         )
       );
     });

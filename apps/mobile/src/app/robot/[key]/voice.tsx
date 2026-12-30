@@ -42,11 +42,13 @@ const Host = ({ robot, status }: { robot: RobotView; status: Status }) => {
   );
 };
 
-type RouteProps = { network: Network; robot: RobotView; status: Status; host: number };
+type RouteProps = { network: Network; robot: RobotView; status: Status };
 
-const Route = ({ network, robot, status, host }: RouteProps) => {
+const Route = ({ network, robot, status }: RouteProps) => {
   const { allow, detail, name, withdraw } = networks[network];
+  const { host } = status;
   const allowed = status.routes[network];
+  if (host === null || (host === robot.me && !allowed)) return null;
   const target = { robot: robot.key, host, network };
   return (
     <Card>
@@ -75,12 +77,8 @@ export default function Voice() {
             <Text>{voiceText(status)}</Text>
           </Card>
           <Host robot={robot} status={status} />
-          {status.host !== null && status.host !== robot.me && (
-            <>
-              <Route host={status.host} network="lan" robot={robot} status={status} />
-              <Route host={status.host} network="tailscale" robot={robot} status={status} />
-            </>
-          )}
+          <Route network="lan" robot={robot} status={status} />
+          <Route network="tailscale" robot={robot} status={status} />
         </>
       )}
     </RobotScreen>

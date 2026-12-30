@@ -1,3 +1,4 @@
+use std::net::TcpStream;
 use std::thread;
 use std::time::Duration;
 
@@ -25,13 +26,19 @@ fn an_adult_configures_a_robot_without_a_computer_and_finds_it_again_at_home() -
         password: "faux".to_owned(),
     })?;
     assert_eq!(wrong.trouble, Some(Trouble::Wifi));
-    let joined = phone.ask(Command::JoinRobotWifi {
-        password: "provisoire".to_owned(),
-    })?;
-    assert_eq!(joined.trouble, None);
+    let join_wifi = || {
+        phone.ask(Command::JoinRobotWifi {
+            password: "provisoire".to_owned(),
+        })
+    };
+    assert_eq!(join_wifi()?.trouble, None);
+    phone.ask(Command::ClosePairing)?;
+    assert!(!*lock(&phone.vault.robot_wifi));
+    assert_eq!(join_wifi()?.trouble, None);
     home.joined_by(&phone)?;
     assert_eq!(home.screen(), None);
 
+    phone.ask(Command::ClosePairing)?;
     let refused = phone.ask(set_wifi(&home, "faux"))?;
     assert_eq!(refused.trouble, Some(Trouble::Wifi));
     assert!(*lock(&phone.vault.robot_wifi));
@@ -60,7 +67,6 @@ fn a_code_needs_a_gesture_lasts_two_minutes_and_serves_once() -> Result {
     let code = home.gesture()?;
     home.later(120_000);
     phone.pair(&home, &code)?;
-    phone.wait(|state| state.pairing == Some(Pairing::Connecting))?;
     assert_eq!(failure(&phone)?, Trouble::Gesture);
     assert_eq!(home.screen(), None);
 
@@ -73,7 +79,6 @@ fn a_code_needs_a_gesture_lasts_two_minutes_and_serves_once() -> Result {
         Trouble::Gesture,
     ] {
         phone.pair(&home, wrong)?;
-        phone.wait(|state| state.pairing == Some(Pairing::Connecting))?;
         assert_eq!(failure(&phone)?, expected);
     }
 
@@ -163,5 +168,43 @@ fn a_hidden_app_leaves_the_robot_alone_and_forgetting_it_gives_the_access_back()
     home.switch_off();
     let state = other.ask(Command::Forget { robot: home.key() })?;
     assert_eq!((state.trouble, state.robots.len()), (None, 0));
+    Ok(())
+}
+
+#[test]
+fn pairing_again_keeps_the_withdrawal_that_was_waiting() -> Result {
+    let mut home = Home::new()?;
+    let phone = Phone::new()?;
+    home.joined_by(&phone)?;
+    let link = host::authorize(&phone, &home, Network::Lan)?;
+    home.switch_off();
+    phone.robot(&home, |robot| robot.reach == Reach::Offline)?;
+    phone.ask(Command::Revoke {
+        robot: home.key(),
+        host: link.host.0,
+        network: Network::Lan,
+    })?;
+
+    (home.setup_wifi, home.setup_address) = home.open_setup_wifi()?;
+    phone.pair(&home, &home.gesture()?)?;
+    phone.status(&home, |status| !status.routes.lan)?;
+    let robot = phone.robot(&home, |robot| robot.changes.is_empty())?;
+    assert_eq!(phone.state()?.robots.len(), 1);
+    assert_eq!(robot.address, home.setup_address.to_string());
+    Ok(())
+}
+
+#[test]
+fn silent_strangers_do_not_lock_the_adult_out() -> Result {
+    let home = Home::new()?;
+    let phone = Phone::new()?;
+    home.joined_by(&phone)?;
+    let strangers = (0..12)
+        .map(|_| TcpStream::connect(home.setup_address))
+        .collect::<Result<Vec<_>, _>>()?;
+    let phone = phone.restart()?;
+    let robot = phone.robot(&home, |robot| robot.reach != Reach::Searching)?;
+    assert_eq!(robot.reach, Reach::Online);
+    drop(strangers);
     Ok(())
 }

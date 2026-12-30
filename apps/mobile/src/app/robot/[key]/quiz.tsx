@@ -11,6 +11,17 @@ const upTo = (most: number, from = 1) =>
     label: String(index + from),
   }));
 
+const hintSettings = {
+  free: { hints: 1, points_after_hint: 1 },
+  costly: { hints: 1, points_after_hint: 0 },
+  none: { hints: 0, points_after_hint: 0 },
+};
+
+const hintChoice = ({ hints, points_after_hint }: Settings) => {
+  if (hints === 0) return "none";
+  return points_after_hint === 0 ? "costly" : "free";
+};
+
 const Form = ({ robot, game, saved }: { robot: RobotView; game: string; saved: Settings }) => {
   const { levels } = useMayoli();
   const [settings, setSettings] = useState(saved);
@@ -49,12 +60,13 @@ const Form = ({ robot, game, saved }: { robot: RobotView; game: string; saved: S
       <Card>
         <Choice
           label="Indice après une erreur"
-          onChange={(hints) => set({ hints, points_after_hint: hints })}
+          onChange={(hint) => set(hintSettings[hint])}
           options={[
-            { value: 1, label: "Oui, sans perdre le point" },
-            { value: 0, label: "Non" },
+            { value: "free", label: "Oui, sans perdre le point" },
+            { value: "costly", label: "Oui, mais sans point ensuite" },
+            { value: "none", label: "Non" },
           ]}
-          value={settings.hints > 0 ? 1 : 0}
+          value={hintChoice(settings)}
         />
       </Card>
       <Action

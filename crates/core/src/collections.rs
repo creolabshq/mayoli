@@ -66,8 +66,9 @@ impl<T, const N: usize> FixedList<T, N> {
     {
         let before = self.len;
         for _ in 0..before {
-            if let Some(value) = self.pop_front().filter(|value| value != target) {
-                if self.push(value).is_err() {}
+            let kept = self.pop_front().filter(|value| value != target);
+            if kept.is_some_and(|value| self.push(value).is_err()) {
+                break;
             }
         }
         self.len < before

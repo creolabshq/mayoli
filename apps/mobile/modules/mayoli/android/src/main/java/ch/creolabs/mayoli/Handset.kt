@@ -17,6 +17,7 @@ import androidx.fragment.app.FragmentActivity
 import ch.creolabs.mayoli.core.Failure
 import ch.creolabs.mayoli.core.Phone
 import java.io.File
+import java.io.FileNotFoundException
 import java.security.KeyStore
 import java.util.concurrent.CompletableFuture
 import javax.crypto.Cipher
@@ -40,8 +41,12 @@ class Handset(
   private var robotWifi: ConnectivityManager.NetworkCallback? = null
 
   override fun load(): ByteArray? = guarded {
-    if (!vault.baseFile.exists()) return@guarded null
-    val sealed = vault.readFully()
+    val sealed = try {
+      vault.readFully()
+    } catch (missing: FileNotFoundException) {
+      if (vault.baseFile.exists()) throw missing
+      return@guarded null
+    }
     val cipher = Cipher.getInstance(CIPHER)
     cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, sealed, 0, NONCE_BYTES))
     cipher.doFinal(sealed, NONCE_BYTES, sealed.size - NONCE_BYTES)
@@ -92,8 +97,10 @@ class Handset(
       .setAllowedAuthenticators(BIOMETRIC_WEAK or DEVICE_CREDENTIAL)
       .build()
     screen.runOnUiThread {
-      runCatching { BiometricPrompt(screen, screen.mainExecutor, callback).authenticate(prompt) }
-        .onFailure { answer.complete(false) }
+      runCatching {
+        check(!screen.supportFragmentManager.isStateSaved)
+        BiometricPrompt(screen, screen.mainExecutor, callback).authenticate(prompt)
+      }.onFailure { answer.complete(false) }
     }
     return answer.get()
   }

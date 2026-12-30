@@ -135,7 +135,7 @@ impl SavedRobot {
     fn call(&self, secret: &StaticSecret) -> Result<Channel, Trouble> {
         let robot = PublicKey::from(self.key.0);
         let known = self.status.as_ref().and_then(|s| s.address.clone());
-        [Some(self.address.clone()), known, Some(hostname(&self.key))]
+        [known, Some(self.address.clone()), Some(hostname(&self.key))]
             .into_iter()
             .flatten()
             .find_map(|address| Channel::call(dial(&address).ok()?, secret, &robot).ok())
@@ -400,12 +400,13 @@ impl Worker {
                 }
             }
             Message::Joined(Ok((key, address))) => {
-                self.contacts.retain(|contact| contact.robot.key != key);
+                let known = self.contacts.iter().position(|c| c.robot.key == key);
+                let changes = known.map(|index| self.contacts.remove(index).robot.changes);
                 self.contacts.push(Contact::new(SavedRobot {
                     key,
                     address,
                     status: None,
-                    changes: Vec::new(),
+                    changes: changes.unwrap_or_default(),
                 }));
                 self.follow_pairing(Pairing::Joined(key));
             }
@@ -627,7 +628,9 @@ impl Worker {
                 Ok(())
             }
             Command::ClosePairing => {
-                self.pairing = None;
+                if !matches!(self.pairing.take(), Some(Pairing::Joined(_))) {
+                    self.platform.leave_wifi();
+                }
                 Ok(())
             }
             Command::SetWifi {

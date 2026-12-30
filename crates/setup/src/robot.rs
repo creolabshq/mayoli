@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 
 use mayoli_core::{
-    Access, AccessEvent, Action, CODE_LIFETIME_MS, CodeId, Configuration, Core, DeviceId,
-    DrawStrategy, Event, ListenId, MicState, PhaseKind, QuizConfig, Reauthenticated, StepNotice,
-    StepOutput, TargetCapabilities,
+    Access, AccessEvent, Action, CODE_LIFETIME_MS, CodeId, Configuration, Core, CriticalIncident,
+    DeviceId, DrawStrategy, Event, ListenId, MicState, PhaseKind, QuizConfig, Reauthenticated,
+    StepNotice, StepOutput, TargetCapabilities,
 };
 use mayoli_modules::{Block, Error, Hex, Package, Registry, Slot, Target, quiz::Settings};
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,7 @@ struct Record {
     routes: Routes,
     next: Option<String>,
     settings: BTreeMap<String, Settings>,
+    authors: BTreeMap<String, Hex>,
     calm: bool,
     address: Option<String>,
 }
@@ -208,6 +209,21 @@ fn playing(slot: &Slot<'_>) -> bool {
     )
 }
 
+fn at_rest(slot: &Slot<'_>) -> bool {
+    !playing(slot) && slot.active_core().is_some()
+}
+
+fn only_stops(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::CloseMic { .. }
+            | Action::ClearExchange { .. }
+            | Action::StopSending
+            | Action::StopSpeech
+            | Action::AlertAdult(_)
+    )
+}
+
 pub(crate) enum Entry {
     Accepted,
     AwaitApproval,
@@ -244,6 +260,7 @@ impl<B: Board> Robot<B> {
                     routes: Routes::default(),
                     next: None,
                     settings: BTreeMap::new(),
+                    authors: BTreeMap::new(),
                     calm: false,
                     address: None,
                 };
@@ -268,15 +285,18 @@ impl<B: Board> Robot<B> {
         };
         align(&mut robot.gate, &robot.record, &mut robot.codes);
         for game in stored.games {
-            let slot = Slot::restore(
+            let restored = Slot::restore(
                 game,
                 profile.capabilities,
                 profile.draw,
                 robot.slot_limits(),
                 robot.registry.clone(),
-            )?;
-            robot.shelve(slot)?;
+            );
+            if let Ok(slot) = restored {
+                robot.shelve(slot)?;
+            }
         }
+        robot.keep_next();
         robot.current = robot.record.next.clone();
         robot.event(Event::Ready)?;
         Ok(robot)
@@ -311,15 +331,30 @@ impl<B: Board> Robot<B> {
             .active()
             .map(|game| game.manifest().id.clone())
             .ok_or(Trouble::Launch)?;
+        self.brief(&mut slot);
+        let settings = self.record.settings.get(&id);
+        if let Some(settings) = settings.filter(|_| slot.tuning().is_some()) {
+            slot.tune(QuizConfig::try_from(*settings)?)?;
+        }
+        match self.shelves.iter_mut().find(|shelf| shelf.id == id) {
+            Some(shelf) => shelf.slot = slot,
+            None => self.shelves.push(Shelf { id, slot }),
+        }
+        Ok(())
+    }
+
+    fn brief(&mut self, slot: &mut Slot<'_>) {
         slot.handle(Event::TimeAdvanced {
             now_ms: self.board.now_ms(),
         });
-        align(&mut slot, &self.record, &mut self.codes);
-        if let Some(config) = self.record.settings.get(&id) {
-            slot.tune(QuizConfig::try_from(*config)?)?;
+        align(slot, &self.record, &mut self.codes);
+    }
+
+    fn keep_next(&mut self) {
+        let next = self.record.next.as_deref();
+        if next.is_none_or(|id| self.slot(id).is_none()) {
+            self.record.next = self.shelves.first().map(|shelf| shelf.id.clone());
         }
-        self.shelves.push(Shelf { id, slot });
-        Ok(())
     }
 
     fn save(&mut self) -> Result<(), Trouble> {
@@ -356,6 +391,10 @@ impl<B: Board> Robot<B> {
 
     fn broadcast(&mut self, event: Event) {
         for shelf in &mut self.shelves {
+            let known = shelf.slot.snapshot().incident;
+            if known.is_some_and(|incident| event == Event::CriticalIncident(incident)) {
+                continue;
+            }
             let step = shelf.slot.handle(event);
             if self.current.as_deref() == Some(&shelf.id) {
                 self.actions
@@ -369,14 +408,14 @@ impl<B: Board> Robot<B> {
         match event {
             Event::HostReady(_) | Event::LinkLost { .. } => {
                 self.broadcast(event);
-                return Ok(());
+                return self.share_alert(None);
             }
             Event::ProtectionRestored | Event::CriticalIncident(_) => {
                 self.broadcast(event);
                 self.tell_gate(event);
                 return self.follow_gate();
             }
-            Event::WakeGesture if !self.is_playing() => {
+            Event::WakeGesture if self.shelves.iter().all(|shelf| at_rest(&shelf.slot)) => {
                 self.current.clone_from(&self.record.next);
             }
             _ => {}
@@ -389,7 +428,21 @@ impl<B: Board> Robot<B> {
         if let Some(step) = shelf.and_then(|shelf| shelf.slot.handle(event)) {
             self.actions.extend(step.actions.iter().copied());
         }
-        Ok(())
+        self.share_alert(None)
+    }
+
+    fn share_alert(&mut self, raised: Option<CriticalIncident>) -> Result<(), Trouble> {
+        let mut incidents = self.shelves.iter().map(|s| s.slot.snapshot().incident);
+        let raised = raised.or_else(|| incidents.find_map(|incident| incident));
+        match raised {
+            Some(incident) if self.gate.snapshot().incident.is_none() => {
+                let event = Event::CriticalIncident(incident);
+                self.broadcast(event);
+                self.tell_gate(event);
+                self.follow_gate()
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn mic_closed(&mut self, listen_id: ListenId) {
@@ -426,9 +479,6 @@ impl<B: Board> Robot<B> {
     }
 
     fn follow_gate(&mut self) -> Result<(), Trouble> {
-        if self.gate.access().controllers().is_empty() {
-            self.tell_gate(Event::Access(AccessEvent::ConfirmedLocalReset));
-        }
         let access = self.gate.access();
         let host = access.host();
         self.record.devices.retain(|device| {
@@ -654,6 +704,9 @@ impl<B: Board> Robot<B> {
 
     fn check_install(&self, install: &Install) -> Result<(), Trouble> {
         self.check_change(&install.id, install.expected, install.interrupt)?;
+        if self.gate.snapshot().incident.is_some() {
+            return Err(Trouble::Launch);
+        }
         if install.size > self.profile.file {
             return Err(Trouble::Size);
         }
@@ -698,6 +751,12 @@ impl<B: Board> Robot<B> {
     ) -> Result<Status, Trouble> {
         self.tick();
         let by = self.controller(key).ok_or(Trouble::Access)?;
+        let done = self.carry_out(by, request, file);
+        done.and(self.share_alert(None))?;
+        Ok(self.status())
+    }
+
+    fn carry_out(&mut self, by: u16, request: Request, file: Vec<u8>) -> Result<(), Trouble> {
         match request {
             Request::Status => {}
             Request::JoinWifi { ssid, password } => self.join_wifi(&ssid, &password)?,
@@ -742,11 +801,9 @@ impl<B: Board> Robot<B> {
                 id,
                 expected,
                 interrupt,
-            } => self.remove_game(by, &id, expected, interrupt)?,
+            } => self.remove_game(&id, expected, interrupt)?,
             Request::Next(id) => {
-                self.slot(&id)
-                    .and_then(Slot::active)
-                    .ok_or(Trouble::Changed)?;
+                self.slot(&id).ok_or(Trouble::Changed)?;
                 self.record.next = Some(id);
                 self.save()?;
             }
@@ -767,7 +824,7 @@ impl<B: Board> Robot<B> {
             }
             Request::Notices { .. } => self.learn_notices(&file)?,
         }
-        Ok(self.status())
+        Ok(())
     }
 
     fn join_wifi(&mut self, ssid: &str, password: &str) -> Result<(), Trouble> {
@@ -779,10 +836,10 @@ impl<B: Board> Robot<B> {
         self.save()
     }
 
-    fn stop_game(&mut self) -> Result<(), Trouble> {
-        let current = self.current.as_deref();
+    fn stop_games(&mut self) -> Result<(), Trouble> {
         for shelf in &mut self.shelves {
-            if Some(shelf.id.as_str()) == current && playing(&shelf.slot) {
+            if !at_rest(&shelf.slot) {
+                self.actions.retain(only_stops);
                 shelf
                     .slot
                     .stop(|game, action| self.board.perform(game, action))?;
@@ -794,76 +851,48 @@ impl<B: Board> Robot<B> {
     fn install(&mut self, by: u16, install: &Install, file: Vec<u8>) -> Result<(), Trouble> {
         self.check_install(install)?;
         let id = &install.id;
-        let package = Package::verify(file.as_slice())?;
+        let package = match self.slot(id) {
+            Some(installed) => installed.prepare(file.as_slice())?,
+            None => Package::verify(file.as_slice())?,
+        };
         if Hex(package.fingerprint()) != install.fingerprint || package.manifest().id != *id {
             return Err(Trouble::Damaged);
         }
+        let author = Hex(package.author_key());
         drop(package);
+        if *self.record.authors.get(id).unwrap_or(&author) != author {
+            return Err(Trouble::Author);
+        }
         self.board
             .store(File::Staged(id), &file)
             .map_err(|_| Trouble::Storage)?;
-        self.stop_game()?;
+        self.stop_games()?;
+        let mut slot = Slot::new(
+            id,
+            self.profile.capabilities,
+            self.profile.draw,
+            self.slot_limits(),
+            self.registry.clone(),
+        )?;
+        self.brief(&mut slot);
         let by = Reauthenticated(DeviceId(by));
-        let board = &mut self.board;
-        match self.shelves.iter_mut().find(|shelf| shelf.id == *id) {
-            Some(shelf) => {
-                shelf
-                    .slot
-                    .install(by, file, |game, action| board.perform(game, action))?;
-                if let Some(settings) = self.record.settings.get(id) {
-                    shelf.slot.tune(QuizConfig::try_from(*settings)?)?;
-                }
-            }
-            None => {
-                let mut slot = Slot::new(
-                    id,
-                    self.profile.capabilities,
-                    self.profile.draw,
-                    self.slot_limits(),
-                    self.registry.clone(),
-                )?;
-                slot.handle(Event::TimeAdvanced {
-                    now_ms: self.board.now_ms(),
-                });
-                align(&mut slot, &self.record, &mut self.codes);
-                slot.install(by, file, |game, action| self.board.perform(game, action))?;
-                self.shelves.push(Shelf {
-                    id: id.clone(),
-                    slot,
-                });
-            }
-        }
+        let launched = slot.install(by, file, |game, action| self.board.perform(game, action));
+        self.share_alert(slot.snapshot().incident)?;
+        launched?;
         self.board.promote(id).map_err(|_| Trouble::Storage)?;
-        if self.record.next.is_none() {
-            self.record.next = Some(id.clone());
-        }
+        self.shelve(slot)?;
+        self.record.authors.insert(id.clone(), author);
+        self.keep_next();
         self.save()
     }
 
-    fn remove_game(
-        &mut self,
-        by: u16,
-        id: &str,
-        expected: Hex,
-        interrupt: bool,
-    ) -> Result<(), Trouble> {
+    fn remove_game(&mut self, id: &str, expected: Hex, interrupt: bool) -> Result<(), Trouble> {
         self.check_change(id, Some(expected), interrupt)?;
-        self.stop_game()?;
-        let by = Reauthenticated(DeviceId(by));
-        for shelf in self.shelves.iter_mut().filter(|shelf| shelf.id == id) {
-            shelf
-                .slot
-                .remove(by, |game, action| self.board.perform(game, action))?;
-        }
-        self.record.settings.remove(id);
-        if self.record.next.as_deref() == Some(id) {
-            self.record.next = self
-                .shelves
-                .iter()
-                .find(|shelf| shelf.slot.active().is_some())
-                .map(|shelf| shelf.id.clone());
-        }
+        self.stop_games()?;
         self.board.erase_game(id).map_err(|_| Trouble::Storage)?;
+        self.shelves.retain(|shelf| shelf.id != id);
+        self.record.settings.remove(id);
+        self.keep_next();
         self.save()
     }
 
@@ -875,9 +904,13 @@ impl<B: Board> Robot<B> {
         let stored = self.board.store(File::Notices, bytes);
         let mut enforced = Ok(());
         for shelf in &mut self.shelves {
+            let was_playing = playing(&shelf.slot);
             let result = shelf
                 .slot
                 .enforce(&next, |game, action| self.board.perform(game, action));
+            if was_playing && !playing(&shelf.slot) {
+                self.actions.retain(only_stops);
+            }
             enforced = enforced.and(result);
         }
         self.recall_unfinished = stored.is_err() || enforced.is_err();

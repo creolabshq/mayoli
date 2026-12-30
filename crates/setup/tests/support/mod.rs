@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use mayoli_core::{Action, DrawStrategy, Event, TargetCapabilities};
+use mayoli_core::{Action, ActionFailure, DrawStrategy, Event, TargetCapabilities};
 use mayoli_modules::{Error, Package};
 use mayoli_setup::robot::{Board, File, Profile, Robot, Stored};
 use mayoli_setup::{Service, Trouble};
@@ -21,6 +21,7 @@ pub struct Flash {
     pub games: BTreeMap<String, Vec<u8>>,
     pub staged: Option<Vec<u8>>,
     pub broken: bool,
+    pub stuck: bool,
 }
 
 pub struct Bench {
@@ -29,6 +30,9 @@ pub struct Bench {
     home: SocketAddr,
     pub screen: Option<String>,
     pub silent: bool,
+    pub dark: bool,
+    pub asleep: bool,
+    pub jammed_mic: bool,
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -64,27 +68,45 @@ impl Board for Bench {
 
     fn promote(&mut self, game: &str) -> io::Result<()> {
         let mut flash = lock(&self.flash);
+        if flash.stuck {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         let file = flash.staged.take().ok_or(io::ErrorKind::NotFound)?;
         flash.games.insert(game.to_owned(), file);
         Ok(())
     }
 
     fn erase_game(&mut self, game: &str) -> io::Result<()> {
-        lock(&self.flash).games.remove(game);
+        let mut flash = lock(&self.flash);
+        if flash.stuck {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        flash.games.remove(game);
         Ok(())
     }
 
     fn perform(&mut self, _game: &Package<'_>, action: Action) -> Result<(), Error> {
         match action {
             Action::Speak { .. } if self.silent => Err(Error::Launch),
+            Action::SetIndicator { .. } if self.dark => Err(Error::Launch),
+            Action::CloseMic { .. } if self.jammed_mic => Err(Error::Shutdown),
             _ => Ok(()),
         }
     }
 }
 
 pub fn settle(robot: &mut Robot<Bench>) -> Result<(), Trouble> {
-    while let Some(action) = robot.next_action() {
+    while !robot.board().asleep {
+        let Some(action) = robot.next_action() else {
+            break;
+        };
         match action {
+            Action::SetIndicator { action_id, .. } if robot.board().dark => {
+                robot.event(Event::ActionFailed {
+                    action_id,
+                    reason: ActionFailure::IndicatorDisplay,
+                })?;
+            }
             Action::Speak { action_id, .. }
             | Action::SetIndicator { action_id, .. }
             | Action::OpenMic { action_id, .. }
@@ -145,6 +167,9 @@ impl Toy {
             home,
             screen: None,
             silent: false,
+            dark: false,
+            asleep: false,
+            jammed_mic: false,
         };
         let robot = Arc::new(Mutex::new(Robot::open(bench, profile, stored)?));
         let awake = Arc::new(AtomicBool::new(true));

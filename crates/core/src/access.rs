@@ -184,11 +184,12 @@ impl Access {
             Configuration::Revoke(link) => self.set_grant(link, false),
             Configuration::Remove(device) => {
                 let controlled = self.controllers.remove(&device);
-                if self.host == Some(device) {
+                if !controlled && self.host != Some(device) {
+                    return Err(StepNotice::AccessDenied);
+                }
+                if self.host == Some(device) || self.controllers.is_empty() {
                     self.revoke_voice();
                     self.host = None;
-                } else if !controlled {
-                    return Err(StepNotice::AccessDenied);
                 }
                 Ok(())
             }

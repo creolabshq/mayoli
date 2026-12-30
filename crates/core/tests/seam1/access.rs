@@ -293,4 +293,15 @@ fn removing_a_device_ends_its_rights_and_its_game_but_keeps_the_others() {
         configure(CONTROLLER, Configuration::SelectHost(CONTROLLER)),
     );
     target.step(configure(SECOND, Configuration::SelectHost(SECOND)));
+    let (host, invitation) = (REMOTE, CodeId(4));
+    target.step(configure(
+        SECOND,
+        Configuration::InviteHost { host, invitation },
+    ));
+    target.step(Event::Access(AccessEvent::HostConfirmed {
+        host,
+        invitation,
+    }));
+    target.step(remove(SECOND));
+    assert_eq!(target.core.access().host(), None);
 }

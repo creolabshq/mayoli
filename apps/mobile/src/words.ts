@@ -17,7 +17,7 @@ export const troubles: Record<Trouble, string> = {
   changed: "Le robot a changé depuis. Vérifiez, puis réessayez.",
   damaged: "Ce fichier est abîmé ou n’est pas un jeu Mayoli signé.",
   contract: "Ce robot ne sait pas encore faire tourner ce jeu.",
-  author: "Un autre auteur a signé le jeu installé. Retirez-le avant d’installer celui-ci.",
+  author: "Un autre auteur a déjà signé ce jeu sur ce robot. Lui seul peut le mettre à jour.",
   version: "Le robot a déjà cette version ou une plus récente.",
   capability: "Il manque au robot du matériel pour ce jeu.",
   size: "Ce fichier est trop lourd.",
@@ -77,6 +77,8 @@ export const changeText = ({ plan }: Change) => {
       return `Retirer l’accès de « ${plan.name} »`;
   }
 };
+
+export const languageName = (code: string) => (code === "fr" ? "français" : code);
 
 export const megabytes = (size: number) =>
   `${(size / 1_000_000).toLocaleString("fr-FR", { maximumFractionDigits: 2 })} Mo`;

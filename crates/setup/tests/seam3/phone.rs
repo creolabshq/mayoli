@@ -257,11 +257,12 @@ impl Phone {
     }
 
     pub fn pair(&self, home: &Home, code: &str) -> Result {
-        self.send(Command::Pair {
+        let pairing = self.ask(Command::Pair {
             address: Some(home.setup_address.to_string()),
             code: code.to_owned(),
             name: "Téléphone de Camille".to_owned(),
-        })
+        });
+        pairing.map(drop)
     }
 
     pub fn robot(&self, home: &Home, expected: impl Fn(&RobotView) -> bool) -> Result<RobotView> {

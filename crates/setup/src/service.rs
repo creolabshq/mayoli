@@ -15,7 +15,12 @@ use crate::wire::{Answer, Envelope, Welcome};
 const POLL: Duration = Duration::from_millis(50);
 const VISITORS: usize = 8;
 
-type Visitors = Arc<Mutex<Vec<Arc<TcpStream>>>>;
+struct Visitor {
+    stream: TcpStream,
+    known: AtomicBool,
+}
+
+type Visitors = Arc<Mutex<Vec<Arc<Visitor>>>>;
 
 pub struct Service {
     open: Arc<AtomicBool>,
@@ -27,7 +32,7 @@ impl Drop for Service {
     fn drop(&mut self) {
         self.open.store(false, Ordering::Release);
         for visitor in lock(&self.visitors).iter() {
-            drop(visitor.shutdown(Shutdown::Both));
+            drop(visitor.stream.shutdown(Shutdown::Both));
         }
         if let Some(porter) = self.porter.take() {
             drop(porter.join());
@@ -51,21 +56,30 @@ impl Service {
                     thread::sleep(POLL);
                     continue;
                 };
-                let stream = Arc::new(stream);
-                let mut present = lock(&admitted);
-                present.retain(|visitor| Arc::strong_count(visitor) > 1);
-                if present.len() >= VISITORS || stream.set_nonblocking(false).is_err() {
-                    continue;
-                }
-                let Ok(line) = stream.try_clone().map_err(|_| Trouble::Unreachable) else {
+                let Ok(line) = stream
+                    .set_nonblocking(false)
+                    .and_then(|()| stream.try_clone())
+                else {
                     continue;
                 };
-                present.push(stream.clone());
+                let mut present = lock(&admitted);
+                present.retain(|visitor| Arc::strong_count(visitor) > 1);
+                if present.len() >= VISITORS {
+                    let stranger = |visitor: &Arc<Visitor>| !visitor.known.load(Ordering::Acquire);
+                    let Some(oldest) = present.iter().position(stranger) else {
+                        continue;
+                    };
+                    drop(present.remove(oldest).stream.shutdown(Shutdown::Both));
+                }
+                let visitor = Arc::new(Visitor {
+                    stream,
+                    known: AtomicBool::new(false),
+                });
+                present.push(visitor.clone());
                 drop(present);
                 let robot = robot.clone();
                 thread::spawn(move || {
-                    let _present = stream;
-                    Line::new(line).and_then(|line| visit(line, &robot))
+                    Line::new(line).and_then(|line| visit(line, &visitor.known, &robot))
                 });
             }
         });
@@ -77,12 +91,18 @@ impl Service {
     }
 }
 
-fn visit<B: Board>(mut line: Line, robot: &Mutex<Robot<B>>) -> Result<(), Trouble> {
+fn visit<B: Board>(
+    mut line: Line,
+    known: &AtomicBool,
+    robot: &Mutex<Robot<B>>,
+) -> Result<(), Trouble> {
     let secret = lock(robot).secret();
     match line.purpose()? {
         Purpose::Session => {
             let (channel, peer) = Channel::answer(line, &secret)?;
-            session(channel, &Hex(peer.to_bytes()), robot)
+            let key = Hex(peer.to_bytes());
+            known.store(lock(robot).admitted(&key).is_ok(), Ordering::Release);
+            session(channel, &key, robot)
         }
         purpose => {
             let (id, code) = lock(robot).take_attempt(purpose).unzip();
@@ -91,6 +111,7 @@ fn visit<B: Board>(mut line: Line, robot: &Mutex<Robot<B>>) -> Result<(), Troubl
             let id = id.ok_or(Trouble::Gesture)?;
             let key = Hex(peer.to_bytes());
             let entry = lock(robot).introduce(id, key, &name);
+            known.store(entry.is_ok(), Ordering::Release);
             let admitted = match entry {
                 Ok(Entry::Accepted) => Ok(Welcome::Accepted),
                 Ok(Entry::AwaitApproval) => {

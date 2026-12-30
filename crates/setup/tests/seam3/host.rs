@@ -1,11 +1,12 @@
 use std::thread;
 
-use mayoli_core::{DeviceId, VoiceLink};
+use mayoli_core::{DeviceId, Event, VoiceLink};
 use mayoli_setup::adult::{Command, join_as_host};
 use mayoli_setup::{Network, Routes, StaticSecret, Status, Trouble};
 
 use crate::Result;
-use crate::phone::{Home, Phone};
+use crate::changes::{echo, install};
+use crate::phone::{Home, Phone, QUIZ, home_wifi};
 use crate::support::lock;
 
 pub fn authorize(phone: &Phone, home: &Home, network: Network) -> Result<VoiceLink> {
@@ -137,7 +138,7 @@ fn withdrawing_the_voice_stops_the_microphone_at_once() -> Result {
     let phone = Phone::new()?;
     home.joined_by(&phone)?;
     let link = authorize(&phone, &home, Network::Lan)?;
-    phone.ask(crate::changes::install(&home, crate::phone::QUIZ)?)?;
+    phone.ask(install(&home, QUIZ)?)?;
     phone.installed(&home, "bebes-animaux")?;
     home.play(link)?;
     phone.status(&home, |status| status.listening)?;
@@ -149,5 +150,72 @@ fn withdrawing_the_voice_stops_the_microphone_at_once() -> Result {
     let status = phone.status(&home, |status| !status.listening)?;
     assert_eq!(status.routes, Routes::default());
     assert!(!status.host_ready);
+    Ok(())
+}
+
+#[test]
+fn a_failed_listening_sign_cuts_the_voice_of_every_game_until_a_new_consent() -> Result {
+    let mut home = Home::new()?;
+    let phone = Phone::new()?;
+    home.joined_by(&phone)?;
+    phone.ask(home_wifi(&home))?;
+    let link = authorize(&phone, &home, Network::Lan)?;
+    let file = echo(1, 4, false)?;
+    let path = phone.write("echo.mayoli", &file)?;
+    phone.ask(Command::Import { path })?;
+    phone.ask(install(&home, QUIZ)?)?;
+    phone.ask(install(&home, &file)?)?;
+    phone.installed(&home, "echo")?;
+
+    lock(&home.toy.robot).board().dark = true;
+    home.play(link)?;
+    let status = phone.status(&home, |status| status.alert)?;
+    assert_eq!(status.routes, Routes::default());
+    lock(&home.toy.robot).board().dark = false;
+    phone.ask(Command::ChooseNext {
+        robot: home.key(),
+        game: "echo".to_owned(),
+    })?;
+    home.play(link)?;
+    assert!(!phone.online(&home)?.playing);
+
+    home.event(Event::ProtectionRestored)?;
+    let repaired = phone.status(&home, |status| !status.alert)?;
+    assert_eq!(repaired.routes, Routes::default());
+    home.restart()?;
+    let status = phone.status(&home, |status| status.revision != repaired.revision)?;
+    assert_eq!(status.routes, Routes::default());
+    let link = authorize(&phone, &home, Network::Lan)?;
+    home.play(link)?;
+    phone.status(&home, |status| status.listening)?;
+    Ok(())
+}
+
+#[test]
+fn a_listening_sign_that_fails_during_an_installation_cuts_the_voice_too() -> Result {
+    let home = Home::new()?;
+    let phone = Phone::new()?;
+    home.joined_by(&phone)?;
+    authorize(&phone, &home, Network::Lan)?;
+    lock(&home.toy.robot).board().dark = true;
+    phone.ask(install(&home, QUIZ)?)?;
+    let status = phone.status(&home, |status| status.alert)?;
+    assert_eq!((status.games.len(), status.routes), (0, Routes::default()));
+
+    lock(&home.toy.robot).board().dark = false;
+    let change = phone
+        .robot(&home, |robot| robot.changes.len() == 1)?
+        .changes[0]
+        .id;
+    let retry = Command::Apply {
+        robot: home.key(),
+        change,
+        stop: false,
+    };
+    phone.ask(retry.clone())?;
+    assert!(phone.online(&home)?.games.is_empty());
+    home.event(Event::ProtectionRestored)?;
+    phone.ask(retry)?;
+    phone.installed(&home, "bebes-animaux")?;
     Ok(())
 }

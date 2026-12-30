@@ -148,6 +148,48 @@ test("a recalled game shows the reason and its reference but no installation", a
   expect(sent).toEqual([]);
 });
 
+test("a game shows its facts before the transfer and never passes for a game checked by Mayoli", async () => {
+  const imported = {
+    ...sheet,
+    authorKey: "ef".repeat(32),
+    bundled: false,
+    fingerprint: "6a".repeat(32),
+  };
+  const offers = [{ fingerprint: imported.fingerprint, installed: false, trouble: null }];
+  const state = { ...withRobot({ offers }), library: [sheet, imported] };
+  await show(state, `/robot/${robot.key}/games`);
+  expect(screen.queryByRole("button", { name: "Installer" })).toBeNull();
+  await fireEvent.press(screen.getByRole("link", { name: /Voir la fiche/ }));
+  expect(screen.getByText(/français/)).toBeOnTheScreen();
+  expect(screen.getByText(/Mayoli n’a pas vérifié ce jeu/)).toBeOnTheScreen();
+  await press("Installer");
+  const plan = {
+    type: "install",
+    fingerprint: imported.fingerprint,
+    game: imported.id,
+    title: imported.title,
+    version: 2,
+    expected: null,
+  } as const;
+  const changes = [{ id: 1, plan, trouble: null }];
+  const planned = withRobot({ changes, offers }, { playing: true });
+  await publish({ ...planned, library: [sheet, imported] });
+  expect(screen.queryByRole("button", { name: "Installer" })).toBeNull();
+  await press("Arrêter et appliquer");
+  expect(sent).toEqual([
+    { type: "install", robot: robot.key, fingerprint: imported.fingerprint },
+    { type: "apply", robot: robot.key, change: 1, stop: true },
+  ]);
+});
+
+test("a phone chosen as host by another adult can only withdraw the voice", async () => {
+  const routes = { lan: true, tailscale: false };
+  await show(withRobot({}, { host: 1, routes }), `/robot/${robot.key}/voice`);
+  expect(screen.queryByRole("button", { name: /Autoriser la voix/ })).toBeNull();
+  await press("Retirer l’accord pour le réseau de la maison");
+  expect(sent).toEqual([{ type: "revoke", robot: robot.key, host: 1, network: "lan" }]);
+});
+
 test("an easier or harder quiz never asks for more questions than it has", async () => {
   const settings = {
     questions: 9,
@@ -159,13 +201,14 @@ test("an easier or harder quiz never asks for more questions than it has", async
   const games = [{ ...sheet, settings }];
   await show(withRobot({}, { games }), `/robot/${robot.key}/quiz?game=${sheet.id}`);
   await fireEvent.press(screen.getByRole("radio", { name: "Difficile" }));
+  await fireEvent.press(screen.getByRole("radio", { name: "Oui, mais sans point ensuite" }));
   await press("Enregistrer");
   expect(sent).toEqual([
     {
       type: "tune",
       robot: robot.key,
       game: sheet.id,
-      settings: { ...settings, difficulty: "hard", questions: 6 },
+      settings: { ...settings, difficulty: "hard", questions: 6, points_after_hint: 0 },
     },
   ]);
 });
