@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 getrandom.workspace = true
 mayoli-core.workspace = true
+mayoli-host.workspace = true
 mayoli-modules.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +24,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 ts-rs.workspace = true
 wat.workspace = true

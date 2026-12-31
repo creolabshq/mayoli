@@ -7,10 +7,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mayoli_core::{
-    Action, ActionFailure, DrawStrategy, Event, HostTurnRequest, TargetCapabilities,
+    Action, ActionFailure, DrawStrategy, Event, HostTurnRequest, SpokenPrompt, TargetCapabilities,
 };
 use mayoli_modules::{Error, Package};
-use mayoli_setup::robot::{Board, File, Profile, Robot, Stored};
+use mayoli_setup::robot::{Board, File, Heard, Profile, Robot, Stored};
 use mayoli_setup::{Service, Trouble};
 
 pub const WIFI_PASSWORD: &str = "wifi-de-la-maison";
@@ -40,6 +40,9 @@ pub struct Bench {
     pub hushed: bool,
     pub moved: bool,
     pub turn: Option<HostTurnRequest>,
+    pub heard: Option<Heard>,
+    pub voiced: bool,
+    pub said: Vec<SpokenPrompt>,
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -124,9 +127,11 @@ pub fn settle(robot: &mut Robot<Bench>) -> Result<(), Trouble> {
                     reason: ActionFailure::SpeechPlayback,
                 })?;
             }
-            Action::Speak { action_id, .. }
-            | Action::SetIndicator { action_id, .. }
-            | Action::OpenMic { action_id, .. } => {
+            Action::Speak { action_id, prompt } => {
+                robot.board().said.push(prompt);
+                robot.event(Event::ActionCompleted { action_id })?;
+            }
+            Action::SetIndicator { action_id, .. } | Action::OpenMic { action_id, .. } => {
                 robot.event(Event::ActionCompleted { action_id })?;
             }
             Action::HeadMotion { action_id, .. } => {
@@ -134,6 +139,12 @@ pub fn settle(robot: &mut Robot<Bench>) -> Result<(), Trouble> {
                 robot.event(Event::ActionCompleted { action_id })?;
             }
             Action::Express(_) => robot.board().moved = true,
+            Action::RequestHostTurn(_) | Action::RequestPauseCommand { .. }
+                if robot.board().voiced =>
+            {
+                let heard = robot.board().heard.take();
+                robot.ask(action, heard)?;
+            }
             Action::RequestHostTurn(turn) => robot.board().turn = Some(turn),
             Action::CloseMic {
                 listen_id: Some(id),
@@ -142,6 +153,18 @@ pub fn settle(robot: &mut Robot<Bench>) -> Result<(), Trouble> {
         }
     }
     Ok(())
+}
+
+pub fn say(robot: &mut Robot<Bench>, samples: Vec<i16>) -> Result<(), Trouble> {
+    let slot = robot.playing_slot().ok_or(Trouble::Launch)?;
+    let listen_id = slot.snapshot().active_listen_id.ok_or(Trouble::Launch)?;
+    robot.board().voiced = true;
+    robot.board().heard = Some(Heard {
+        samples: samples.into(),
+        clipped: false,
+    });
+    robot.event(Event::SpeechCaptured { listen_id })?;
+    settle(robot)
 }
 
 pub struct Toy {
@@ -197,6 +220,9 @@ impl Toy {
             hushed: false,
             moved: false,
             turn: None,
+            heard: None,
+            voiced: false,
+            said: Vec::new(),
         };
         let robot = Arc::new(Mutex::new(Robot::open(bench, profile, stored)?));
         let awake = Arc::new(AtomicBool::new(true));

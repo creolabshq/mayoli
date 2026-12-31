@@ -62,6 +62,8 @@ export const status = {
   routes: { lan: false, tailscale: false },
   revision: 7,
   hostReady: false,
+  hostTrouble: null,
+  voiceGame: null,
   listening: false,
   playing: false,
   alert: false,
@@ -84,6 +86,7 @@ export const robot = {
   changes: [],
   offers: [{ fingerprint: sheet.fingerprint, installed: false, trouble: null }],
   recallPending: false,
+  rehearsed: false,
 } satisfies RobotView;
 
 export const empty = {
@@ -93,6 +96,8 @@ export const empty = {
   trouble: null,
   busy: false,
   levels: { easy: 10, medium: 6, hard: 6 },
+  voice: { stage: "missing", received: 0, size: 1_762_885_037 },
+  awake: false,
 } satisfies State;
 
 export const withRobot = (view: Partial<RobotView>, change: Partial<Status> = {}): State => ({

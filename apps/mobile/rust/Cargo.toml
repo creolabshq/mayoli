@@ -17,8 +17,10 @@ required-features = ["bindgen"]
 
 [features]
 bindgen = ["uniffi/cargo-metadata", "uniffi/cli"]
+voice = ["mayoli-host/embedded"]
 
 [dependencies]
+mayoli-host.workspace = true
 mayoli-modules.workspace = true
 mayoli-setup.workspace = true
 serde_json.workspace = true

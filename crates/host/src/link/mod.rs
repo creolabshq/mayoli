@@ -1,12 +1,15 @@
 mod wire;
 
 use std::io::{ErrorKind, Read, Write};
+use std::num::NonZeroU64;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mayoli_core::{
-    Action, Core, Event, HostProposal, ListenId, Route, StepOutput, TurnStageKind, VoiceLink,
+    Action, Core, Event, HostProposal, HostTurnRequest, ListenId, PhaseKind, QuestionId, ReplyId,
+    RequestAttempt, Route, StepOutput, TargetCapabilities, TurnContext, TurnStageKind, VoiceLink,
+    confirm_correct,
 };
-use mayoli_modules::MAX_COMPUTED_BYTES;
+use mayoli_modules::{Game, MAX_COMPUTED_BYTES, Package};
 use snow::{Builder, HandshakeState, TransportState};
 pub use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
@@ -69,8 +72,67 @@ impl Recording {
         })
     }
 
+    pub fn rehearsal(
+        package: &Package<'_>,
+        destination: VoiceLink,
+        capabilities: TargetCapabilities,
+    ) -> Result<(Action, Self), Error> {
+        let (phase, question, turn, reply) = match &package.manifest().game {
+            Game::Quiz { animals, .. } => {
+                let question = QuestionId(animals.first().ok_or(Error::Game)?.id);
+                let reply = confirm_correct(question).ok_or(Error::Game)?;
+                (PhaseKind::InQuestion, Some(question), None, reply)
+            }
+            Game::Dialogue { turns, .. } => {
+                let prompt = ReplyId(turns.first().ok_or(Error::Game)?.prompt);
+                (PhaseKind::Dialogue, None, Some(0), prompt)
+            }
+        };
+        let clip = package.clip(reply).ok_or(Error::Game)?;
+        let pcm = |byte: u8| (i16::from(byte) - 128) * 256;
+        let samples = clip.iter().zip(clip.iter().skip(1).chain(clip.last()));
+        let samples = samples.flat_map(|(&now, &next)| {
+            let (now, next) = (pcm(now), pcm(next));
+            [now, now / 2 + next / 2]
+        });
+        let listen_id = ListenId::new(NonZeroU64::MAX);
+        let action = Action::RequestHostTurn(HostTurnRequest {
+            destination,
+            listen_id,
+            attempt: RequestAttempt::Initial,
+            context: TurnContext {
+                phase,
+                dialogue_turn: turn,
+                current_question: question,
+                question_index: 0,
+                total_questions: 1,
+                score: 0,
+                attempts_used: 0,
+                attempts_remaining: 1,
+                hints_used: 0,
+                hints_remaining: 0,
+                max_points_this_question: 1,
+                awaiting_confirmation: false,
+                capabilities,
+            },
+            previous_rejection: None,
+        });
+        let recording = Self {
+            destination,
+            listen_id,
+            samples: Mutex::new(Zeroizing::new(samples.take(MAX_SAMPLES).collect())),
+            clipped: false,
+            cancel: Cancel::default(),
+        };
+        Ok((action, recording))
+    }
+
     pub fn handle(&self, step: &StepOutput) {
-        if step.actions.iter().any(|action| match action {
+        self.follow(&step.actions);
+    }
+
+    pub fn follow<'a>(&self, actions: impl IntoIterator<Item = &'a Action>) {
+        if actions.into_iter().any(|action| match action {
             Action::StopSending => true,
             Action::ClearExchange { listen_id } => listen_id.is_none_or(|id| id == self.listen_id),
             _ => false,

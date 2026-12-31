@@ -5,7 +5,7 @@ use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::ExitCode;
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use mayoli_core::GameVisibility;
@@ -55,7 +55,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let game = Package::verify(GAME).map_err(|error| format!("{error:?}"))?;
     let fingerprint = game.fingerprint();
     let service = Arc::new(Service {
-        engines: OnceLock::new(),
+        engines: Arc::default(),
         game,
     });
     let loading = service.clone();

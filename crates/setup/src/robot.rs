@@ -1,3 +1,5 @@
+mod voice;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 
@@ -14,12 +16,15 @@ use zeroize::Zeroize;
 use crate::Trouble;
 use crate::channel::Purpose;
 use crate::wire::{
-    Candidate, Device, Envelope, Install, Installed, Invitation, Limits, Network, Request, Routes,
-    Status, voice_link,
+    Candidate, Device, Envelope, Install, Installed, Invitation, Limits, NETWORKS, Network,
+    Request, Routes, Status, voice_link,
 };
 
+pub use voice::Heard;
+pub(crate) use voice::Visit;
+use voice::Voice;
+
 const ATTEMPTS: u8 = 3;
-const NETWORKS: [Network; 2] = [Network::Lan, Network::Tailscale];
 const LONGEST_NAME: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -224,6 +229,17 @@ fn only_stops(action: &Action) -> bool {
     )
 }
 
+fn queue<'a>(
+    waiting: &mut VecDeque<Action>,
+    voice: &mut Voice,
+    actions: impl IntoIterator<Item = &'a Action>,
+) {
+    for action in actions {
+        voice.follow(action);
+        waiting.push_back(*action);
+    }
+}
+
 pub(crate) enum Entry {
     Accepted,
     AwaitApproval,
@@ -243,6 +259,7 @@ pub struct Robot<B> {
     unfinished: Option<Slot<'static>>,
     current: Option<String>,
     actions: VecDeque<Action>,
+    voice: Voice,
 }
 
 impl<B: Board> Robot<B> {
@@ -286,6 +303,7 @@ impl<B: Board> Robot<B> {
             unfinished: None,
             current: None,
             actions: VecDeque::new(),
+            voice: Voice::default(),
         };
         align(&mut robot.gate, &robot.record, &mut robot.codes);
         for game in stored.games {
@@ -398,6 +416,7 @@ impl<B: Board> Robot<B> {
             self.save().unwrap_or_default();
         }
         self.finish_launch().unwrap_or_default();
+        self.watch_host();
     }
 
     fn tell_gate(&mut self, event: Event) -> Option<StepNotice> {
@@ -412,8 +431,8 @@ impl<B: Board> Robot<B> {
             }
             let step = shelf.slot.handle(event);
             if self.current.as_deref() == Some(&shelf.id) {
-                self.actions
-                    .extend(step.iter().flat_map(|step| step.actions.iter().copied()));
+                let actions = step.iter().flat_map(|step| &step.actions);
+                queue(&mut self.actions, &mut self.voice, actions);
             }
         }
     }
@@ -446,7 +465,7 @@ impl<B: Board> Robot<B> {
             .iter_mut()
             .find(|shelf| Some(shelf.id.as_str()) == current);
         if let Some(step) = shelf.and_then(|shelf| shelf.slot.handle(event)) {
-            self.actions.extend(step.actions.iter().copied());
+            queue(&mut self.actions, &mut self.voice, &step.actions);
         }
     }
 
@@ -469,7 +488,7 @@ impl<B: Board> Robot<B> {
         for shelf in &mut self.shelves {
             if Some(shelf.id.as_str()) == current {
                 if let Some(step) = shelf.slot.mic_closed(listen_id) {
-                    self.actions.extend(step.actions.iter().copied());
+                    queue(&mut self.actions, &mut self.voice, &step.actions);
                 }
             }
         }
@@ -522,9 +541,11 @@ impl<B: Board> Robot<B> {
         for shelf in &mut self.shelves {
             let actions = align(&mut shelf.slot, &self.record, &mut self.codes);
             if self.current.as_deref() == Some(&shelf.id) {
-                self.actions.extend(actions);
+                queue(&mut self.actions, &mut self.voice, &actions);
             }
         }
+        let access = self.gate.access();
+        self.voice.withdraw(|link| access.allows(link));
         self.save()
     }
 
@@ -849,6 +870,7 @@ impl<B: Board> Robot<B> {
                 self.save()?;
             }
             Request::Notices { .. } => self.learn_notices(&file)?,
+            Request::Rehearse => {}
         }
         Ok(())
     }
@@ -877,9 +899,10 @@ impl<B: Board> Robot<B> {
         for shelf in &mut self.shelves {
             if !at_rest(&shelf.slot) {
                 self.actions.retain(only_stops);
-                shelf
-                    .slot
-                    .stop(|game, action| self.board.perform(game, action))?;
+                shelf.slot.stop(|game, action| {
+                    self.voice.follow(&action);
+                    self.board.perform(game, action)
+                })?;
             }
         }
         Ok(())
@@ -942,9 +965,10 @@ impl<B: Board> Robot<B> {
         let mut enforced = Ok(());
         for shelf in &mut self.shelves {
             let was_playing = playing(&shelf.slot);
-            let result = shelf
-                .slot
-                .enforce(&next, |game, action| self.board.perform(game, action));
+            let result = shelf.slot.enforce(&next, |game, action| {
+                self.voice.follow(&action);
+                self.board.perform(game, action)
+            });
             if was_playing && !playing(&shelf.slot) {
                 self.actions.retain(only_stops);
             }
@@ -959,7 +983,7 @@ impl<B: Board> Robot<B> {
     }
 
     fn status(&self) -> Status {
-        let snapshot = self.playing_slot().map(Slot::snapshot);
+        let snapshot = self.voice_slot().map(Slot::snapshot);
         let window = self.window.as_ref();
         Status {
             devices: self.record.devices.clone(),
@@ -967,6 +991,8 @@ impl<B: Board> Robot<B> {
             routes: self.record.routes,
             revision: self.gate.access().revision(),
             host_ready: snapshot.is_some_and(|s| s.connected.is_some()),
+            host_trouble: self.voice.trouble,
+            voice_game: self.voice_game(),
             listening: snapshot.is_some_and(|s| s.mic == MicState::Open),
             playing: self.is_playing(),
             alert: self.gate.snapshot().incident.is_some(),

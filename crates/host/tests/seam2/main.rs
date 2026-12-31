@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use mayoli_host::{Error, Host, Model};
+use mayoli_host::models::Model;
+use mayoli_host::{Error, Host};
 
 #[test]
 fn only_one_game_can_hold_the_engines() {
@@ -15,6 +16,8 @@ fn only_one_game_can_hold_the_engines() {
 #[test]
 fn a_truncated_or_modified_model_never_reaches_an_engine() {
     let model = Model {
+        name: "",
+        url: "",
         size: 3,
         sha256: [0; 32],
     };
@@ -247,7 +250,7 @@ fn an_interruption_during_inference_discards_even_a_valid_choice() {
     assert!(text.as_bytes().iter().all(|&b| b == 0));
 }
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "embedded"))]
 mod local;
 
 mod link;

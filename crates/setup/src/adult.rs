@@ -1,31 +1,40 @@
 mod library;
+mod models;
 mod state;
+mod voice;
 
+use std::borrow::Cow;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mayoli_core::QuizConfig;
-use mayoli_modules::{Hex, Registry, Target};
+use mayoli_host::line::{DECISION_LIMIT, lock};
+use mayoli_host::models::Model;
+use mayoli_modules::{Hex, Package, Registry, Target};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::channel::{Channel, Line, Purpose};
-use crate::service::lock;
 use crate::wire::{Answer, Envelope, Install, Request, Status, Trouble, Welcome};
 use crate::{PORT, hostname};
 use library::Library;
-pub use state::{Change, Command, Offer, Pairing, Plan, Reach, RobotView, Sheet, State};
+use models::Models;
+pub use state::{
+    Change, Command, Offer, Pairing, Plan, Reach, RobotView, Sheet, Stage, State, Voice,
+};
+pub use voice::VoiceHost;
+use voice::{Call, Desk};
 
 pub const ROBOT_WIFI: &str = "Mayoli-";
 pub const ROBOT_ADDRESS: &str = "192.168.4.1";
 const POLL: Duration = Duration::from_secs(2);
 const DIAL: Duration = Duration::from_secs(2);
-const SLOW: Duration = Duration::from_secs(60);
+const SLOW: Duration = DECISION_LIMIT.saturating_add(Duration::from_secs(10));
 const APPROVAL: Duration = Duration::from_secs(130);
 
 pub trait Platform: Send + Sync + 'static {
@@ -35,6 +44,15 @@ pub trait Platform: Send + Sync + 'static {
     fn join_wifi(&self, prefix: &str, password: &str) -> bool;
     fn leave_wifi(&self);
     fn changed(&self, state: &str);
+    fn download(&self, url: &str, file: &Path) -> Result<(), Trouble>;
+    fn stop_download(&self);
+    fn free_memory(&self) -> u64;
+    fn engines(&self, models: &Path) -> Result<VoiceHost, mayoli_host::Error>;
+}
+
+pub struct Folders {
+    pub games: PathBuf,
+    pub models: PathBuf,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +60,7 @@ pub struct Catalog {
     pub mayoli_key: [u8; 32],
     pub game: &'static [u8],
     pub notices: Option<&'static [u8]>,
+    pub models: &'static [Model],
 }
 
 enum Message {
@@ -50,17 +69,21 @@ enum Message {
     Waiting(u32, Option<Line>),
     Joined(u32, Result<(Hex, String), Trouble>),
     Linked(Hex, Result<Channel, Trouble>),
+    Prepared(Result<(), Trouble>),
+    Voice,
     Close,
 }
 
 pub struct Adult {
     inbox: Sender<Message>,
     state: Arc<Mutex<String>>,
+    desk: Arc<Desk>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Drop for Adult {
     fn drop(&mut self) {
+        self.desk.close();
         drop(self.inbox.send(Message::Close));
     }
 }
@@ -69,16 +92,19 @@ impl Adult {
     pub fn open(
         platform: Arc<dyn Platform>,
         catalog: Catalog,
-        folder: PathBuf,
+        folders: Folders,
     ) -> Result<Self, Trouble> {
         let (inbox, messages) = channel();
         let state = Arc::new(Mutex::new(String::new()));
-        let mut worker = Worker::open(platform, catalog, folder, inbox.clone(), state.clone())?;
+        let mut worker = Worker::open(platform, catalog, folders, inbox.clone(), state.clone())?;
+        let desk = worker.desk.clone();
+        desk.open();
         worker.publish();
         let worker = Some(thread::spawn(move || worker.run(&messages)));
         Ok(Self {
             inbox,
             state,
+            desk,
             worker,
         })
     }
@@ -94,7 +120,19 @@ impl Adult {
     }
 
     pub fn set_visible(&self, visible: bool) -> Result<(), Trouble> {
-        self.tell(Message::Visible(visible))
+        if visible {
+            self.desk.open();
+            return self.tell(Message::Visible(true));
+        }
+        let erasure = self.desk.close();
+        let told = self.tell(Message::Visible(false));
+        erasure.finish();
+        told
+    }
+
+    pub fn run_out_of_memory(&self) -> Result<(), Trouble> {
+        self.desk.run_out_of_memory();
+        self.tell(Message::Voice)
     }
 
     pub fn state(&self) -> String {
@@ -132,15 +170,20 @@ struct Contact {
     reach: Reach,
     link: Option<Channel>,
     dialing: bool,
+    rehearsed: Option<u16>,
 }
 
 impl SavedRobot {
-    fn call(&self, secret: &StaticSecret) -> Result<Channel, Trouble> {
-        let robot = PublicKey::from(self.key.0);
+    fn addresses(&self) -> impl Iterator<Item = String> {
         let known = self.status.as_ref().and_then(|s| s.address.clone());
         [known, Some(self.address.clone()), Some(hostname(&self.key))]
             .into_iter()
             .flatten()
+    }
+
+    fn call(&self, secret: &StaticSecret) -> Result<Channel, Trouble> {
+        let robot = PublicKey::from(self.key.0);
+        self.addresses()
             .find_map(|address| Channel::call(dial(&address).ok()?, secret, &robot).ok())
             .ok_or(Trouble::Unreachable)
     }
@@ -153,6 +196,7 @@ impl Contact {
             reach: Reach::Searching,
             link: None,
             dialing: false,
+            rehearsed: None,
         }
     }
 
@@ -214,6 +258,7 @@ impl Status {
     fn at_rest(self) -> Self {
         Self {
             host_ready: false,
+            host_trouble: None,
             listening: false,
             playing: false,
             candidate: None,
@@ -272,6 +317,8 @@ struct Worker {
     last_change: u32,
     contacts: Vec<Contact>,
     library: Library,
+    models: Models,
+    desk: Arc<Desk>,
     registry: Registry,
     notices: Option<&'static [u8]>,
     saved: Zeroizing<Vec<u8>>,
@@ -289,7 +336,7 @@ impl Worker {
     fn open(
         platform: Arc<dyn Platform>,
         catalog: Catalog,
-        folder: PathBuf,
+        folders: Folders,
         outbox: Sender<Message>,
         published: Arc<Mutex<String>>,
     ) -> Result<Self, Trouble> {
@@ -306,12 +353,27 @@ impl Worker {
                 last_change: 0,
             },
         };
+        let secret = StaticSecret::from(saved.secret);
+        let models = Models::open(
+            platform.clone(),
+            folders.models,
+            catalog.models,
+            outbox.clone(),
+        )?;
+        let desk = Arc::new(Desk::new(
+            platform.clone(),
+            models.folder.clone(),
+            secret.clone(),
+            outbox.clone(),
+        ));
         let mut worker = Self {
             platform,
-            secret: saved.secret.into(),
+            secret,
             last_change: saved.last_change,
             contacts: saved.robots.iter().cloned().map(Contact::new).collect(),
-            library: Library::open(folder, catalog.game)?,
+            library: Library::open(folders.games, catalog.game)?,
+            models,
+            desk,
             registry,
             notices: catalog.notices,
             saved: stored.unwrap_or_default(),
@@ -340,6 +402,8 @@ impl Worker {
                     return self.platform.leave_wifi();
                 }
                 Ok(Message::Linked(key, link)) => self.linked(key, link),
+                Ok(Message::Prepared(result)) => self.prepared(result),
+                Ok(Message::Voice) => {}
                 Ok(message) => {
                     self.receive(message);
                     self.poll();
@@ -349,8 +413,50 @@ impl Worker {
             if let Err(trouble) = self.persist() {
                 self.trouble = Some(trouble);
             }
+            self.attend_robots();
             self.publish();
         }
+    }
+
+    fn prepared(&mut self, result: Result<(), Trouble>) {
+        match self.models.finish(result) {
+            Err(trouble) => self.trouble = Some(trouble),
+            Ok(()) if self.desk.has_failed() => self.desk.retry(),
+            Ok(()) => {}
+        }
+        if self.visible {
+            self.models.resume();
+        }
+    }
+
+    fn attend_robots(&mut self) {
+        let mut calls = Vec::new();
+        if self.models.stored() {
+            let indices = 0..self.contacts.len();
+            calls.extend(indices.filter_map(|index| self.voice_call(index)));
+        }
+        self.desk.serve(calls, |game| {
+            let file = self.library.read(game).ok();
+            Package::verify(file.map_or(self.library.bundled.into(), Cow::Owned)).ok()
+        });
+    }
+
+    fn is_host(&self, index: usize) -> bool {
+        let status = self.contacts[index].robot.status.as_ref();
+        let host = status.and_then(|status| status.host);
+        host.is_some() && host == self.own_id(index)
+    }
+
+    fn voice_call(&self, index: usize) -> Option<Call> {
+        let robot = &self.contacts[index].robot;
+        let status = robot.status.as_ref().filter(|_| self.is_host(index))?;
+        let links = status.voice_links();
+        (!links.is_empty()).then_some(Call {
+            robot: robot.key,
+            addresses: robot.addresses().collect(),
+            links,
+            game: status.voice_game?,
+        })
     }
 
     fn poll(&mut self) {
@@ -404,6 +510,9 @@ impl Worker {
                 self.visible = visible;
                 if !visible {
                     self.hang_up();
+                    self.models.pause();
+                } else {
+                    self.models.resume();
                 }
             }
             Message::Joined(attempt, Ok((key, address))) => {
@@ -423,7 +532,7 @@ impl Worker {
             Message::Waiting(attempt, line) => {
                 self.follow_pairing(attempt, Pairing::Waiting, line);
             }
-            Message::Linked(..) | Message::Close => {}
+            Message::Linked(..) | Message::Prepared(_) | Message::Voice | Message::Close => {}
         }
     }
 
@@ -814,6 +923,29 @@ impl Worker {
                 QuizConfig::try_from(settings).map_err(|_| Trouble::Settings)?;
                 let index = self.contact(robot)?;
                 self.ask(index, Request::Tune(game, settings), consent, &[])
+            }
+            Command::PrepareVoice => {
+                self.models.prepare();
+                Ok(())
+            }
+            Command::StopPreparing => {
+                self.models.stop();
+                Ok(())
+            }
+            Command::ImportVoice { paths } => self
+                .models
+                .import(paths.into_iter().map(PathBuf::from).collect()),
+            Command::RetryVoice => {
+                self.desk.retry();
+                Ok(())
+            }
+            Command::Rehearse { robot } => {
+                let index = self.contact(robot)?;
+                self.contacts[index].rehearsed = None;
+                let host = self.status(index)?.host;
+                self.ask(index, Request::Rehearse, consent, &[])?;
+                self.contacts[index].rehearsed = host;
+                Ok(())
             }
             Command::SetCalm { robot, calm } => {
                 let index = self.contact(robot)?;

@@ -8,6 +8,7 @@ use mayoli_core::{
     DrawStrategy, Event, GameVisibility, ListenId, ListeningIndicator, PhaseKind, Reauthenticated,
     RequestAttempt, Route, StepNotice, StepOutput, TargetCapabilities, VoiceLink,
 };
+use mayoli_host::line::DECISION_LIMIT;
 use mayoli_host::link::Recording;
 use mayoli_modules::{Error, Gesture, Limits, Package, Registry, Slot, Target as Platform};
 
@@ -26,7 +27,6 @@ pub const INTEGRATED: VoiceLink = VoiceLink {
     host: THIS_COMPUTER,
     route: Route::Lan,
 };
-const DECISION_LIMIT_MS: u64 = 60_000;
 
 pub fn remote(route: Route) -> VoiceLink {
     VoiceLink {
@@ -253,7 +253,7 @@ impl<D: Devices> Target<D> {
             listen_id,
             attempt,
         }) = self.asked.as_ref()
-            && now_ms.saturating_sub(at_ms) >= DECISION_LIMIT_MS
+            && Duration::from_millis(now_ms.saturating_sub(at_ms)) >= DECISION_LIMIT
         {
             self.advance(Event::HostTimeout { listen_id, attempt });
         }

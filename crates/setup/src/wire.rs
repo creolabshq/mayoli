@@ -35,6 +35,13 @@ pub enum Trouble {
     Settings,
     Launch,
     Planned,
+    Host,
+    Busy,
+    Memory,
+    Engine,
+    Models,
+    Game,
+    Download,
 }
 
 impl fmt::Display for Trouble {
@@ -68,6 +75,20 @@ impl From<Error> for Trouble {
     }
 }
 
+impl From<mayoli_host::Error> for Trouble {
+    fn from(error: mayoli_host::Error) -> Self {
+        use mayoli_host::Error::*;
+        match error {
+            Busy => Self::Busy,
+            OutOfMemory => Self::Memory,
+            InvalidModel => Self::Models,
+            Game => Self::Game,
+            Link => Self::Unreachable,
+            Engine | Interrupted | InvalidInput | Malformed => Self::Engine,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +96,8 @@ pub enum Network {
     Lan,
     Tailscale,
 }
+
+pub(crate) const NETWORKS: [Network; 2] = [Network::Lan, Network::Tailscale];
 
 impl From<Network> for Route {
     fn from(network: Network) -> Self {
@@ -170,6 +193,11 @@ pub struct Status {
     #[cfg_attr(test, ts(type = "number"))]
     pub revision: u64,
     pub host_ready: bool,
+    #[serde(default)]
+    pub host_trouble: Option<Trouble>,
+    #[cfg_attr(test, ts(type = "string | null"))]
+    #[serde(default)]
+    pub voice_game: Option<Hex>,
     pub listening: bool,
     pub playing: bool,
     pub alert: bool,
@@ -186,6 +214,12 @@ pub struct Status {
 impl Status {
     pub(crate) fn game(&self, id: &str) -> Option<&Installed> {
         self.games.iter().find(|game| game.id == id)
+    }
+
+    pub(crate) fn voice_links(&self) -> Vec<VoiceLink> {
+        let allowed = NETWORKS.into_iter().filter(|&n| self.routes.allows(n));
+        let link = |network| Some(voice_link(self.host?, network));
+        allowed.filter_map(link).collect()
     }
 }
 
@@ -222,6 +256,7 @@ pub(crate) enum Request {
     Notices {
         size: usize,
     },
+    Rehearse,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -244,6 +279,7 @@ impl Request {
                 | Self::Tune(..)
                 | Self::Calm(_)
                 | Self::Notices { .. }
+                | Self::Rehearse
         )
     }
 
@@ -254,6 +290,7 @@ impl Request {
                 | Self::Install(_)
                 | Self::RemoveGame { .. }
                 | Self::Notices { .. }
+                | Self::Rehearse
         )
     }
 }

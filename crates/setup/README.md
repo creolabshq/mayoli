@@ -9,7 +9,7 @@
 | `Service` | TCP service in front of a `Robot` |
 | `examples/robot.rs` | Simulated robot for the apps |
 
-The voice link stays in [`mayoli-host`](../host/README.md). This protocol never carries sound or transcripts.
+The voice link stays in [`mayoli-host`](../host/README.md). A phone that hosts the voice opens it on the same port, but the setup sessions never carry sound or transcripts.
 
 ## Transport
 
@@ -18,6 +18,7 @@ The robot listens on TCP port 47152 (`PORT`). Each frame starts with a big-endia
 - **Joining.** A gesture on the robot opens a window of two minutes and three attempts. [SPAKE2](https://www.rfc-editor.org/rfc/rfc9382.html) turns the six-digit code into a key, so someone on the network cannot test codes offline. That key protects a [Noise](https://noiseprotocol.org/noise.html) `XXpsk0` handshake in which both sides learn their long-term X25519 key. The first device gets access at once. The next ones wait for the approval of a device that already has access.
 - **Voice host.** An adult invites a host from the app. The code appears in the app, not on the robot. The host proves it with `adult::join_as_host`, waits for the approval and gets no configuration right.
 - **Sessions.** Known devices use Noise `IK`. The robot checks the access again for every request.
+- **Voice.** After one `Purpose::Voice` frame, the connection carries the `mayoli-host` handshake and its 80-byte frames. The robot accepts only its chosen host, on a route that the adult allowed. The address of the local interface decides the route. Loopback counts as the home network.
 - **Files.** The robot accepts or refuses the size, the space and a recalled file before the bytes travel. It verifies the package, its author and its version before it stops a game or touches the installed one.
 
 ## Adult side
@@ -32,6 +33,17 @@ The robot applies an access, voice or settings decision first and stores it next
 
 `Catalog::notices` holds the recall list signed by Mayoli. The app sends the same bytes until `Status::notices` reaches their revision.
 
+### Phone as voice host
+
+A paired phone becomes the host with `Command::SelectHost` and its own ID. `join_as_host` is only for a device without configuration rights.
+
+- `Command::PrepareVoice` downloads the files of `Catalog::models` through `Platform::download`, which appends to the given file from its current length. `Command::ImportVoice` takes files from the phone. Both keep a file only after its SHA-256 matches.
+- `Adult` loads the engines when the files are ready, the app is visible, and a robot that chose this phone has an allowed route and a game. It opens one voice connection per robot. They share one `Host`, so a second game gets `Trouble::Busy`.
+- `set_visible(false)` cuts the connections at once and then waits up to 20 seconds, until the engines have erased the turn. Call it off the main thread and keep the process awake until it returns.
+- Call `run_out_of_memory` for a system warning. It frees both engines until `Command::RetryVoice`. The setup sessions stay open.
+- `Platform::free_memory` returns the bytes that this process may still take. The engines need 1.5 GB to load. They stop below 100 MB. Both values are provisional until real phones are measured.
+- Keep the screen on while `State::awake` is true.
+
 ## Robot side
 
 Implement `Board` for the screen, the Wi-Fi, the flash and the game actions. `Robot` owns the only `Core` that decides on access and copies its decisions to each game `Slot`.
@@ -42,9 +54,10 @@ Implement `Board` for the screen, the Wi-Fi, the flash and the game actions. `Ro
 - Send the host, link, gesture and action events to `Robot::event`. Drain `next_action` after each event and after each network request.
 - Close the microphone, then call `mic_closed`. No game starts while a microphone has not confirmed that it is closed.
 - A game that reports an incident cuts the voice for all games. Only `ProtectionRestored` and a new consent bring it back.
+- After `SpeechCaptured`, pass each `RequestHostTurn` or `RequestPauseCommand` to `Robot::ask`, with the samples the first time and `None` for a retry. The robot sends the turn, watches the 60-second limit and gives the answer to its game. It also erases the recording when the core asks for it. `Request::Rehearse` runs the same path with a synthetic clip of the game and a closed microphone, and never touches a game.
 - Call `pairing_gesture`, `withdraw_voice` and `reset` only for a gesture on the robot.
 - Advertise `hostname(&key)` with mDNS. The apps try it when the last address stops answering.
 
 ## Tests
 
-`cargo test -p mayoli-setup` runs Couture 3 against a simulated robot over real sockets. Its library tests also write the TypeScript types to `apps/mobile/src/native/generated`. Commit them with the Rust change.
+`cargo test -p mayoli-setup` runs Couture 3 against a simulated robot over real sockets. The voice tests replace both engines with stubs. To hear the real ones, follow the [mobile guide](../../apps/mobile/README.md#jouer-une-partie-sans-robot). Its library tests also write the TypeScript types to `apps/mobile/src/native/generated`. Commit them with the Rust change.

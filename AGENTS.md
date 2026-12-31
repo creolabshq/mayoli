@@ -10,8 +10,8 @@ The host workspace uses edition 2024 and resolver 3. `rust-toolchain.toml` selec
 
 - `crates/core` (`mayoli-core`): `#![no_std]`, zero-allocation, zero-dependency shared game core. Owns official game state (`Core`), validates every host `EffectBatch` atomically before applying it once, and emits platform-agnostic `Action`s. Keep hardware drivers, clocks, RNG syscalls, UI crates, and AI models out of `crates/core`.
 - `crates/modules` (`mayoli-modules`) verifies and activates signed games with `no_std` and `alloc`. The default `cli` feature also builds the offline author tool `mayoli-module`. Disable default features on embedded targets.
-- `crates/host` (`mayoli-host`) runs a French voice turn locally. Share one `Host` across connections and hold its `Game` for the whole game. Bind each connection to the approved `VoiceLink`. Use `Module::from_package` with the verified game, the current request context and `Capture::computed` for `Game::turn`. Pass `Action::RequestPauseCommand` to `Game::pause_command` without any quiz context. Feed the result to `Slot::handle` for signed games or `Core::handle` for a standalone core. See [the adapter contract and model setup](crates/host/README.md) for new adapters such as #59.
-- `crates/setup` (`mayoli-setup`) holds the encrypted setup protocol between adult apps and a robot. `adult::Adult` runs in the apps, `robot::Robot` behind `Service` on the target. Read [its guide](crates/setup/README.md) before #55, #57 or any change to pairing, access or file transfer.
+- `crates/host` (`mayoli-host`) runs a French voice turn locally. Share one `Host` across connections and hold its `Game` for the whole game. Bind each connection to the approved `VoiceLink`. Use `Module::from_package` with the verified game, the current request context and `Capture::computed` for `Game::turn`. Pass `Action::RequestPauseCommand` to `Game::pause_command` without any quiz context. Feed the result to `Slot::handle` for signed games or `Core::handle` for a standalone core. Reuse `line.rs` for the connection of an adapter and `models.rs` for the model files. See [the adapter contract and model setup](crates/host/README.md).
+- `crates/setup` (`mayoli-setup`) holds the encrypted setup protocol between adult apps and a robot. `adult::Adult` runs in the apps, `robot::Robot` behind `Service` on the target. `adult/voice.rs` and `robot/voice.rs` are the two ends of a voice hosted by a phone. Read [its guide](crates/setup/README.md) before #55, #57 or any change to pairing, access or file transfer.
 - `apps/mobile` is the Expo app for iOS and Android. `apps/mobile/rust` (`mayoli-mobile`) is its UniFFI bridge and the only workspace crate that allows `unsafe`, for the generated bindings.
 - `apps/k151` (`mayoli-k151`) exercises the shared core with a simulated host. Keep its board interface, fixed signs, calibration checks, measurements and tests portable. Keep Xtensa-only crates in `[workspace] exclude`. `apps/k151/firmware` has its own Cargo workspace, configuration and lockfiles. It owns the ESP-IDF FFI and the drivers in `board/`.
 - `apps/desktop` (`mayoli-desktop`) is the Rune mini-app that plays without a robot. It runs the same `Slot`, signed game and `Host` as the other targets. See [its rules](#desktop-app) before changing it for #55 and [its French guide](apps/desktop/README.md) for use and packaging.
@@ -44,8 +44,10 @@ The host workspace uses edition 2024 and resolver 3. `rust-toolchain.toml` selec
 ## Mobile app
 
 - Keep keys, network, signatures, recalls and planned changes in Rust. The TypeScript code sends a `Command` and shows a `State`. Add a screen need to `crates/setup/src/adult`, run `pnpm bindings`, then use the generated type.
-- Keep the phone a configuration tool until #59. Never add a microphone permission, a background mode or a call to `Slot::compute`. `android.blockedPermissions` in `app.json` removes `RECORD_AUDIO` even if a dependency asks for it.
-- For #59 add the native `Transcriber` and `Judge` behind `mayoli-mobile`, join the robot as a host with `adult::join_as_host` and offer this phone in `src/app/robot/[key]/voice.tsx`, which hides it for now. Voice data must never reach JavaScript.
+- The phone configures the robot and can host its voice. Never add a microphone permission, a background mode, a permanent service or a call to `Slot::compute`. `android.blockedPermissions` in `app.json` removes `RECORD_AUDIO` even if a dependency asks for it.
+- A phone hosts as a paired device through `Command::SelectHost`, without `adult::join_as_host`. Voice data, transcripts and verdicts must never reach JavaScript, the state or a log.
+- Report every change of visibility with `setVisible`, in order, on the serial queue of the native module. `setVisible(false)` returns after the engines have erased the turn. iOS needs `beginBackgroundTask` until then, or it suspends the app with the turn in memory.
+- The `voice` feature of `mayoli-mobile` links the engines. `scripts/worktree.mjs` turns it on with the CMake and bindgen settings of each platform. Workspace commands leave it off, so they need no CMake.
 - `Catalog::notices` is empty until Mayoli signs its first recall list. Replace `NOTICES` in `apps/mobile/rust/src/lib.rs` with those bytes. The recall key is still the development key of the bundled game.
 - `Platform::load` fails when the vault is locked. Never turn that failure into an empty vault, because the phone would lose its identity.
 - Take colors and fonts from `src/theme.ts` and texts from `src/words.ts`. The grays are placeholders. Keep brand colors, drawings and icons out of the repository.
@@ -87,7 +89,12 @@ sh crates/host/tests/seam2/fixtures.sh
 cargo +1.85.0 check --locked -p mayoli-host --features native --all-targets
 cargo clippy -p mayoli-host --all-targets --features native -- -D warnings
 cargo test -p mayoli-host --features native --test seam2 -- --nocapture --test-threads=1
+cargo +1.85.0 check --locked -p mayoli-host --features embedded --all-targets
+cargo clippy -p mayoli-host --all-targets --features embedded -- -D warnings
+cargo test -p mayoli-host --features embedded --test seam2 -- --nocapture --test-threads=1
 ```
+
+The `embedded` engines run on phones, in the process of the app.
 
 ### Couture 3
 
@@ -113,7 +120,7 @@ pnpm ios
 pnpm android --release
 ```
 
-Only the Android release build runs R8. It needs the keep rules in `modules/mayoli/android/proguard-rules.pro`. After a change to `modules/mayoli`, `apps/mobile/rust` or a screen, also pair the built app with `pnpm robot` on both systems. Check the largest text size, reduced motion and the accessibility tree.
+Only the Android release build runs R8. It needs the keep rules in `modules/mayoli/android/proguard-rules.pro`. After a change to `modules/mayoli`, `apps/mobile/rust` or a screen, also pair the built app with `pnpm robot` on both systems. After a change to the voice, prepare the models in the app and [play a whole game](apps/mobile/README.md#jouer-une-partie-sans-robot), then leave the app during a turn and check that its memory falls. Check the largest text size, reduced motion and the accessibility tree.
 
 ### StackChan K151
 
@@ -140,4 +147,4 @@ Keep the simulated device, pairing and voice grant in `apps/k151/src/host.rs`. N
 - **Voice.** Use `TargetLink::voice_link()` for authenticated host presence and link loss. Bind each capture to its `ListenId` with `Recording::new` after the core accepts `SpeechCaptured`. Forward each subsequent `StepOutput` to `Recording::handle` before queuing work so `StopSending` and `ClearExchange` interrupt sends and erase audio. Close a blocked stream from the adapter. `RequestPauseCommand` accepts only resume and stop. On `AlertAdult`, keep voice disabled until local verification of all corrections (`ProtectionRestored`) and fresh consent.
 - **Safety & lints:** root `Cargo.toml` enforces `unsafe_code = "forbid"`, `unused_must_use = "deny"`, `let_underscore_must_use = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `dbg_macro = "deny"`, and `overflow-checks = true` in release. Keep `crates/core` strictly `#![forbid(unsafe_code)]`; confine any future OS/FFI `unsafe` to a dedicated platform crate.
 - **Tests** use one integration-test binary per crate. Reuse `crates/core/tests/support` for simulated targets, pairing and grants, and `crates/modules/tests/support` for signed game sessions. Test observable behavior through the public interfaces.
-- **Shared dependencies** belong in `[workspace.dependencies]` with `default-features = false` for portable builds. Reuse `ed25519-dalek`, `snow` (Noise KK), `x25519-dalek`, `sha2` and `zeroize`. Use `opt-level = 3` per crypto crate in development. The optional `native` feature uses `whisper-rs` for Whisper and Silero and `llama-cpp-2` for Luth in separate desktop processes. Keep engine bindings out of the core. Use `cpal`/`rubato` for microphone adapters.
+- **Shared dependencies** belong in `[workspace.dependencies]` with `default-features = false` for portable builds. Reuse `ed25519-dalek`, `snow` (Noise KK), `x25519-dalek`, `sha2` and `zeroize`. Use `opt-level = 3` per crypto crate in development. The optional `native` and `embedded` features use `whisper-rs` for Whisper and Silero and `llama-cpp-2` for Luth, in separate desktop processes or in the process of a phone app. Keep engine bindings out of the core. Use `cpal`/`rubato` for microphone adapters.

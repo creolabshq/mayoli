@@ -1,25 +1,22 @@
 use std::fmt;
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::io::{self, Read};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
-use mayoli_core::{Action, CriticalIncident, Event, HostProposal, LinkFailure, Route, VoiceLink};
-use mayoli_host::link::{Capture, FRAME, HostLink, PublicKey, Recording, StaticSecret, TargetLink};
-use mayoli_host::{Cancel, Error, Game, Host, Judge, Module, Transcriber};
-use mayoli_modules::Package;
+use mayoli_core::{Action, CriticalIncident, Event, LinkFailure, Route, VoiceLink};
+use mayoli_host::line::{
+    POLL, RETRY, TRANSFER_LIMIT, accept, greet, hang_up, host, lock, timed_out,
+};
+pub use mayoli_host::line::{Service, route_of};
+use mayoli_host::link::{FRAME, PublicKey, Recording, StaticSecret, TargetLink};
+use mayoli_host::{Error, Judge, Transcriber};
 
 use crate::target::Input;
 
 pub const PORT: u16 = 47_151;
-const HEARTBEAT: Duration = Duration::from_secs(2);
-const PRESENCE_LIMIT: Duration = Duration::from_secs(6);
-const TRANSFER_LIMIT: Duration = Duration::from_secs(5);
-const RETRY: Duration = Duration::from_secs(1);
-const POLL: Duration = Duration::from_millis(50);
 const CALLERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,17 +33,6 @@ impl fmt::Display for Trouble {
             Self::Stranger => f.write_str("L’identité de l’hôte ne correspond pas"),
             Self::Host(error) => error.fmt(f),
         }
-    }
-}
-
-pub fn route_of(ip: IpAddr) -> Option<Route> {
-    let IpAddr::V4(ip) = ip.to_canonical() else {
-        return None;
-    };
-    match ip.octets() {
-        [100, 64..=127, ..] => Some(Route::Tailscale),
-        _ if ip.is_private() || ip.is_link_local() => Some(Route::Lan),
-        _ => None,
     }
 }
 
@@ -81,39 +67,15 @@ pub struct Dial {
     pub game: [u8; 32],
 }
 
-fn deadlines(stream: &TcpStream, read: Duration) -> io::Result<()> {
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(read))?;
-    stream.set_write_timeout(Some(TRANSFER_LIMIT))
-}
-
-fn hang_up(stream: &TcpStream) {
-    drop(stream.shutdown(Shutdown::Both));
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl Dial {
     fn connect(&self) -> Result<Connection, Trouble> {
-        let unreachable = |_| Trouble::Unreachable;
-        let stranger = |_| Trouble::Stranger;
         let stream = self
             .place
             .connect(self.link.route)
             .ok_or(Trouble::Unreachable)?;
-        deadlines(&stream, PRESENCE_LIMIT).map_err(unreachable)?;
-        let mut hello = [0; 48];
-        (&stream).read_exact(&mut hello).map_err(unreachable)?;
-        let (waiting, answer) =
-            TargetLink::accept(&self.secret, &self.host, self.link, &hello).map_err(stranger)?;
-        (&stream).write_all(&answer).map_err(unreachable)?;
-        let mut confirmation = [0; 16];
-        (&stream)
-            .read_exact(&mut confirmation)
-            .map_err(unreachable)?;
-        let mut link = waiting.finish(&confirmation).map_err(stranger)?;
+        let mut link = accept(&stream, &self.secret, &self.host, &[self.link])
+            .map_err(|_| Trouble::Unreachable)?
+            .map_err(|_| Trouble::Stranger)?;
         link.select(self.game);
         Ok(Connection {
             stream: Arc::new(stream),
@@ -312,15 +274,6 @@ fn listen(
     }
 }
 
-fn timed_out(error: &io::Error) -> bool {
-    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-}
-
-pub struct Service<S, J> {
-    pub engines: OnceLock<Result<Host<S, J>, Error>>,
-    pub game: Package<'static>,
-}
-
 pub struct Door {
     pub listener: TcpListener,
     pub link: VoiceLink,
@@ -435,162 +388,5 @@ impl Door {
             visitors,
             porter: Some(porter),
         })
-    }
-}
-
-fn greet(
-    mut stream: &TcpStream,
-    link: VoiceLink,
-    secret: &StaticSecret,
-    target: &PublicKey,
-) -> Option<HostLink> {
-    stream.set_nonblocking(false).ok()?;
-    deadlines(stream, TRANSFER_LIMIT).ok()?;
-    let (waiting, hello) = HostLink::initiate(secret, target, link).ok()?;
-    stream.write_all(&hello).ok()?;
-    let mut answer = [0; 48];
-    stream.read_exact(&mut answer).ok()?;
-    let (link, confirmation) = waiting.finish(&answer).ok()?;
-    stream.write_all(&confirmation).ok()?;
-    Some(link)
-}
-
-fn send(
-    stream: &TcpStream,
-    link: &Mutex<HostLink>,
-    encrypt: impl FnOnce(&mut HostLink) -> Result<[u8; FRAME], Error>,
-) -> Result<(), Error> {
-    let mut link = lock(link);
-    let frame = encrypt(&mut link)?;
-    (&*stream).write_all(&frame).map_err(|_| Error::Link)
-}
-
-struct Turn {
-    capture: Capture,
-    cancel: Arc<Cancel>,
-}
-
-fn host<S: Transcriber + Send, J: Judge + Send>(
-    stream: &TcpStream,
-    link: HostLink,
-    service: &Service<S, J>,
-    open: &AtomicBool,
-) {
-    let link = Mutex::new(link);
-    let playing = AtomicBool::new(false);
-    let deciding = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let (turns, inbox) = channel();
-        scope.spawn(|| {
-            if decide_turns(stream, &link, service, &playing, &deciding, inbox).is_err() {
-                hang_up(stream);
-            }
-        });
-        let mut cancel = Arc::new(Cancel::default());
-        while open.load(Ordering::Acquire) {
-            let presence = match service.engines.get() {
-                Some(Ok(engines)) if !playing.load(Ordering::Acquire) => {
-                    Some(take_over(engines).map(drop))
-                }
-                Some(Ok(_)) => Some(Ok(())),
-                Some(Err(error)) => Some(Err(*error)),
-                None => None,
-            };
-            if let Some(presence) = presence {
-                let fingerprint = presence.map(|()| service.game.fingerprint());
-                if send(stream, &link, |link| link.presence(fingerprint)).is_err() {
-                    break;
-                }
-            }
-            if stream.set_read_timeout(Some(HEARTBEAT)).is_err() {
-                break;
-            }
-            match stream.peek(&mut [0]) {
-                Ok(1..) if !deciding.swap(true, Ordering::AcqRel) => {}
-                Err(error) if timed_out(&error) => continue,
-                _ => break,
-            }
-            if stream.set_read_timeout(Some(TRANSFER_LIMIT)).is_err() {
-                break;
-            }
-            let Ok(capture) = lock(&link).receive(stream) else {
-                break;
-            };
-            cancel = Arc::new(Cancel::default());
-            let turn = Turn {
-                capture,
-                cancel: cancel.clone(),
-            };
-            if turns.send(turn).is_err() {
-                break;
-            }
-        }
-        cancel.interrupt();
-        hang_up(stream);
-        drop(turns);
-    });
-}
-
-fn decide_turns<S: Transcriber, J: Judge>(
-    stream: &TcpStream,
-    link: &Mutex<HostLink>,
-    service: &Service<S, J>,
-    playing: &AtomicBool,
-    deciding: &AtomicBool,
-    turns: Receiver<Turn>,
-) -> Result<(), Error> {
-    let Ok(engines) = service.engines.wait() else {
-        return Ok(());
-    };
-    let mut game = None;
-    for mut turn in turns {
-        if game.is_none() {
-            match take_over(engines) {
-                Ok(started) => {
-                    playing.store(true, Ordering::Release);
-                    game = Some(started);
-                }
-                Err(error) => {
-                    deciding.store(false, Ordering::Release);
-                    send(stream, link, |link| link.presence(Err(error)))?;
-                    continue;
-                }
-            }
-        }
-        let game = game.as_mut().ok_or(Error::Engine)?;
-        let decision = decide(game, &service.game, &mut turn).map_err(|error| match error {
-            Error::Engine => Error::Malformed,
-            error => error,
-        });
-        deciding.store(false, Ordering::Release);
-        send(stream, link, |link| {
-            link.reply(turn.capture.action, decision)
-        })?;
-    }
-    Ok(())
-}
-
-fn take_over<S, J>(engines: &Host<S, J>) -> Result<Game<'_, S, J>, Error> {
-    for _ in 0..10 {
-        match engines.start() {
-            Err(Error::Busy) => thread::sleep(POLL),
-            started => return started,
-        }
-    }
-    engines.start()
-}
-
-fn decide<S: Transcriber, J: Judge>(
-    game: &mut Game<'_, S, J>,
-    package: &Package<'_>,
-    turn: &mut Turn,
-) -> Result<HostProposal, Error> {
-    let action = turn.capture.action;
-    match action {
-        Action::RequestHostTurn(request) => {
-            let module = Module::from_package(package, request.context, &turn.capture.computed)?;
-            game.turn(request, &module, turn.capture.input(), &turn.cancel)
-        }
-        _ => game.pause_command(action, turn.capture.input(), &turn.cancel),
     }
 }

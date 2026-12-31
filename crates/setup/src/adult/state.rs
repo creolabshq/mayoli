@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use ts_rs::TS;
 
-use super::Worker;
+use super::voice::Readiness;
+use super::{Contact, Worker};
 use crate::wire::{Network, Status, Trouble};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -125,6 +126,16 @@ pub enum Command {
         robot: Hex,
         calm: bool,
     },
+    PrepareVoice,
+    StopPreparing,
+    ImportVoice {
+        paths: Vec<String>,
+    },
+    RetryVoice,
+    Rehearse {
+        #[cfg_attr(test, ts(type = "string"))]
+        robot: Hex,
+    },
 }
 
 impl Command {
@@ -154,7 +165,12 @@ impl Command {
             | Self::Cancel { .. }
             | Self::ChooseNext { .. }
             | Self::Tune { .. }
-            | Self::SetCalm { .. } => return None,
+            | Self::SetCalm { .. }
+            | Self::PrepareVoice
+            | Self::StopPreparing
+            | Self::ImportVoice { .. }
+            | Self::RetryVoice
+            | Self::Rehearse { .. } => return None,
         })
     }
 }
@@ -297,6 +313,7 @@ pub struct RobotView {
     pub changes: Vec<Change>,
     pub offers: Vec<Offer>,
     pub recall_pending: bool,
+    pub rehearsed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +322,28 @@ pub struct Levels {
     pub easy: u8,
     pub medium: u8,
     pub hard: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "camelCase")]
+pub enum Stage {
+    Missing,
+    Preparing,
+    Stored,
+    Loading,
+    Ready,
+    Failed(Trouble),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct Voice {
+    pub stage: Stage,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub received: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +355,8 @@ pub struct State {
     pub trouble: Option<Trouble>,
     pub busy: bool,
     pub levels: Levels,
+    pub voice: Voice,
+    pub awake: bool,
 }
 
 impl State {
@@ -350,9 +391,24 @@ impl State {
                     offers: library.iter().filter_map(offer).collect(),
                     recall_pending: status.map_or(0, |status| status.notices)
                         < worker.registry.revision(),
+                    rehearsed: contact.rehearsed.is_some()
+                        && contact.rehearsed == status.and_then(|status| status.host),
                 }
             })
             .collect();
+        let preparing = worker.models.preparing();
+        let stage = match worker.desk.readiness() {
+            _ if preparing => Stage::Preparing,
+            _ if !worker.models.stored() => Stage::Missing,
+            Readiness::Idle => Stage::Stored,
+            Readiness::Loading => Stage::Loading,
+            Readiness::Ready => Stage::Ready,
+            Readiness::Failed(trouble) => Stage::Failed(trouble),
+        };
+        let hosts_a_game = |(index, contact): (usize, &Contact)| {
+            let playing = |status: &Status| status.playing;
+            worker.is_host(index) && contact.robot.status.as_ref().is_some_and(playing)
+        };
         let questions = |level| questions_for_difficulty_count(level) as u8;
         Self {
             robots,
@@ -365,6 +421,12 @@ impl State {
                 medium: questions(Difficulty::Medium),
                 hard: questions(Difficulty::Hard),
             },
+            voice: Voice {
+                stage,
+                received: worker.models.received(),
+                size: worker.models.size(),
+            },
+            awake: preparing || worker.contacts.iter().enumerate().any(hosts_a_game),
         }
     }
 }

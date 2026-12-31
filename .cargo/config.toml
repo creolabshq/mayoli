@@ -10,4 +10,5 @@ check-nostd = "check -p mayoli-core -p mayoli-modules --no-default-features --ta
 lint-nostd = "clippy -p mayoli-core -p mayoli-modules --no-default-features --target riscv32imac-unknown-none-elf -- -D warnings"
 
 [env]
+"CMAKE_PROJECT_whisper.cpp_INCLUDE" = { value = "crates/host/whisper.cmake", relative = true }
 TS_RS_EXPORT_DIR = { value = "apps/mobile/src/native/generated", relative = true }

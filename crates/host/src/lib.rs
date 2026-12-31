@@ -1,4 +1,11 @@
+#[cfg(feature = "embedded")]
+extern crate self as mayoli_host;
+
+#[cfg(feature = "embedded")]
+pub mod embedded;
+pub mod line;
 pub mod link;
+pub mod models;
 mod module;
 #[cfg(feature = "native")]
 pub mod native;
@@ -9,12 +16,9 @@ use mayoli_core::{
     Action, BatchRejection, Command, EffectBatch, HostProposal, HostTurnRequest, PhaseKind, Verdict,
 };
 use std::fmt::{self, Write};
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use zeroize::{Zeroize, Zeroizing};
-
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -66,26 +70,6 @@ impl Text {
     }
 }
 
-pub struct Model {
-    pub size: u64,
-    pub sha256: [u8; 32],
-}
-
-impl Model {
-    pub fn verify(&self, mut source: impl Read) -> Result<(), Error> {
-        let mut hash = Sha256::new();
-        let size = std::io::copy(
-            &mut source.by_ref().take(self.size.saturating_add(1)),
-            &mut hash,
-        )
-        .map_err(|_| Error::InvalidModel)?;
-        if size != self.size || hash.finalize()[..] != self.sha256 {
-            return Err(Error::InvalidModel);
-        }
-        Ok(())
-    }
-}
-
 pub struct Host<S, J>(Mutex<(S, J)>);
 
 pub struct Game<'a, S, J>(MutexGuard<'a, (S, J)>);
@@ -108,7 +92,7 @@ pub const MAX_TEXT: usize = 2048;
 
 #[derive(Default)]
 pub struct Cancel {
-    interrupted: AtomicBool,
+    interrupted: Arc<AtomicBool>,
     #[cfg(feature = "native")]
     process: Mutex<Option<native::Process>>,
 }
@@ -120,6 +104,10 @@ impl Cancel {
         if let Ok(mut process) = self.process.lock() {
             drop(process.take());
         }
+    }
+
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        self.interrupted.clone()
     }
 
     pub fn check(&self) -> Result<(), Error> {
@@ -183,6 +171,24 @@ pub trait Judge {
         choices: u8,
         cancel: &Cancel,
     ) -> Result<u8, Error>;
+}
+
+impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
+    fn french(&mut self, pcm: &[i16], cancel: &Cancel) -> Result<Transcript, Error> {
+        (**self).french(pcm, cancel)
+    }
+}
+
+impl<T: Judge + ?Sized> Judge for Box<T> {
+    fn choose(
+        &mut self,
+        instructions: &str,
+        words: &str,
+        choices: u8,
+        cancel: &Cancel,
+    ) -> Result<u8, Error> {
+        (**self).choose(instructions, words, choices, cancel)
+    }
 }
 
 impl<S: Transcriber, J: Judge> Game<'_, S, J> {

@@ -9,7 +9,7 @@ Use one `Host` per service. Load both engines before reporting readiness. Hold t
 3. Call `HostLink::receive` and match `capture.action`. For a signed game, verify the package on both peers and check that the fingerprints match when selecting the game. For `RequestHostTurn(request)`, pass the request, `Module::from_package(&package, request.context, &capture.computed)?` and `capture.input()` to `Game::turn`. `Module::quiz` is available for the standalone core. For `RequestPauseCommand`, pass the action and input to `Game::pause_command`. This request carries no quiz context. Only resume and stop can produce a proposal.
 4. Pass the action and decision, including `Err(Error::OutOfMemory)`, to `HostLink::reply`. Send its fixed 80-byte frame to `TargetLink::result` and deliver the event to `Slot::handle` or the standalone `Core::handle`. For a dialogue, the host sends a word index, uncertainty or stop. The slot rejects any extra effects and uses the signed transition table. The target derives the source from the authenticated link. A malformed choice or an unrecognized pause command triggers the core's single retry. The core checks the listen ID and attempt of `HostOutOfMemory` before applying its link loss rules. No transcript or confidence field exists in the reply.
 
-5. Report presence between turns on the same stream. The host sends `HostLink::presence` with the fingerprint of its verified game, or the reason it cannot play. The target names its own game with `TargetLink::select`. `TargetLink::result` returns `HostReady` only for the same fingerprint, `Error::Game` for another game and the host's error otherwise. Treat a missing presence as `PresenceExpired`. `apps/desktop/src/line.rs` implements both ends.
+5. Report presence between turns on the same stream. The host sends `HostLink::presence` with the fingerprint of its verified game, or the reason it cannot play. The target names its own game with `TargetLink::select`. `TargetLink::result` returns `HostReady` only for the same fingerprint, `Error::Game` for another game and the host's error otherwise. Treat a missing presence as `PresenceExpired`. `line.rs` holds the parts that every adapter shares: the handshake at both ends, the host loop, the engine slot and the time limits. `apps/desktop/src/line.rs` and `crates/setup` use it.
 
 Feed every subsequent `StepOutput` to `Recording::handle` before queuing work. Share the recording with the writer so the event loop can interrupt it. `StopSending` or a matching `ClearExchange` erases the samples and blocks further writes, including queued retries. Use a reliable stream with deadlines. The adapter must close the stream to unblock a pending system call. Discard the transport after a failed or interrupted write. Report transport loss separately with `LinkLost`, `target_link.voice_link()` and the observed cause.
 
@@ -19,9 +19,18 @@ For clipped, uncertain or wordless quiz input, the judge can only request a repe
 
 Use a fresh `Cancel` per turn. On interruption, call `interrupt` from the supervising thread, close any blocked transport and discard pending replies. Never log inputs, outputs or engine diagnostics. Mutable inputs and owned exchange buffers are wiped on return, including errors.
 
+## Phone engines
+
+Phones cannot start helper processes. The `embedded` feature runs Whisper and Luth in the process of the app with `embedded::load`. Both keep their weights loaded and create a new state for each turn, so nothing of a turn remains after it. The desktop binaries use the same code.
+
+- Whisper and llama.cpp each bring their own version of ggml. `whisper.cmake` renames the symbols of the Whisper copy, so one binary can hold both. `.cargo/config.toml` gives this file to CMake. Run `cargo clean -p whisper-rs-sys` after a change to it.
+- The engines run on the CPU with four threads. An ARM phone needs the `dotprod` and `fp16` instructions. Without them, `load` returns `Error::Engine`.
+- Luth checks an interruption every 32 tokens. Whisper checks it at each step of its graphs, because `whisper.cmake` passes the abort callback to its backends. The result is discarded in both cases.
+- `models.rs` holds the names, addresses, sizes and SHA-256 values of the three files for all adapters.
+
 ## Desktop engines and tests
 
-Build with `cargo build -p mayoli-host --features native`. Pass trusted absolute paths to the bundled `mayoli-whisper` and `mayoli-luth` binaries and a read-only model directory to `Whisper::load` and `Luth::load`. Each process verifies the model size and SHA-256 before use. The processes use pipes, run one inference each and exit to discard native engine state. Later turns pay the model load cost again. Keep OS crash dumps and diagnostics disabled for these processes. On mobile (#59), provide native `Transcriber` and `Judge` implementations with the same cleanup contract. Keep exchange data out of JavaScript.
+Build with `cargo build -p mayoli-host --features native`. Pass trusted absolute paths to the bundled `mayoli-whisper` and `mayoli-luth` binaries and a read-only model directory to `Whisper::load` and `Luth::load`. Each process verifies the model size and SHA-256 before use. The processes use pipes, run one inference each and exit to discard native engine state. Later turns pay the model load cost again. Keep OS crash dumps and diagnostics disabled for these processes.
 
 The default workspace tests require no models. Native builds need CMake, Clang with libclang and a C++ compiler. Use libclang 18–21. Our Rust 1.85-compatible Whisper dependency uses `bindgen` 0.71, which [misreads some C structures with Clang 22](https://github.com/rust-lang/rust-bindgen/blob/main/CHANGELOG.md#0721-2025-08-31). CI uses Ubuntu 24.04. On Linux with multiple versions installed, select a compatible one with `LIBCLANG_PATH`, for example `export LIBCLANG_PATH=/usr/lib/llvm-21/lib`.
 
@@ -34,7 +43,9 @@ curl -fL https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79
 curl -fL https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin -o target/models/ggml-silero-v6.2.0.bin
 ```
 
-Generate synthetic fixtures on macOS with the Jacques and Thomas voices and FFmpeg. Use only these fixtures in `target/voices`. Run the [Couture 2 commands](../../AGENTS.md#couture-2) from the workspace root. The audio test uses the same eight clips with and without Silero. Silero keeps the span from the first to the last speech segment, including pauses between words. The test compares recognized words to the reference, judges the verdict against what was heard, and checks the resulting effects through the shared simulated target. An award for the negated answer fails even if the recognizer dropped the negation.
+Generate synthetic fixtures on macOS with the Jacques and Thomas voices and FFmpeg. The files after `negation` are for a whole game with the [simulated robot](../../apps/mobile/README.md#jouer-une-partie-sans-robot). Use only these fixtures in `target/voices`. Run the [Couture 2 commands](../../AGENTS.md#couture-2) from the workspace root. The audio test uses the same eight clips with and without Silero. Silero keeps the span from the first to the last speech segment, including pauses between words. The test compares recognized words to the reference, judges the verdict against what was heard, and checks the resulting effects through the shared simulated target. An award for the negated answer fails even if the recognizer dropped the negation.
+
+Replace `native` with `embedded` to run the same suite with the phone engines.
 
 The native suite runs the same French cases and confirmation turn against the standalone quiz and the verified quiz package. Keep the model instructions in LF format on all platforms. Changing the line endings changes the tokens Luth receives.
 

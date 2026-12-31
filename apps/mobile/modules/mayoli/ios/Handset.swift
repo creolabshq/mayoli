@@ -2,9 +2,11 @@ import Foundation
 import LocalAuthentication
 import NetworkExtension
 import Security
+import os
 
 final class Handset: Phone, @unchecked Sendable {
   private let publish: (String) -> Void
+  private let current = OSAllocatedUnfairLock<Download?>(initialState: nil)
   private let item: [CFString: Any] = [
     kSecClass: kSecClassGenericPassword,
     kSecAttrService: "ch.creolabs.mayoli",
@@ -66,6 +68,25 @@ final class Handset: Phone, @unchecked Sendable {
 
   func changed(state: String) {
     publish(state)
+  }
+
+  func download(url: String, file: String) -> Bool {
+    guard let url = URL(string: url), let download = try? Download(file: file) else { return false }
+    current.withLock { $0 = download }
+    defer { current.withLock { $0 = nil } }
+    return download.run(url)
+  }
+
+  func stopDownload() {
+    current.withLock { $0 }?.stop()
+  }
+
+  func freeMemory() -> UInt64 {
+    #if targetEnvironment(simulator)
+      ProcessInfo.processInfo.physicalMemory
+    #else
+      UInt64(os_proc_available_memory())
+    #endif
   }
 
   private func wait(_ start: (@escaping (Bool) -> Void) -> Void) -> Bool {

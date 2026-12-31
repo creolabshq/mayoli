@@ -9,7 +9,7 @@ use crate::wire::{Status, Trouble};
 
 pub(super) struct Library {
     folder: PathBuf,
-    bundled: &'static [u8],
+    pub bundled: &'static [u8],
     sheets: Vec<Sheet>,
 }
 

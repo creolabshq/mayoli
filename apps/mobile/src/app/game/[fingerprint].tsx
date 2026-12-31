@@ -4,7 +4,7 @@ import { Linking } from "react-native";
 import { type Offer, type RobotView, type Sheet, useMayoli } from "../../native/core";
 import { Planned } from "../../robot";
 import { Action, Alert, Button, Card, Heading, Muted, Screen, Strong, Text } from "../../ui";
-import { languageName, megabytes, robotName, troubles } from "../../words";
+import { fileSize, languageName, robotName, troubles } from "../../words";
 
 const Fact = ({ name, value }: { name: string; value: string }) => (
   <Text selectable>
@@ -56,7 +56,7 @@ export default function Game() {
         <Fact name="Langue" value={languageName(sheet.language)} />
         <Fact name="Lecture" value={sheet.readingRequired ? "nécessaire" : "pas nécessaire"} />
         <Fact name="Matériel" value={sheet.hardware} />
-        <Fact name="Taille" value={megabytes(sheet.size)} />
+        <Fact name="Taille" value={fileSize(sheet.size)} />
         {!official && (
           <Text>
             La signature prouve que ce fichier vient de son auteur et n’a pas changé. Mayoli n’a pas

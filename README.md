@@ -4,7 +4,7 @@ Le premier jeu signé, [Les bébés animaux](modules/bebes-animaux/README.md), e
 Le [guide de création hors ligne](crates/modules/README.md) explique comment vérifier un fichier ou signer son propre jeu.
 
 La [mini-app pour ordinateur](apps/desktop/README.md) permet d’y jouer sans robot, avec un hôte vocal intégré.
-L’[application mobile](apps/mobile/README.md) configure le robot depuis iOS ou Android.
+L’[application mobile](apps/mobile/README.md) configure le robot depuis iOS ou Android. Le téléphone peut aussi comprendre la voix pour lui.
 
 Le [banc StackChan K151](apps/k151/README.md) réutilise le cœur Rust du jeu.
 Avant toute écriture sur un robot, vérifier le [retour au firmware officiel et la sauvegarde de la calibration](apps/k151/RECOVERY.md).

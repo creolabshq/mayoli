@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -7,13 +8,17 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use mayoli_core::{Event, VoiceLink};
+use mayoli_host::Error;
 use mayoli_modules::Hex;
-use mayoli_setup::adult::{Adult, Catalog, Command, Pairing, Platform, Reach, RobotView, State};
+use mayoli_setup::adult::{
+    Adult, Catalog, Command, Folders, Pairing, Platform, Reach, RobotView, State, VoiceHost,
+};
 use mayoli_setup::{Installed, Service, Status, Trouble};
 use tempfile::TempDir;
 
 use crate::Result;
-use crate::support::{Flash, Toy, WIFI_PASSWORD, lock};
+use crate::support::{Flash, Toy, WIFI_PASSWORD, lock, say};
+use crate::voice::{Mind, voice_models};
 
 pub const QUIZ: &[u8] = include_bytes!("../../../../modules/bebes-animaux/quiz.mayoli");
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -111,6 +116,11 @@ impl Home {
         self.event(Event::WakeGesture)
     }
 
+    pub fn say(&self, words: &str) -> Result {
+        let samples = words.encode_utf16().map(|unit| unit as i16).collect();
+        Ok(say(&mut lock(&self.toy.robot), samples)?)
+    }
+
     pub fn joined_by(&self, phone: &Phone) -> Result {
         phone.pair(self, &self.gesture()?)?;
         phone.wait(|state| state.pairing == Some(Pairing::Joined(self.key())))?;
@@ -124,6 +134,8 @@ pub struct Vault {
     pub refuses: Mutex<bool>,
     pub prompts: Mutex<Vec<String>>,
     pub robot_wifi: Mutex<bool>,
+    pub mind: Arc<Mind>,
+    pub internet: Mutex<Vec<&'static [u8]>>,
 }
 
 struct Handset {
@@ -159,6 +171,33 @@ impl Platform for Handset {
     fn changed(&self, state: &str) {
         drop(self.states.send(state.to_owned()));
     }
+
+    fn download(&self, url: &str, file: &Path) -> Result<(), Trouble> {
+        let received = std::fs::metadata(file).map_or(0, |file| file.len() as usize);
+        let part = lock(&self.vault.internet).pop().ok_or(Trouble::Download)?;
+        assert!(url.ends_with("voix.bin") || url.ends_with("jeu.bin"));
+        let mut bytes = std::fs::read(file).unwrap_or_default();
+        bytes.extend_from_slice(part);
+        assert_eq!(bytes.len(), received + part.len());
+        std::fs::write(file, bytes).map_err(|_| Trouble::Storage)
+    }
+
+    fn stop_download(&self) {}
+
+    fn free_memory(&self) -> u64 {
+        if *lock(&self.vault.mind.crowded) {
+            0
+        } else {
+            u64::MAX
+        }
+    }
+
+    fn engines(&self, models: &Path) -> Result<VoiceHost, Error> {
+        for model in voice_models() {
+            model.open(models)?;
+        }
+        Ok(self.vault.mind.host())
+    }
 }
 
 pub struct Phone {
@@ -193,8 +232,13 @@ impl Phone {
             mayoli_key: mayoli().verifying_key().to_bytes(),
             game: QUIZ,
             notices,
+            models: voice_models(),
         };
-        let adult = Adult::open(Arc::new(handset), catalog, folder.path().join("games"))?;
+        let folders = Folders {
+            games: folder.path().join("games"),
+            models: folder.path().join("models"),
+        };
+        let adult = Adult::open(Arc::new(handset), catalog, folders)?;
         Ok(Self {
             adult: Some(adult),
             states,
@@ -227,6 +271,10 @@ impl Phone {
 
     pub fn state(&self) -> Result<State> {
         Ok(serde_json::from_str(&self.adult_state())?)
+    }
+
+    pub fn run_out_of_memory(&self) -> Result {
+        Ok(self.adult()?.run_out_of_memory()?)
     }
 
     pub fn set_visible(&self, visible: bool) -> Result {

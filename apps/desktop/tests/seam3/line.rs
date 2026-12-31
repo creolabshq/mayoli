@@ -69,7 +69,7 @@ impl<S: Transcriber + Send + 'static, J: Judge + Send + 'static> Computer<S, J> 
         let listener = listen((Ipv4Addr::LOCALHOST, 0).into());
         let mut computer = Self {
             service: Arc::new(Service {
-                engines: OnceLock::from(Ok(engines)),
+                engines: Arc::new(OnceLock::from(Ok(engines))),
                 game: package(),
             }),
             address: listener.local_addr().unwrap(),

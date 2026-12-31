@@ -1,9 +1,11 @@
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
+use mayoli_host::{Error, models};
 use mayoli_modules::Package;
 use mayoli_setup::Trouble;
-use mayoli_setup::adult::{Adult, Catalog, Platform};
+use mayoli_setup::adult::{Adult, Catalog, Folders, Platform, VoiceHost};
 
 uniffi::setup_scaffolding!();
 
@@ -46,6 +48,9 @@ pub trait Phone: Send + Sync {
     fn join_wifi(&self, prefix: String, password: String) -> bool;
     fn leave_wifi(&self);
     fn changed(&self, state: String);
+    fn download(&self, url: String, file: String) -> bool;
+    fn stop_download(&self);
+    fn free_memory(&self) -> u64;
 }
 
 struct Handset(Arc<dyn Phone>);
@@ -74,6 +79,31 @@ impl Platform for Handset {
     fn changed(&self, state: &str) {
         self.0.changed(state.to_owned());
     }
+
+    fn download(&self, url: &str, file: &Path) -> Result<(), Trouble> {
+        let file = file.to_str().ok_or(Trouble::Storage)?.to_owned();
+        let downloaded = self.0.download(url.to_owned(), file);
+        downloaded.then_some(()).ok_or(Trouble::Download)
+    }
+
+    fn stop_download(&self) {
+        self.0.stop_download();
+    }
+
+    fn free_memory(&self) -> u64 {
+        self.0.free_memory()
+    }
+
+    #[cfg(feature = "voice")]
+    fn engines(&self, models: &Path) -> Result<VoiceHost, Error> {
+        let (speech, judge) = mayoli_host::embedded::load(models)?;
+        Ok(VoiceHost::new(Box::new(speech), Box::new(judge)))
+    }
+
+    #[cfg(not(feature = "voice"))]
+    fn engines(&self, _: &Path) -> Result<VoiceHost, Error> {
+        Err(Error::Engine)
+    }
 }
 
 #[derive(uniffi::Object)]
@@ -82,13 +112,22 @@ pub struct Mayoli(Adult);
 #[uniffi::export]
 impl Mayoli {
     #[uniffi::constructor]
-    pub fn open(folder: String, phone: Arc<dyn Phone>) -> Result<Arc<Self>, Failure> {
+    pub fn open(
+        games: String,
+        models: String,
+        phone: Arc<dyn Phone>,
+    ) -> Result<Arc<Self>, Failure> {
         let catalog = Catalog {
             mayoli_key: Package::verify(QUIZ).map_err(Trouble::from)?.author_key(),
             game: QUIZ,
             notices: NOTICES,
+            models: &models::ALL,
         };
-        let adult = Adult::open(Arc::new(Handset(phone)), catalog, folder.into())?;
+        let folders = Folders {
+            games: games.into(),
+            models: models.into(),
+        };
+        let adult = Adult::open(Arc::new(Handset(phone)), catalog, folders)?;
         Ok(Arc::new(Self(adult)))
     }
 
@@ -99,6 +138,10 @@ impl Mayoli {
 
     pub fn set_visible(&self, visible: bool) -> Result<(), Failure> {
         Ok(self.0.set_visible(visible)?)
+    }
+
+    pub fn run_out_of_memory(&self) -> Result<(), Failure> {
+        Ok(self.0.run_out_of_memory()?)
     }
 
     pub fn state(&self) -> String {

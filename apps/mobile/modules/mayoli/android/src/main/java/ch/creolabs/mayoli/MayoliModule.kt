@@ -4,9 +4,11 @@ import ch.creolabs.mayoli.core.Mayoli
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
+import java.util.concurrent.Executors
 
 class MayoliModule : Module() {
   private var mayoli: Mayoli? = null
+  private val visibility = Executors.newSingleThreadExecutor()
 
   override fun definition() = ModuleDefinition {
     Name("Mayoli")
@@ -16,6 +18,7 @@ class MayoliModule : Module() {
       val context = requireNotNull(appContext.reactContext)
       val opened = mayoli ?: Mayoli.open(
         File(context.noBackupFilesDir, "games").path,
+        File(context.noBackupFilesDir, "models").path,
         Handset(context, { appContext.currentActivity }) { state ->
           sendEvent("state", mapOf("state" to state))
         }
@@ -28,16 +31,23 @@ class MayoliModule : Module() {
     }
 
     OnActivityEntersForeground {
-      mayoli?.setVisible(true)
+      show(true)
     }
 
     OnActivityEntersBackground {
-      mayoli?.setVisible(false)
+      show(false)
     }
 
     OnDestroy {
-      mayoli?.close()
+      val closing = mayoli
       mayoli = null
+      visibility.execute { closing?.close() }
+      visibility.shutdown()
     }
+  }
+
+  private fun show(visible: Boolean) {
+    val shown = mayoli ?: return
+    visibility.execute { runCatching { shown.setVisible(visible) } }
   }
 }

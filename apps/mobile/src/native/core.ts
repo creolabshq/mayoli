@@ -56,5 +56,6 @@ export type { RobotView } from "./generated/RobotView";
 export type { Sheet } from "./generated/Sheet";
 export type { Status } from "./generated/Status";
 export type { Trouble } from "./generated/Trouble";
+export type { Voice } from "./generated/Voice";
 export type { Settings } from "./settings";
 export type { Command, State };

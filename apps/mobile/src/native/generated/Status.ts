@@ -5,5 +5,6 @@ import type { Installed } from "./Installed";
 import type { Invitation } from "./Invitation";
 import type { Limits } from "./Limits";
 import type { Routes } from "./Routes";
+import type { Trouble } from "./Trouble";
 
-export type Status = { devices: Array<Device>, host: number | null, routes: Routes, revision: number, hostReady: boolean, listening: boolean, playing: boolean, alert: boolean, address: string | null, candidate: Candidate | null, invitation: Invitation | null, games: Array<Installed>, next: string | null, calm: boolean, notices: number, limits: Limits, };
+export type Status = { devices: Array<Device>, host: number | null, routes: Routes, revision: number, hostReady: boolean, hostTrouble: Trouble | null, voiceGame: string | null, listening: boolean, playing: boolean, alert: boolean, address: string | null, candidate: Candidate | null, invitation: Invitation | null, games: Array<Installed>, next: string | null, calm: boolean, notices: number, limits: Limits, };

@@ -1,8 +1,8 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { homedir, platform } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const app = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -33,6 +33,31 @@ const run = (program, args, { cwd = app, env = {} } = {}) => {
 const option = (name) => options.find((o) => o.startsWith(`--${name}=`))?.slice(name.length + 3);
 const cargo = (args, env) => run("cargo", args, { cwd: root, env });
 
+const ask = (program, ...args) => execFileSync(program, args, { encoding: "utf8" }).trim();
+
+const androidSdk =
+  process.env.ANDROID_HOME ??
+  {
+    darwin: join(homedir(), "Library/Android/sdk"),
+    win32: join(process.env.LOCALAPPDATA ?? "", "Android/Sdk"),
+  }[platform()] ??
+  join(homedir(), "Android/Sdk");
+
+const buildTools = () => {
+  const env = {
+    GGML_CPU_ARM_ARCH: "armv8.2-a+dotprod+fp16",
+    GGML_CPU_REPACK: "OFF",
+    GGML_METAL: "OFF",
+  };
+  const cmake = join(androidSdk, "cmake/3.22.1/bin");
+  if (existsSync(cmake)) env.PATH = [process.env.PATH, cmake].join(delimiter);
+  if (platform() === "darwin" && !process.env.LIBCLANG_PATH) {
+    const xcode = ask("xcode-select", "-p");
+    env.LIBCLANG_PATH = join(xcode, "Toolchains/XcodeDefault.xctoolchain/usr/lib");
+  }
+  return env;
+};
+
 const compile = (triple, env) => {
   run("rustup", ["target", "add", triple]);
   cargo(
@@ -41,11 +66,13 @@ const compile = (triple, env) => {
       "--locked",
       "-p",
       "mayoli-mobile",
+      "--features",
+      "voice",
       "--target",
       triple,
       ...(release ? ["--release"] : []),
     ],
-    env,
+    { ...buildTools(), ...env },
   );
   return join(target, triple, profile);
 };
@@ -76,8 +103,17 @@ const bindings = (library, language) => {
 
 const rustForIos = () => {
   const ios = join(nativeModule, "ios");
-  const triples = ["aarch64-apple-ios-sim", "aarch64-apple-ios"];
-  const libraries = triples.map((triple) => join(compile(triple), "libmayoli_mobile.a"));
+  const libraries = [
+    ["aarch64-apple-ios-sim", "iphonesimulator"],
+    ["aarch64-apple-ios", "iphoneos"],
+  ].map(([triple, sdk]) => {
+    const sysroot = ask("xcrun", "--sdk", sdk, "--show-sdk-path");
+    const folder = compile(triple, {
+      IPHONEOS_DEPLOYMENT_TARGET: "16.4",
+      [`BINDGEN_EXTRA_CLANG_ARGS_${triple.replaceAll("-", "_")}`]: `-isysroot ${sysroot}`,
+    });
+    return join(folder, "libmayoli_mobile.a");
+  });
   const swift = bindings(libraries[0], "swift");
   const headers = join(swift, "headers");
   mkdirSync(headers);
@@ -94,30 +130,34 @@ const rustForIos = () => {
   cpSync(join(swift, "mayoli_mobile.swift"), join(ios, "generated/mayoli_mobile.swift"));
 };
 
-const androidSdk =
-  process.env.ANDROID_HOME ??
-  {
-    darwin: join(homedir(), "Library/Android/sdk"),
-    win32: join(process.env.LOCALAPPDATA ?? "", "Android/Sdk"),
-  }[platform()] ??
-  join(homedir(), "Android/Sdk");
-
 const rustForAndroid = () => {
   const generated = join(nativeModule, "android/build/generated");
-  const ndk = join(androidSdk, "ndk/27.1.12297006/toolchains/llvm/prebuilt");
-  const tools = join(
-    ndk,
-    readdirSync(ndk).find((name) => !name.startsWith(".")),
-    "bin",
+  const ndk = join(androidSdk, "ndk/27.1.12297006");
+  const prebuilt = join(ndk, "toolchains/llvm/prebuilt");
+  const toolchain = join(
+    prebuilt,
+    readdirSync(prebuilt).find((name) => !name.startsWith(".")),
   );
+  const tools = join(toolchain, "bin");
   const suffix = windows ? ".cmd" : "";
   const libraries = [
     ["aarch64-linux-android", "arm64-v8a"],
     ["x86_64-linux-android", "x86_64"],
   ].map(([triple, abi]) => {
-    const variable = `CARGO_TARGET_${triple.toUpperCase().replaceAll("-", "_")}`;
+    const name = triple.replaceAll("-", "_");
+    const variable = `CARGO_TARGET_${name.toUpperCase()}`;
+    const clang = join(tools, `${triple}29-clang${suffix}`);
     const folder = compile(triple, {
-      [`${variable}_LINKER`]: join(tools, `${triple}29-clang${suffix}`),
+      ANDROID_NDK: ndk,
+      ANDROID_PLATFORM: "android-29",
+      CMAKE_ANDROID_ARCH_ABI: abi,
+      CMAKE_ANDROID_NDK: ndk,
+      CMAKE_SYSTEM_VERSION: "29",
+      [`AR_${name}`]: join(tools, `llvm-ar${windows ? ".exe" : ""}`),
+      [`BINDGEN_EXTRA_CLANG_ARGS_${name}`]: `--target=${triple}29 --sysroot=${join(toolchain, "sysroot")}`,
+      [`CC_${name}`]: clang,
+      [`CXX_${name}`]: join(tools, `${triple}29-clang++${suffix}`),
+      [`${variable}_LINKER`]: clang,
       [`${variable}_RUSTFLAGS`]: "-C link-arg=-Wl,-z,max-page-size=16384",
     });
     const library = join(folder, "libmayoli_mobile.so");

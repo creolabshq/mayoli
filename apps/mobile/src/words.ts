@@ -27,6 +27,14 @@ export const troubles: Record<Trouble, string> = {
   settings: "Ces réglages ne vont pas ensemble.",
   launch: "Le jeu n’a pas démarré sur le robot. La version précédente reste en place.",
   planned: "Annulez d’abord l’installation prévue sur un robot.",
+  host: "L’appareil qui comprend la voix ne répond pas. Ouvrez Mayoli dessus et gardez l’écran allumé.",
+  busy: "Hôte déjà occupé par une autre partie. Attendez la fin, puis réessayez.",
+  memory:
+    "L’appareil qui comprend la voix manque de mémoire. Fermez ses autres applications, puis réessayez. Sinon, choisissez un autre appareil. Vous pouvez toujours régler le robot.",
+  engine: "La voix et l’IA n’ont pas démarré sur l’appareil choisi. Réessayez.",
+  models: "Un fichier de la voix ou de l’IA manque ou n’est pas le bon. Préparez-les à nouveau.",
+  game: "L’appareil qui comprend la voix n’a pas le même jeu que le robot. Importez-y ce jeu.",
+  download: "Le téléchargement s’est arrêté. Vérifiez la connexion, puis reprenez.",
 };
 
 export const networks: Record<
@@ -57,9 +65,10 @@ export const reachText = ({ reach }: RobotView) =>
     removed: "Ce téléphone n’a plus accès à ce robot.",
   })[reach];
 
-export const voiceText = ({ alert, listening, routes }: Status) => {
+export const voiceText = ({ alert, hostTrouble, listening, routes }: Status) => {
   if (alert) return "Voix coupée. Un adulte doit vérifier l’appareil qui comprend la voix.";
   if (listening) return "Mayoli écoute";
+  if (hostTrouble) return troubles[hostTrouble];
   if (routes.lan || routes.tailscale)
     return "Micro autorisé. Il s’ouvre seulement quand Mayoli écoute.";
   return "Voix pas encore autorisée";
@@ -80,5 +89,7 @@ export const changeText = ({ plan }: Change) => {
 
 export const languageName = (code: string) => (code === "fr" ? "français" : code);
 
-export const megabytes = (size: number) =>
-  `${(size / 1_000_000).toLocaleString("fr-FR", { maximumFractionDigits: 2 })} Mo`;
+export const fileSize = (size: number) => {
+  const [unit, name] = size < 1_000_000_000 ? [1_000_000, "Mo"] : [1_000_000_000, "Go"];
+  return `${(size / unit).toLocaleString("fr-FR", { maximumFractionDigits: 2 })} ${name}`;
+};

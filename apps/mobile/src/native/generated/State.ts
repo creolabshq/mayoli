@@ -4,5 +4,6 @@ import type { Pairing } from "./Pairing";
 import type { RobotView } from "./RobotView";
 import type { Sheet } from "./Sheet";
 import type { Trouble } from "./Trouble";
+import type { Voice } from "./Voice";
 
-export type State = { robots: Array<RobotView>, library: Array<Sheet>, pairing: Pairing | null, trouble: Trouble | null, busy: boolean, levels: Levels, };
+export type State = { robots: Array<RobotView>, library: Array<Sheet>, pairing: Pairing | null, trouble: Trouble | null, busy: boolean, levels: Levels, voice: Voice, awake: boolean, };
