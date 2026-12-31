@@ -1,0 +1,83 @@
+{
+  "expo": {
+    "name": "Mayoli",
+    "slug": "mayoli",
+    "version": "0.1.0",
+    "scheme": "mayoli",
+    "platforms": ["ios", "android"],
+    "orientation": "default",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "bundleIdentifier": "ch.creolabs.mayoli",
+      "supportsTablet": true,
+      "entitlements": {
+        "com.apple.developer.networking.HotspotConfiguration": true
+      },
+      "infoPlist": {
+        "CFBundleDevelopmentRegion": "fr",
+        "CFBundleLocalizations": ["fr"],
+        "NSFaceIDUsageDescription": "Mayoli vérifie qu’un adulte confirme les accès, la voix et les jeux.",
+        "NSLocalNetworkUsageDescription": "Mayoli retrouve votre robot sur le réseau de la maison."
+      }
+    },
+    "android": {
+      "package": "ch.creolabs.mayoli",
+      "allowBackup": false,
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.VIBRATE"
+      ]
+    },
+    "plugins": [
+      "expo-router",
+      "expo-status-bar",
+      [
+        "expo-build-properties",
+        {
+          "android": { "minSdkVersion": 29, "buildArchs": ["arm64-v8a", "x86_64"] }
+        }
+      ],
+      [
+        "expo-font",
+        {
+          "ios": {
+            "fonts": [
+              "node_modules/@expo-google-fonts/fredoka/600SemiBold/Fredoka_600SemiBold.ttf",
+              "node_modules/@expo-google-fonts/nunito/400Regular/Nunito_400Regular.ttf",
+              "node_modules/@expo-google-fonts/nunito/700Bold/Nunito_700Bold.ttf"
+            ]
+          },
+          "android": {
+            "fonts": [
+              {
+                "fontFamily": "Fredoka-SemiBold",
+                "fontDefinitions": [
+                  {
+                    "path": "node_modules/@expo-google-fonts/fredoka/600SemiBold/Fredoka_600SemiBold.ttf",
+                    "weight": 600
+                  }
+                ]
+              },
+              {
+                "fontFamily": "Nunito",
+                "fontDefinitions": [
+                  {
+                    "path": "node_modules/@expo-google-fonts/nunito/400Regular/Nunito_400Regular.ttf",
+                    "weight": 400
+                  },
+                  {
+                    "path": "node_modules/@expo-google-fonts/nunito/700Bold/Nunito_700Bold.ttf",
+                    "weight": 700
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    ]
+  }
+}
