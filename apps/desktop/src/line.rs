@@ -12,20 +12,19 @@ use mayoli_core::{
     Action, CriticalIncident, Event, HostProposal, LinkFailure, Route, TargetCapabilities,
     VoiceLink,
 };
-pub use mayoli_host::link::control::PORT;
-use mayoli_host::link::control::{
-    DECISION_LIMIT, PRESENCE_LIMIT, Purpose, TRANSFER_LIMIT, deadlines,
+pub use mayoli_host::link::PORT;
+use mayoli_host::link::{
+    Capture, DECISION_LIMIT, FRAME, HostLink, PRESENCE_LIMIT, PublicKey, Recording, StaticSecret,
+    TRANSFER_LIMIT, TargetLink, announce, deadlines,
 };
-use mayoli_host::link::{Capture, FRAME, HostLink, PublicKey, Recording, StaticSecret, TargetLink};
 use mayoli_host::{Cancel, Error, Game, Host, Judge, Module, Transcriber};
-use mayoli_modules::Package;
+use mayoli_modules::{Hex, Package};
 
 use crate::library::Library;
-use crate::robot::Contact;
 use crate::target::{Input, remote};
 
 const HEARTBEAT: Duration = Duration::from_secs(2);
-pub(crate) const RETRY: Duration = Duration::from_secs(1);
+const RETRY: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(50);
 const CALLERS: usize = 8;
 
@@ -83,17 +82,24 @@ impl Place {
         self.dial(|other| other == route).next()
     }
 
-    pub(crate) fn reach(&self, purpose: Purpose) -> Option<TcpStream> {
-        let stream = self.dial(|_| true).find(|stream| match (self, purpose) {
-            (Self::Other(_), Purpose::Voice(route)) => stream
+    fn reach(&self, route: Route) -> Option<TcpStream> {
+        let stream = self.dial(|_| true).find(|stream| match self {
+            Self::ThisComputer(_) => true,
+            Self::Other(_) => stream
                 .local_addr()
                 .is_ok_and(|address| route_of(address.ip()) == Some(route)),
-            _ => true,
         })?;
         deadlines(&stream, TRANSFER_LIMIT).ok()?;
-        purpose.announce(&stream).ok()?;
+        announce(&stream, route).ok()?;
         Some(stream)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contact {
+    pub robot: Hex,
+    pub places: Vec<Place>,
+    pub routes: Vec<Route>,
 }
 
 #[derive(Clone)]
@@ -542,7 +548,7 @@ impl Drop for Attendance {
 
 pub fn attend<S, J>(
     contact: Contact,
-    route: Route,
+    secret: StaticSecret,
     service: Arc<Service<S, J>>,
     heard: impl Fn(bool) + Send + 'static,
 ) -> Attendance
@@ -556,15 +562,18 @@ where
     };
     let (open, visit) = (attendance.open.clone(), attendance.visit.clone());
     thread::spawn(move || {
-        let robot = contact.robot.key();
+        let robot = contact.robot.0.into();
         while open.load(Ordering::Acquire) {
-            let stream = contact.place.reach(Purpose::Voice(route)).map(Arc::new);
-            (*lock(&visit)).clone_from(&stream);
-            let link = stream
-                .as_deref()
-                .and_then(|stream| greet(stream, remote(route), &contact.secret, &robot));
-            heard(link.is_some());
-            if let Some((stream, link)) = stream.zip(link) {
+            let met = contact.routes.iter().find_map(|&route| {
+                contact.places.iter().find_map(|place| {
+                    let stream = Arc::new(place.reach(route)?);
+                    *lock(&visit) = Some(stream.clone());
+                    let link = greet(&stream, remote(route), &secret, &robot)?;
+                    Some((stream, link))
+                })
+            });
+            heard(met.is_some());
+            if let Some((stream, link)) = met {
                 host(&stream, link, &service, &open);
             }
             *lock(&visit) = None;

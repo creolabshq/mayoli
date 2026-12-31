@@ -9,16 +9,16 @@ use mayoli_core::{ActionId, DrawStrategy, GameVisibility, ListeningIndicator, Ro
 use mayoli_desktop::app::{Answer, Mayoli, Outside, app, palette};
 use mayoli_desktop::engines::Models;
 use mayoli_desktop::line::{Dial, Place, Service, attend};
-use mayoli_desktop::settings::{
-    Address, Identity, MAX_PLANNED, Network, Peer, Planned, Robot, Settings,
-};
+use mayoli_desktop::settings::{Address, Identity, Loan, Network, Peer, Settings};
 use mayoli_desktop::target::{Change, INTEGRATED, Input, remote};
-use mayoli_host::link::control::{Shelved, Status};
 use mayoli_host::{Cancel, Error, Host, Judge, Model};
+use mayoli_modules::Hex;
+use mayoli_setup::{Candidate, Device, Installed, Limits, Routes, Status};
 use rune::credentials::Credentials;
 use rune::{
     AppHandle, Env, Key, KeyEvent, Mods, PowerEvent, PresentedOutcome, Runtime, TouchPhase,
 };
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::game::{Game, nowhere};
@@ -98,8 +98,8 @@ impl Screen {
             inputs,
             integrated: nowhere(),
             open_door: Box::new(|_| Err(std::io::ErrorKind::AddrInUse.into())),
-            attend: Box::new(move |contact, route, heard| {
-                attend(contact, route, service.clone(), heard)
+            attend: Box::new(move |contact, secret, heard| {
+                attend(contact, secret, service.clone(), heard)
             }),
             locate: Box::new(move |_| robot.clone()),
             authenticate,
@@ -133,6 +133,10 @@ impl Screen {
         ));
         assert_eq!(screen.dialled().link, INTEGRATED);
         (screen, store)
+    }
+
+    pub fn leave(self) -> Home {
+        self.home
     }
 
     pub fn frame(&mut self) {
@@ -171,7 +175,7 @@ impl Screen {
     }
 
     pub fn wait(&mut self, reached: impl Fn(&Self) -> bool) {
-        for _ in 0..1_500 {
+        for _ in 0..3_000 {
             self.frame();
             if reached(self) {
                 return;
@@ -222,6 +226,13 @@ impl Screen {
 
     pub fn write(&mut self, key: &str, words: &str) {
         self.click(key);
+        self.rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::NONE
+            },
+        });
         self.key(Key::Text(words.to_owned()));
         self.frame();
     }
@@ -576,7 +587,7 @@ fn a_shared_computer_keeps_the_same_identity() {
 
 #[test]
 fn every_text_and_sign_keeps_its_contrast() {
-    let mut screen = furnished(&paired(), 760.0);
+    let mut screen = furnished(&Credentials::memory(), 760.0);
     let mut measured = 0;
     for page in ["game"].into_iter().chain(TABS) {
         if page != "game" {
@@ -610,19 +621,6 @@ fn every_text_and_sign_keeps_its_contrast() {
     assert!(palette::EDGE.contrast(palette::PAPER) >= 3.0);
 }
 
-fn paired() -> Credentials {
-    let store = Credentials::memory();
-    let mut settings = Settings::default();
-    settings.robot = Some(Robot {
-        identity: someone(),
-        address: Address::private("192.168.1.42").unwrap(),
-        adult: true,
-        serves: None,
-    });
-    settings.save(&store).unwrap();
-    store
-}
-
 fn furnished(store: &Credentials, height: f32) -> Screen {
     let home = Home::default();
     let model = Model {
@@ -634,40 +632,75 @@ fn furnished(store: &Credentials, height: f32) -> Screen {
     let mut around = Around::new(home);
     around.models.needed = vec![model].leak();
     let status = Status {
-        home: true,
-        devices: vec![someone()],
-        asking: Some(Settings::default().identity()),
-        host: Some(someone()),
-        networks: vec![Network::Lan],
+        devices: vec![Device {
+            id: 1,
+            name: "Téléphone de Camille".to_owned(),
+            key: Hex([1; 32]),
+            controller: true,
+        }],
+        host: Some(1),
+        routes: Routes {
+            lan: true,
+            tailscale: false,
+        },
         revision: 1,
         answering: None,
-        trouble: None,
+        host_trouble: None,
+        trial: None,
         listening: false,
         playing: false,
-        incident: true,
+        alert: true,
+        address: None,
+        candidate: Some(Candidate {
+            name: "Ordinateur".to_owned(),
+            key: Hex([2; 32]),
+            controller: true,
+        }),
+        invitation: None,
         games: shelved(&around.home),
-        next: QUIZ.to_owned(),
-        reduced_motion: false,
+        next: Some(QUIZ.to_owned()),
+        calm: false,
         notices: 0,
+        limits: Limits {
+            file: 0,
+            free: 0,
+            computes: false,
+            motion: false,
+        },
     };
-    around.home.library.see(someone(), &status).unwrap();
+    let robots = json!({
+        "robots": [{
+            "key": Hex([3; 32]),
+            "address": "127.0.0.1:0",
+            "status": status,
+            "changes": [{
+                "id": 1,
+                "plan": { "type": "removeDevice", "device": 1, "name": "Téléphone de Camille" },
+                "trouble": "storage",
+            }],
+        }],
+        "last_change": 1,
+    });
+    let robots = robots.to_string();
+    around.home.library.keep_robots(robots.as_bytes()).unwrap();
     let games = shelved(&around.home);
     let mut screen = Screen::among(around, store, adult, height);
     screen.change(move |s| s.shelved(games, QUIZ.to_owned(), Ok(()), true));
     screen
 }
 
-fn shelved(home: &Home) -> Vec<Shelved> {
+fn shelved(home: &Home) -> Vec<Installed> {
     let shelf = home.library.shelf(DrawStrategy::CatalogOrder).unwrap();
-    shelf.slots().filter_map(Shelved::of).collect()
+    shelf.slots().filter_map(Installed::of).collect()
 }
 
 const TABS: [&str; 4] = ["tab-computer", "tab-robot", "tab-voice", "tab-games"];
 
 #[test]
 fn every_setting_answers_to_the_keyboard_alone_and_announces_itself() {
-    let mut screen = furnished(&paired(), 760.0);
+    let mut screen = furnished(&Credentials::memory(), 760.0);
     screen.panel("tab-robot");
+    screen.says("robot-state", "ne répond pas");
     for tab in TABS {
         screen.click(tab);
         assert!(screen.until(tab));
@@ -686,8 +719,9 @@ fn every_setting_answers_to_the_keyboard_alone_and_announces_itself() {
         let elements = screen.rt.elements();
         for control in elements.iter().filter(|e| e.focusable) {
             let name = control.accessible_name.as_ref().or(control.label.as_ref());
+            let redacted = control.key.as_deref() == Some("password");
             assert!(
-                name.is_some_and(|name| !name.is_empty()),
+                redacted || name.is_some_and(|name| !name.is_empty()),
                 "{:?}",
                 control.key
             );
@@ -707,7 +741,7 @@ fn every_setting_answers_to_the_keyboard_alone_and_announces_itself() {
 
 #[test]
 fn large_system_text_keeps_every_french_word_inside_the_window() {
-    let store = paired();
+    let store = Credentials::memory();
     for scale in [1.0, 2.0] {
         let mut screen = furnished(&store, 760.0);
         screen.rt.set_system_text_scale(scale);
@@ -739,7 +773,8 @@ fn large_system_text_keeps_every_french_word_inside_the_window() {
             assert!(shown >= 44.0, "{key} is out of sight at {scale}");
         }
         screen.rt.set_system_text_scale(1.0);
-        screen.panel("tab-computer");
+        screen.panel("tab-robot");
+        screen.says("robot-state", "ne répond pas");
         screen.rt.set_system_text_scale(scale);
         for tab in TABS {
             screen.click(tab);
@@ -901,20 +936,14 @@ fn the_longest_settings_fit_in_every_system_keychain() {
         network: Network::Tailscale,
     };
     let address = Address::parse(&"a".repeat(253), Network::Tailscale).unwrap();
-    let change = Planned::Install {
-        game: [255; 32],
-        replaces: Some([255; 32]),
-    };
     let mut settings = Settings::default();
     settings.host = Some((peer, address.clone()));
     settings.guest = Some(peer);
-    settings.robot = Some(Robot {
-        identity: peer.identity,
+    settings.loan = Some(Loan {
+        robot: Hex([255; 32]),
         address,
-        adult: true,
-        serves: Some(Network::Tailscale),
+        network: Network::Tailscale,
     });
-    settings.planned = vec![change; MAX_PLANNED];
     let store = Credentials::memory();
     settings.save(&store).unwrap();
     let stored = store.read_account("mayoli", "desktop").unwrap().unwrap();

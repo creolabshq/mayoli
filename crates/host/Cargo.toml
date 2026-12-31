@@ -16,17 +16,16 @@ native = ["dep:llama-cpp-2", "dep:whisper-rs"]
 [dependencies]
 mayoli-core.workspace = true
 mayoli-modules.workspace = true
-serde = { workspace = true, features = ["std"] }
-serde_json = { workspace = true, features = ["std"] }
 sha2.workspace = true
 snow.workspace = true
-zeroize = { workspace = true, features = ["serde", "std"] }
+zeroize.workspace = true
 x25519-dalek.workspace = true
 llama-cpp-2 = { workspace = true, optional = true }
 whisper-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+serde_json.workspace = true
 wat.workspace = true
 
 [target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]

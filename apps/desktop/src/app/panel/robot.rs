@@ -1,14 +1,13 @@
-use mayoli_host::link::control::{Code, Done, Identity, Request, Status};
-use mayoli_modules::Target;
+use mayoli_modules::Hex;
+use mayoli_setup::adult::{Change, Command, Pairing, Plan, Reach, RobotView};
+use mayoli_setup::{Network, Status, Trial};
 use rune::{El, LiveRegion};
-use zeroize::Zeroizing;
 
-use super::super::companion::{Reach, Sending};
+use super::super::companion::plans;
 use super::super::{Mayoli, button, paragraph, quiet_button};
 use super::{Field, LEAVES_HOME, Panel, choices, line, section};
-use crate::settings::{Address, Network, Planned, Robot};
-
-pub(super) const FIRST_ADDRESS: &str = "192.168.4.1";
+use crate::robot::{host_sentence, sentence};
+use crate::settings::{Address, Identity, Loan};
 
 const ROLES: [(Option<Network>, &str, &str); 3] = [
     (None, "join-adult", "Régler Mayoli"),
@@ -31,205 +30,153 @@ const ROUTES: [(Network, &str, &str); 2] = [
     ),
     (Network::Tailscale, "tailscale", "Tailscale"),
 ];
+const NOT_PRIVATE: &str = "Cette adresse n’appartient pas à un réseau privé.";
 
 impl Mayoli {
     fn meet(&mut self) {
         let Some(panel) = &mut self.panel else { return };
         let Some(address) = Address::private(panel.read(Field::RobotAddress)) else {
-            return self.tell("Cette adresse n’appartient pas à un réseau privé.");
+            return self.tell(NOT_PRIVATE);
         };
-        let Some(code) = Code::parse(panel.read(Field::Code)) else {
-            return self.tell("Un code compte 12 chiffres ou lettres.");
-        };
-        let serves = panel.joins_as_host;
+        let digits = panel.read(Field::Code).chars();
+        let code: String = digits.filter(char::is_ascii_digit).collect();
+        if code.len() != 6 {
+            return self.tell("Un code compte 6 chiffres.");
+        }
+        let name = panel.read(Field::Name).trim().to_owned();
+        if name.is_empty() {
+            return self.tell("Donnez un nom à cet ordinateur.");
+        }
         panel.write(Field::Code, "");
-        self.confirm_adult(move |s| s.meet_robot(address, code, serves));
+        match panel.lends {
+            None => self.pair(&address, code, name),
+            Some(network) => self.confirm_adult(move |s| {
+                s.change(|_| {}, move |s| s.lend(address, network, code, name));
+            }),
+        }
     }
 
-    fn join_wifi(&mut self) {
+    fn join_wifi(&mut self, robot: Hex) {
         let Some(panel) = &mut self.panel else { return };
-        let name = panel.read(Field::Wifi).trim().to_owned();
-        let password = Zeroizing::new(panel.read(Field::Password).to_owned());
-        if name.is_empty() {
+        let ssid = panel.read(Field::Wifi).trim().to_owned();
+        let password = panel.read(Field::Password).to_owned();
+        if ssid.is_empty() {
             return self.tell("Indiquez le nom du Wi-Fi.");
         }
         panel.write(Field::Password, "");
-        self.order(Request::JoinWifi { name, password }, |s, done| {
-            let Done::Joined(address) = done else { return };
-            let Some(address) = Address::private(&address) else {
-                return s.tell("Mayoli a donné une adresse inutilisable.");
-            };
-            s.change(
-                |settings| {
-                    if let Some(robot) = &mut settings.robot {
-                        robot.address = address;
-                    }
-                },
-                |s| {
-                    s.tell("Mayoli rejoint la maison. Reconnectez cet ordinateur au même Wi-Fi.");
-                },
-            );
+        self.order(Command::SetWifi {
+            robot,
+            ssid,
+            password,
         });
     }
 
-    fn order_as_adult(&mut self, request: Request) {
-        self.confirm_adult(|s| s.order(request, |_, _| {}));
-    }
-
-    fn authorize(&mut self, host: Identity, network: Network, revision: u64) {
-        let request = Request::Authorize {
-            host,
-            network,
-            revision,
-        };
-        let here = host == self.settings.identity();
-        self.confirm_adult(move |s| {
-            s.order(request, move |s, _| {
-                let robot = s.settings.robot.as_ref();
-                if here && robot.is_some_and(|robot| robot.serves.is_none()) {
-                    s.serve(network);
-                }
-            });
-        });
-    }
-
-    fn serve(&self, network: Network) {
-        self.change(
-            move |settings| {
-                if let Some(robot) = &mut settings.robot {
-                    robot.serves = Some(network);
-                }
-            },
-            |_| {},
-        );
-    }
-
-    fn forget_robot(&mut self) {
-        self.confirm_adult(|s| {
-            s.change(
-                |settings| {
-                    settings.robot = None;
-                    settings.planned.clear();
-                },
-                |_| {},
-            );
-        });
-    }
-
-    fn planned_name(&self, planned: &Planned) -> String {
-        match planned {
-            Planned::RemoveDevice(device) => format!("Retirer l’appareil {}", device.short()),
-            Planned::Revoke { host, network } => {
-                let route = match network {
-                    Network::Lan => "réseau de la maison",
-                    Network::Tailscale => "Tailscale",
-                };
-                format!("Retirer le trajet {route} de l’hôte {}", host.short())
-            }
-            Planned::Install { game, replaces } => {
-                let verb = if replaces.is_some() {
-                    "Remplacer"
-                } else {
-                    "Installer"
-                };
-                match self.outside.library.find(game) {
-                    Some(package) => {
-                        let manifest = package.manifest();
-                        format!(
-                            "{verb} « {} », version {}",
-                            manifest.title, manifest.version
-                        )
-                    }
-                    None => format!("{verb} un jeu"),
-                }
-            }
-            Planned::Remove { id, .. } => {
-                let games = self
-                    .companion
-                    .status
-                    .iter()
-                    .flat_map(|status| &status.games);
-                let title = games.into_iter().find(|game| game.id == *id);
-                format!("Retirer « {} »", title.map_or(id, |game| &game.title))
-            }
+    fn find_robot(&mut self, robot: Hex) {
+        let Some(panel) = &self.panel else { return };
+        match Address::private(panel.read(Field::RobotAddress)) {
+            Some(address) => self.order(Command::SetAddress {
+                robot,
+                address: address.to_string(),
+            }),
+            None => self.tell(NOT_PRIVATE),
         }
     }
 
-    pub(super) fn planned(&self, mut page: El) -> El {
-        if self.settings.planned.is_empty() {
+    fn end_loan(&mut self) {
+        self.confirm_adult(|s| s.change(|settings| settings.loan = None, |_| {}));
+    }
+
+    pub(super) fn planned(&self, robot: &RobotView, mut page: El) -> El {
+        if robot.changes.is_empty() {
             return page;
         }
         let near = self.companion.near();
         let playing = near.is_some_and(|status| status.playing);
-        let mut planned = self.settings.planned.iter();
-        let held = planned.find_map(|planned| self.companion.holds_back(planned));
+        let held = near.is_some_and(|status| status.alert)
+            && plans(robot, |plan| matches!(plan, Plan::Install { .. }));
         page = page.child(section("Changements en attente")).child(
-            paragraph(held.unwrap_or(if playing {
+            paragraph(if held {
+                "La voix est coupée après un incident. Rétablissez-la dans « Robot », puis réessayez."
+            } else if playing {
                 "Hôte déjà occupé. Un changement de jeu attend la fin de la partie."
             } else {
                 "Mayoli les vérifie et les applique dès qu’il répond."
-            }))
+            })
             .key("planned-state")
             .live_region(LiveRegion::Polite),
         );
-        for (index, planned) in self.settings.planned.iter().enumerate() {
-            let name = self.planned_name(planned);
-            let (cancelled, forced) = (planned.clone(), planned.clone());
-            let mut row = line().child(paragraph(&name).key(format!("planned-{index}")));
-            if self.companion.sending == Some(Sending::Change(planned.clone())) {
-                let sent = paragraph("Envoi en cours…").key(format!("sending-{index}"));
-                page = page.child(row.child(sent));
-                continue;
-            }
-            row = row.child(
-                quiet_button(format!("cancel-{index}"), "Annuler", move |s, _| {
-                    s.cancel(cancelled.clone());
-                })
-                .label(format!("Annuler : {name}")),
-            );
-            if playing && planned.ends_a_game() && self.companion.holds_back(planned).is_none() {
-                row = row.child(
-                    quiet_button(
-                        format!("force-{index}"),
-                        "Arrêter et appliquer",
-                        move |s, _| {
-                            let planned = forced.clone();
-                            s.confirm_adult(|s| s.carry_out(planned, true));
-                        },
-                    )
-                    .label(format!("Arrêter la partie et appliquer : {name}")),
-                );
-            }
-            page = page.child(row);
+        for (index, change) in robot.changes.iter().enumerate() {
+            page = page.child(waiting(robot.key, index, change, playing));
         }
         page
     }
 }
 
+fn waiting(robot: Hex, index: usize, change: &Change, playing: bool) -> El {
+    let name = match &change.plan {
+        Plan::Install {
+            title,
+            version,
+            expected,
+            ..
+        } => {
+            let verb = expected.map_or("Installer", |_| "Remplacer");
+            format!("{verb} « {title} », version {version}")
+        }
+        Plan::RemoveGame { title, .. } => format!("Retirer « {title} »"),
+        Plan::Revoke {
+            network: Network::Lan,
+            ..
+        } => "Retirer le trajet réseau de la maison".to_owned(),
+        Plan::Revoke { .. } => "Retirer le trajet Tailscale".to_owned(),
+        Plan::RemoveDevice { name, .. } => format!("Retirer l’appareil « {name} »"),
+    };
+    let id = change.id;
+    let ends_a_game = matches!(change.plan, Plan::Install { .. } | Plan::RemoveGame { .. });
+    let mut row = line()
+        .key(format!("change-{id}"))
+        .child(paragraph(&name).key(format!("planned-{index}")));
+    if let Some(trouble) = change.trouble {
+        row = row.child(paragraph(sentence(trouble)).key(format!("refused-{index}")));
+    }
+    let cancel = Command::Cancel { robot, change: id };
+    row = row.child(
+        order(format!("cancel-{index}"), "Annuler", cancel).label(format!("Annuler : {name}")),
+    );
+    let apply = |stop| Command::Apply {
+        robot,
+        change: id,
+        stop,
+    };
+    if playing && ends_a_game {
+        row.child(
+            order(
+                format!("force-{index}"),
+                "Arrêter et appliquer",
+                apply(true),
+            )
+            .label(format!("Arrêter la partie et appliquer : {name}")),
+        )
+    } else if change.trouble.is_some() {
+        row.child(
+            order(format!("retry-{index}"), "Réessayer", apply(false))
+                .label(format!("Réessayer : {name}")),
+        )
+    } else {
+        row
+    }
+}
+
+fn order(key: impl Into<String>, label: impl Into<String>, command: Command) -> El {
+    quiet_button(key, label, move |s, _| s.order(command.clone()))
+}
+
 impl Panel {
     pub(super) fn robot(&self, s: &Mayoli, page: El) -> El {
-        match &s.settings.robot {
-            None => self.stranger(s, page),
-            Some(robot) if !robot.adult => page
-                .child(section("Hôte invité"))
-                .child(
-                    paragraph(match s.companion.attended {
-                        None => "Recherche de Mayoli…",
-                        Some(true) => "Cet ordinateur est relié au robot et comprend sa voix.",
-                        Some(false) => {
-                            "Le robot ne répond pas à cet ordinateur. Vérifiez qu’il est allumé, qu’il a cet ordinateur comme hôte et que ce trajet est autorisé."
-                        }
-                    })
-                    .key("robot-state")
-                    .live_region(LiveRegion::Polite),
-                )
-                .child(paragraph(match robot.serves {
-                    Some(Network::Tailscale) => "Trajet : Tailscale.",
-                    _ => "Trajet : réseau de la maison.",
-                }))
-                .child(paragraph("Cet ordinateur ne peut pas régler le robot.").key("guest"))
-                .child(forget_button()),
-            Some(robot) => self.companion(s, robot, page),
+        match (&s.settings.loan, s.companion.robot()) {
+            (Some(loan), _) => lent(s, loan, page),
+            (None, Some(robot)) => self.companion(s, robot, page),
+            (None, None) => self.stranger(s, page),
         }
     }
 
@@ -240,214 +187,283 @@ impl Panel {
                 "1. Faites le geste d’association sur le robot. Il affiche un code valable deux minutes.",
             ))
             .child(paragraph(
-                "2. La première fois, connectez cet ordinateur au Wi-Fi temporaire affiché par le robot, avec son mot de passe. Ensuite, restez sur le Wi-Fi de la maison et copiez l’adresse affichée.",
+                "2. La première fois, connectez cet ordinateur au Wi-Fi temporaire affiché par le robot, avec son mot de passe, et gardez l’adresse proposée. Ensuite, restez sur le Wi-Fi de la maison et copiez l’adresse donnée par un appareil déjà autorisé.",
             ))
             .child(paragraph("3. Copiez le code. Il sert une seule fois."))
             .child(self.field("robot-address", "Adresse du robot", Field::RobotAddress))
-            .child(self.field("code", "Code affiché ou reçu", Field::Code))
+            .child(self.field("code", "Code à 6 chiffres", Field::Code))
+            .child(self.field("name", "Nom de cet ordinateur", Field::Name))
             .child(choices(
                 "role",
                 "Rôle de cet ordinateur",
                 ROLES,
-                self.joins_as_host,
-                |s, serves| {
+                self.lends,
+                |s, network| {
                     if let Some(panel) = &mut s.panel {
-                        panel.joins_as_host = serves;
+                        panel.lends = network;
                     }
                 },
             ));
-        if self.joins_as_host == Some(Network::Tailscale) {
+        if self.lends == Some(Network::Tailscale) {
             page = page.child(paragraph(LEAVES_HOME).key("leaves-home"));
         }
-        page.child(if s.companion.meeting {
-            paragraph("Connexion à Mayoli…").key("meeting")
-        } else {
-            button("meet", "Associer", |s, _| s.meet())
-        })
+        let pairing = s.companion.pairing();
+        let state = match pairing {
+            _ if s.companion.joining => {
+                "Connexion à Mayoli. Acceptez cet ordinateur depuis un appareil déjà autorisé."
+            }
+            Some(Pairing::Connecting) => "Connexion à Mayoli…",
+            Some(Pairing::Waiting) => "Acceptez cet ordinateur depuis un appareil déjà autorisé.",
+            Some(Pairing::Failed(trouble)) => sentence(trouble),
+            Some(Pairing::Joined(_)) | None => "",
+        };
+        page = page.child(
+            paragraph(state)
+                .key("meeting")
+                .live_region(LiveRegion::Polite),
+        );
+        match pairing {
+            _ if s.companion.joining => page,
+            Some(Pairing::Connecting | Pairing::Waiting) => {
+                page.child(order("leave-meeting", "Annuler", Command::ClosePairing))
+            }
+            _ => page.child(button("meet", "Associer", |s, _| s.meet())),
+        }
     }
 
-    fn companion(&self, s: &Mayoli, robot: &Robot, page: El) -> El {
+    fn companion(&self, s: &Mayoli, robot: &RobotView, page: El) -> El {
+        let key = robot.key;
         let mut page = page.child(section("Mayoli")).child(
-            paragraph(match s.companion.reach {
-                None => "Recherche de Mayoli…",
-                Some(Reach::Near) => "Mayoli répond.",
-                Some(Reach::Away) => "Mayoli ne répond pas. Les changements attendent son retour.",
-                Some(Reach::Stranger) => {
-                    "Mayoli n’autorise pas cet ordinateur. Un appareil déjà autorisé doit l’accepter. Après un refus ou deux minutes, oubliez ce robot et refaites l’association."
+            paragraph(match robot.reach {
+                Reach::Searching => "Recherche de Mayoli…",
+                Reach::Online => "Mayoli répond.",
+                Reach::Offline => "Mayoli ne répond pas. Les changements attendent son retour.",
+                Reach::Removed => {
+                    "Mayoli n’autorise plus cet ordinateur. Oubliez ce robot, puis refaites l’association."
                 }
             })
             .key("robot-state")
             .live_region(LiveRegion::Polite),
         );
-        let known = s.companion.status.as_deref();
-        if let Some(status) = known.filter(|_| s.companion.reach != Some(Reach::Stranger)) {
-            if !status.home {
-                page = self.wifi(page);
-            }
-            page = devices(s, status, page);
-            page = host(s, robot, status, page);
-            page = listening(s, status, page);
-            page = comfort(s, status, page);
+        if robot.reach == Reach::Offline {
+            page = page
+                .child(self.field("robot-address", "Adresse du robot", Field::RobotAddress))
+                .child(quiet_button(
+                    "find-robot",
+                    "Utiliser cette adresse",
+                    move |s, _| s.find_robot(key),
+                ));
         }
-        s.planned(page).child(forget_button())
+        let known = robot.status.as_ref();
+        if let Some(status) = known.filter(|_| robot.reach != Reach::Removed) {
+            if status.address.is_none() {
+                page = self.wifi(key, page);
+            }
+            page = devices(robot, status, page);
+            page = host(robot, status, page);
+            page = listening(s, robot, status, page);
+            page = comfort(robot, status, page);
+        }
+        s.planned(robot, page).child(order(
+            "forget-robot",
+            "Oublier ce robot",
+            Command::Forget { robot: key },
+        ))
     }
 
-    fn wifi(&self, page: El) -> El {
+    fn wifi(&self, robot: Hex, page: El) -> El {
         page.child(section("Wi-Fi de la maison"))
-            .child(paragraph(
-                "Mayoli quitte son Wi-Fi temporaire et rejoint celui de la maison.",
-            ))
+            .child(
+                paragraph("Mayoli quitte son Wi-Fi temporaire et rejoint celui de la maison.")
+                    .key("wifi-purpose"),
+            )
             .child(self.field("wifi", "Nom du Wi-Fi", Field::Wifi))
             .child(self.field("password", "Mot de passe du Wi-Fi", Field::Password))
-            .child(button("join-wifi", "Rejoindre", |s, _| s.join_wifi()))
+            .child(button("join-wifi", "Rejoindre", move |s, _| {
+                s.join_wifi(robot);
+            }))
     }
 }
 
-fn forget_button() -> El {
-    quiet_button("forget-robot", "Oublier ce robot", |s, _| s.forget_robot())
+fn lent(s: &Mayoli, loan: &Loan, page: El) -> El {
+    page.child(section("Hôte invité"))
+        .child(
+            paragraph(match s.companion.attended {
+                None => "Recherche de Mayoli…",
+                Some(true) => "Cet ordinateur est relié au robot et comprend sa voix.",
+                Some(false) => {
+                    "Le robot ne répond pas à cet ordinateur. Vérifiez qu’il est allumé, qu’il a cet ordinateur comme hôte et que ce trajet est autorisé."
+                }
+            })
+            .key("robot-state")
+            .live_region(LiveRegion::Polite),
+        )
+        .child(paragraph(match loan.network {
+            Network::Lan => "Trajet : réseau de la maison.",
+            Network::Tailscale => "Trajet : Tailscale.",
+        }))
+        .child(paragraph("Cet ordinateur ne peut pas régler le robot.").key("guest"))
+        .child(quiet_button("forget-robot", "Oublier ce robot", |s, _| {
+            s.end_loan();
+        }))
 }
 
-fn devices(s: &Mayoli, status: &Status, mut page: El) -> El {
+fn removal(robot: &RobotView, device: u16, name: &str) -> El {
+    if plans(
+        robot,
+        |plan| matches!(plan, Plan::RemoveDevice { device: other, .. } if *other == device),
+    ) {
+        return paragraph("Retrait en attente").key(format!("leaving-{device}"));
+    }
+    let remove = Command::RemoveDevice {
+        robot: robot.key,
+        device,
+    };
+    order(format!("remove-{device}"), "Retirer", remove).label(format!("Retirer « {name} »"))
+}
+
+fn devices(robot: &RobotView, status: &Status, mut page: El) -> El {
     page = page.child(section("Appareils autorisés"));
-    for &device in &status.devices {
-        let short = device.short();
-        if device == s.settings.identity() {
-            page = page.child(paragraph("Cet ordinateur").key("this-device"));
-            continue;
-        }
-        let row = line().child(paragraph(format!("Appareil {short}")));
-        let removal = Planned::RemoveDevice(device);
-        page = page.child(if s.settings.planned.contains(&removal) {
-            row.child(paragraph("Retrait en attente").key(format!("leaving-{short}")))
+    for device in status.devices.iter().filter(|device| device.controller) {
+        page = page.child(if robot.me == Some(device.id) {
+            paragraph(format!("{} (cet ordinateur)", device.name)).key("this-device")
         } else {
-            row.child(
-                quiet_button(format!("remove-{short}"), "Retirer", move |s, _| {
-                    s.plan(removal.clone());
-                })
-                .label(format!("Retirer l’appareil {short}")),
-            )
+            line()
+                .key(format!("controller-{}", device.id))
+                .child(paragraph(&device.name).key(format!("device-{}", device.id)))
+                .child(removal(robot, device.id, &device.name))
         });
     }
-    match status.asking {
-        Some(device) => page
-            .child(
-                paragraph(format!(
-                    "Un nouvel appareil demande l’accès. Comparez son identité : {device}"
-                ))
-                .key("asking")
-                .live_region(LiveRegion::Polite),
+    let Some(candidate) = &status.candidate else {
+        return page.child(
+            paragraph(
+                "Pour ajouter un appareil, refaites le geste d’association et copiez le code dessus.",
             )
-            .child(
-                line()
-                    .child(button("accept", "Accepter", move |s, _| {
-                        s.order_as_adult(Request::Accept(device));
-                    }))
-                    .child(quiet_button("dismiss", "Refuser", move |s, _| {
-                        s.order_as_adult(Request::Dismiss(device));
-                    })),
-            ),
-        None => page.child(paragraph(
-            "Pour ajouter un appareil, refaites le geste d’association et copiez le code dessus.",
-        )),
-    }
+            .key("add-device"),
+        );
+    };
+    let request = if candidate.controller {
+        "demande à régler Mayoli"
+    } else {
+        "demande à comprendre la voix, sans régler Mayoli"
+    };
+    let (robot, key) = (robot.key, candidate.key);
+    page.child(
+        paragraph(format!(
+            "« {} » {request}. Acceptez-le seulement si vous venez d’y copier le code. Identité : {}",
+            candidate.name,
+            Identity::from(key)
+        ))
+        .key("asking")
+        .live_region(LiveRegion::Polite),
+    )
+    .child(
+        line()
+            .key("answers")
+            .child(button("accept", "Accepter", move |s, _| {
+                s.order(Command::Approve { robot, key });
+            }))
+            .child(order("dismiss", "Refuser", Command::Refuse { robot, key })),
+    )
 }
 
-fn host(s: &Mayoli, robot: &Robot, status: &Status, mut page: El) -> El {
-    let this = s.settings.identity();
-    let name = match status.host {
-        Some(host) if host == this => "cet ordinateur".to_owned(),
-        Some(host) => format!("ordinateur {}", host.short()),
-        None => "aucun".to_owned(),
+fn host(robot: &RobotView, status: &Status, mut page: El) -> El {
+    let key = robot.key;
+    let active = status
+        .host
+        .and_then(|id| status.devices.iter().find(|device| device.id == id));
+    let name = match active {
+        Some(host) if robot.me == Some(host.id) => "cet ordinateur",
+        Some(host) => &host.name,
+        None => "aucun",
     };
     page = page
         .child(section("Hôte actif"))
         .child(paragraph(format!("Hôte actif : {name}")).key("robot-host"));
-    let mut choice = line();
-    if status.host != Some(this) {
-        choice = choice.child(quiet_button(
+    let mut choice = line().key("host-choice");
+    if let Some(host) = active.filter(|host| !host.controller) {
+        choice = choice.child(removal(robot, host.id, &host.name));
+    }
+    if let Some(device) = robot.me.filter(|me| status.host != Some(*me)) {
+        choice = choice.child(order(
             "choose-host",
             "Choisir cet ordinateur",
-            move |s, _| s.order_as_adult(Request::SelectHost(this)),
+            Command::SelectHost { robot: key, device },
         ));
     }
-    page = page.child(choice.child(quiet_button(
+    page = page.child(choice.child(order(
         "invite-host",
         "Inviter un autre ordinateur",
-        |s, _| {
-            s.confirm_adult(|s| {
-                s.order(Request::InviteHost, |s, done| {
-                    if let Done::Invited(code) = done {
-                        s.companion.invitation = Some(code);
-                    }
-                });
-            });
-        },
+        Command::InviteHost { robot: key },
     )));
-    if let Some(code) = &s.companion.invitation {
-        page = page.child(
-            paragraph(format!(
-                "Sur l’autre ordinateur, ouvrez « Robot ». Copiez l’adresse {} et ce code, puis choisissez de prêter seulement sa voix et son IA. Le code sert une fois, pendant deux minutes.",
-                robot.address
-            ))
-            .key("invitation")
-            .selectable(true)
-            .live_region(LiveRegion::Polite),
-        )
-        .child(paragraph(code.to_string()).key("invitation-code").selectable(true));
+    if let Some(invitation) = &status.invitation {
+        let address = status.address.as_ref().unwrap_or(&robot.address);
+        page = page
+            .child(
+                paragraph(format!(
+                    "Sur l’autre ordinateur, ouvrez « Robot ». Copiez l’adresse {address} et ce code, puis choisissez de prêter seulement sa voix et son IA. Le code sert une fois, pendant deux minutes. Acceptez ensuite cet ordinateur ici."
+                ))
+                .key("invitation")
+                .selectable(true)
+                .live_region(LiveRegion::Polite),
+            )
+            .child(
+                paragraph(&invitation.code)
+                    .key("invitation-code")
+                    .selectable(true),
+            );
     }
     let Some(host) = status.host else { return page };
     page = page.child(section("Trajets de la voix"));
-    let revision = status.revision;
-    for (network, key, name) in ROUTES {
-        let allowed = status.networks.contains(&network);
-        let withdrawal = Planned::Revoke { host, network };
-        let leaving = s.settings.planned.contains(&withdrawal);
+    for (network, route, name) in ROUTES {
+        let allowed = status.routes.allows(network);
+        let leaving = plans(robot, |plan| *plan == Plan::Revoke { host, network });
         let state = match (leaving, allowed) {
             (true, _) => "retrait en attente",
             (_, true) => "autorisé",
             _ => "non autorisé",
         };
-        let mut row =
-            line().child(paragraph(format!("{name} : {state}")).key(format!("route-{key}")));
-        if allowed && !leaving {
-            if host == this && robot.serves != Some(network) {
-                row = row.child(
-                    quiet_button(format!("use-{key}"), "Utiliser", move |s, _| {
-                        s.confirm_adult(move |s| s.serve(network));
-                    })
-                    .label(format!("Utiliser : {name}")),
-                );
-            }
-            row = row.child(
-                quiet_button(format!("revoke-{key}"), "Retirer", move |s, _| {
-                    s.plan(withdrawal.clone());
-                })
-                .label(format!("Retirer : {name}")),
-            );
-        } else if !leaving {
-            row = row.child(
-                quiet_button(format!("allow-{key}"), "Autoriser", move |s, _| {
-                    s.authorize(host, network, revision);
-                })
-                .label(format!("Autoriser : {name}")),
-            );
-        }
-        page = page.child(row);
+        let row =
+            line().child(paragraph(format!("{name} : {state}")).key(format!("route-{route}")));
+        page = page.child(if leaving {
+            row
+        } else if allowed {
+            let revoke = Command::Revoke {
+                robot: key,
+                host,
+                network,
+            };
+            row.child(
+                order(format!("revoke-{route}"), "Retirer", revoke)
+                    .label(format!("Retirer : {name}")),
+            )
+        } else {
+            let authorize = Command::Authorize {
+                robot: key,
+                host,
+                network,
+                revision: status.revision,
+            };
+            row.child(
+                order(format!("allow-{route}"), "Autoriser", authorize)
+                    .label(format!("Autoriser : {name}")),
+            )
+        });
     }
     page.child(paragraph(format!("Avec Tailscale : {LEAVES_HOME}")).key("leaves-home"))
 }
 
-fn listening(s: &Mayoli, status: &Status, mut page: El) -> El {
+fn listening(s: &Mayoli, robot: &RobotView, status: &Status, mut page: El) -> El {
     let near = s.companion.near().is_some();
-    let this = Some(s.settings.identity());
-    let astray = status.host == this && s.companion.attended == Some(false);
+    let here = status.host.is_some() && status.host == robot.me;
+    let granted = status.routes.lan || status.routes.tailscale;
     page = page
         .child(section("Écoute"))
         .child(
-            paragraph(if status.networks.is_empty() {
-                "Micro non autorisé. Autorisez d’abord un trajet."
-            } else {
+            paragraph(if granted {
                 "Micro autorisé pour l’hôte actif. Il s’ouvre seulement pendant un jeu."
+            } else {
+                "Micro non autorisé. Autorisez d’abord un trajet."
             })
             .key("robot-mic"),
         )
@@ -461,59 +477,77 @@ fn listening(s: &Mayoli, status: &Status, mut page: El) -> El {
             .live_region(LiveRegion::Polite),
         )
         .child(
-            paragraph(match (&status.answering, &status.trouble) {
-                _ if !near => String::new(),
-                (Some(Network::Lan), _) => "Hôte relié par le réseau de la maison.".to_owned(),
-                (Some(Network::Tailscale), _) => "Hôte relié par Tailscale.".to_owned(),
-                (_, Some(trouble)) => format!("{trouble}."),
-                _ if astray => {
-                    "Aucun hôte relié. Cet ordinateur ne joint pas Mayoli par le trajet utilisé."
-                        .to_owned()
+            paragraph(match (status.answering, status.host_trouble) {
+                _ if !near => "",
+                (Some(Network::Lan), _) => "Hôte relié par le réseau de la maison.",
+                (Some(Network::Tailscale), _) => "Hôte relié par Tailscale.",
+                (_, Some(trouble)) => host_sentence(trouble),
+                _ if here && s.companion.attended == Some(false) => {
+                    "Aucun hôte relié. Cet ordinateur ne joint pas Mayoli par les trajets autorisés."
                 }
-                _ => "Aucun hôte relié.".to_owned(),
+                _ => "Aucun hôte relié.",
             })
             .key("robot-answering"),
         );
-    if status.incident {
+    if status.alert {
         page = page
             .child(
                 paragraph("La voix est coupée après un incident. Vérifiez l’hôte et les trajets.")
                     .key("robot-incident")
                     .live_region(LiveRegion::Polite),
             )
-            .child(quiet_button("restore", "Rétablir la voix", |s, _| {
-                s.order_as_adult(Request::RestoreProtection);
-            }));
+            .child(order(
+                "restore",
+                "Rétablir la voix",
+                Command::RestoreProtection { robot: robot.key },
+            ));
     }
-    page.child(if s.companion.testing {
-        paragraph("Essai en cours…").key("robot-testing")
-    } else {
-        quiet_button("robot-test", "Tester", |s, _| s.test_robot())
-            .description("Une phrase d’essai suit le trajet réel. Le micro reste coupé.")
-    })
+    let trial = match status.trial {
+        Some(Trial::Running) => "Essai en cours…",
+        Some(Trial::Passed) => "L’hôte du robot a répondu à la phrase d’essai.",
+        Some(Trial::Failed(trouble)) => host_sentence(trouble),
+        None => "",
+    };
+    page = page.child(
+        paragraph(trial)
+            .key("robot-trial")
+            .live_region(LiveRegion::Polite),
+    );
+    if status.trial == Some(Trial::Running) {
+        return page;
+    }
+    page.child(
+        order(
+            "robot-test",
+            "Tester",
+            Command::Rehearse { robot: robot.key },
+        )
+        .description("Une phrase d’essai suit le trajet réel. Le micro reste coupé."),
+    )
 }
 
-fn comfort(s: &Mayoli, status: &Status, page: El) -> El {
-    let reduced = status.reduced_motion;
-    let state = if reduced { "oui" } else { "non" };
-    let library = &s.outside.library;
-    let current = status.notices >= library.registry(Target::K151).revision();
+fn comfort(robot: &RobotView, status: &Status, page: El) -> El {
+    let state = if status.calm { "oui" } else { "non" };
+    let calm = Command::SetCalm {
+        robot: robot.key,
+        calm: !status.calm,
+    };
     page.child(section("Mouvements et rappels"))
         .child(
-            quiet_button(
+            order(
                 "reduce-motion",
                 format!("Réduire les animations : {state}"),
-                move |s, _| s.order(Request::ReduceMotion(!reduced), |_, _| {}),
+                calm,
             )
             .label("Réduire les animations")
             .role("switch")
-            .checked(reduced),
+            .checked(status.calm),
         )
         .child(
-            paragraph(if current {
-                "Rappels de sécurité : à jour."
-            } else {
+            paragraph(if robot.recall_pending {
                 "Rappels de sécurité : en attente. Mayoli les reçoit dès qu’il répond."
+            } else {
+                "Rappels de sécurité : à jour."
             })
             .key("robot-recalls")
             .live_region(LiveRegion::Polite),

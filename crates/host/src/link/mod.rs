@@ -1,9 +1,10 @@
-pub mod control;
 mod wire;
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpStream;
 use std::num::NonZeroU64;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use mayoli_core::{
     Action, Core, Event, HostProposal, HostTurnRequest, ListenId, PhaseKind, QuestionId, ReplyId,
@@ -21,6 +22,10 @@ const BLOCK: usize = 320;
 const TAG: usize = 16;
 const HEADER: usize = 64;
 pub const FRAME: usize = HEADER + TAG;
+pub const PORT: u16 = 47_151;
+pub const PRESENCE_LIMIT: Duration = Duration::from_secs(6);
+pub const TRANSFER_LIMIT: Duration = Duration::from_secs(5);
+pub const DECISION_LIMIT: Duration = Duration::from_secs(60);
 type Hello = [u8; 48];
 type Welcome = [u8; 80];
 type Fingerprint = [u8; 32];
@@ -184,6 +189,27 @@ impl Capture {
 impl From<snow::Error> for Error {
     fn from(_: snow::Error) -> Self {
         Self::Link
+    }
+}
+
+pub fn deadlines(stream: &TcpStream, read: Duration) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(read))?;
+    stream.set_write_timeout(Some(TRANSFER_LIMIT))
+}
+
+pub fn announce(mut stream: impl Write, route: Route) -> Result<(), Error> {
+    let route = u8::from(route == Route::Tailscale);
+    stream.write_all(&[route]).map_err(|_| Error::Link)
+}
+
+pub fn announced(mut stream: impl Read) -> Result<Route, Error> {
+    let mut route = [0];
+    stream.read_exact(&mut route).map_err(|_| Error::Link)?;
+    match route {
+        [0] => Ok(Route::Lan),
+        [1] => Ok(Route::Tailscale),
+        _ => Err(Error::Link),
     }
 }
 

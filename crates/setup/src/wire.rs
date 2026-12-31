@@ -1,10 +1,12 @@
 use std::fmt;
 
 use mayoli_core::{DeviceId, Route, VoiceLink};
-use mayoli_modules::{Error, Hex, quiz::Settings};
+use mayoli_modules::{Block, Error, Hex, Slot, quiz::Settings};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use ts_rs::TS;
+
+const LONGEST_TITLE: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
@@ -35,6 +37,7 @@ pub enum Trouble {
     Settings,
     Launch,
     Planned,
+    Host,
 }
 
 impl fmt::Display for Trouble {
@@ -85,6 +88,35 @@ impl From<Network> for Route {
     }
 }
 
+impl From<Route> for Network {
+    fn from(route: Route) -> Self {
+        match route {
+            Route::Lan => Self::Lan,
+            Route::Tailscale => Self::Tailscale,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "camelCase")]
+pub enum HostTrouble {
+    Busy,
+    Memory,
+    Models,
+    Game,
+    Silent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "camelCase")]
+pub enum Trial {
+    Running,
+    Passed,
+    Failed(HostTrouble),
+}
+
 pub(crate) fn voice_link(host: u16, network: Network) -> VoiceLink {
     VoiceLink {
         host: DeviceId(host),
@@ -126,7 +158,7 @@ pub struct Routes {
 }
 
 impl Routes {
-    pub(crate) fn allows(self, network: Network) -> bool {
+    pub fn allows(self, network: Network) -> bool {
         match network {
             Network::Lan => self.lan,
             Network::Tailscale => self.tailscale,
@@ -151,6 +183,28 @@ pub struct Installed {
     pub blocked: Option<String>,
 }
 
+impl Installed {
+    pub fn of(slot: &Slot<'_>) -> Option<Self> {
+        let game = slot.active()?;
+        let manifest = game.manifest();
+        let short = |name: &str| name.chars().take(LONGEST_TITLE).collect();
+        Some(Self {
+            id: slot.id().to_owned(),
+            title: short(&manifest.title),
+            author: short(&manifest.author),
+            author_key: Hex(game.author_key()),
+            version: manifest.version,
+            fingerprint: Hex(game.fingerprint()),
+            settings: slot.settings().map(Settings::from),
+            blocked: slot.block().map(|block| match block {
+                Block::Recalled { reason } | Block::Incompatible { reason, .. } => {
+                    reason.to_owned()
+                }
+            }),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct Limits {
@@ -169,7 +223,9 @@ pub struct Status {
     pub routes: Routes,
     #[cfg_attr(test, ts(type = "number"))]
     pub revision: u64,
-    pub host_ready: bool,
+    pub answering: Option<Network>,
+    pub host_trouble: Option<HostTrouble>,
+    pub trial: Option<Trial>,
     pub listening: bool,
     pub playing: bool,
     pub alert: bool,
@@ -210,6 +266,8 @@ pub(crate) enum Request {
         network: Network,
     },
     RemoveDevice(u16),
+    Rehearse,
+    RestoreProtection,
     Install(Install),
     RemoveGame {
         id: String,
@@ -240,6 +298,7 @@ impl Request {
             Self::Status
                 | Self::JoinWifi { .. }
                 | Self::Refuse(_)
+                | Self::Rehearse
                 | Self::Next(_)
                 | Self::Tune(..)
                 | Self::Calm(_)

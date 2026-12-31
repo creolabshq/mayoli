@@ -14,26 +14,9 @@ pub(super) struct Library {
 }
 
 fn sheet(bytes: &[u8], bundled: bool) -> Result<Sheet, Trouble> {
-    let package = Package::verify(bytes)?;
-    let manifest = package.manifest();
     Ok(Sheet {
-        id: manifest.id.clone(),
-        title: manifest.title.clone(),
-        author: manifest.author.clone(),
-        author_key: Hex(package.author_key()),
-        version: manifest.version,
-        changes: manifest.changes.clone(),
-        minimum_age: manifest.minimum_age,
-        language: manifest.language.clone(),
-        reading_required: manifest.reading_required,
-        hardware: manifest.hardware.clone(),
-        report_url: manifest.report_url.clone(),
-        fingerprint: Hex(package.fingerprint()),
-        size: bytes.len() as u32,
-        computes: manifest.computes(),
-        motion: manifest.capabilities.head_motion == Motion::Required,
         bundled,
-        blocked: None,
+        ..Sheet::of(&Package::verify(bytes)?)
     })
 }
 
@@ -131,7 +114,30 @@ impl Library {
 }
 
 impl Sheet {
-    pub(super) fn obstacle(&self, registry: &Registry, status: &Status) -> Option<Trouble> {
+    pub fn of(package: &Package<'_>) -> Self {
+        let manifest = package.manifest();
+        Self {
+            id: manifest.id.clone(),
+            title: manifest.title.clone(),
+            author: manifest.author.clone(),
+            author_key: Hex(package.author_key()),
+            version: manifest.version,
+            changes: manifest.changes.clone(),
+            minimum_age: manifest.minimum_age,
+            language: manifest.language.clone(),
+            reading_required: manifest.reading_required,
+            hardware: manifest.hardware.clone(),
+            report_url: manifest.report_url.clone(),
+            fingerprint: Hex(package.fingerprint()),
+            size: package.bytes().len() as u32,
+            computes: manifest.computes(),
+            motion: manifest.capabilities.head_motion == Motion::Required,
+            bundled: false,
+            blocked: None,
+        }
+    }
+
+    pub fn obstacle(&self, registry: &Registry, status: &Status) -> Option<Trouble> {
         if let Err(trouble) = unblocked(registry.block(&self.fingerprint.0)) {
             return Some(trouble);
         }

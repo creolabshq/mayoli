@@ -26,7 +26,7 @@ cargo build --release -p mayoli-host -p mayoli-desktop --features mayoli-desktop
 target/release/mayoli
 ```
 
-L’app range les modèles, les jeux et la liste de rappels dans son dossier.
+L’app range les modèles, les jeux, la liste de rappels et le dernier état du robot dans son dossier.
 
 | Système | Dossier (`models` et `games`) |
 | --- | --- |
@@ -58,19 +58,19 @@ Ensuite, il suffit d’ouvrir Mayoli. « Tester » envoie une phrase d’essai �
 
 ### Associer un robot
 
-1. Faites le geste d’association sur le robot. Il affiche un code valable deux minutes.
+1. Faites le geste d’association sur le robot. Il affiche un code à six chiffres, valable deux minutes.
 2. La première fois, connectez cet ordinateur au Wi-Fi temporaire du robot avec le mot de passe affiché.
 3. Dans l’onglet « Robot », copiez le code et choisissez « Associer ».
 4. Indiquez le Wi-Fi de la maison, puis reconnectez cet ordinateur à ce Wi-Fi. L’app retrouve le robot à sa nouvelle adresse.
 
-Pour ajouter un appareil, refaites le geste et copiez le code dessus. Un appareil déjà autorisé doit accepter la demande. Le robot garde quatre appareils au maximum.
+Pour ajouter un appareil, refaites le geste. Sur le nouvel appareil, copiez le code et l’adresse du robot. Un appareil déjà autorisé doit accepter la demande. Le robot garde quatre appareils au maximum. Si le robot change d’adresse et ne répond plus, saisissez la nouvelle et choisissez « Utiliser cette adresse ».
 
 L’onglet sépare les appareils autorisés, l’hôte actif, les trajets de la voix et l’écoute réelle. « Micro autorisé » indique un droit. « Mayoli écoute » indique que le micro est ouvert.
 
-- **Hôte.** Choisissez cet ordinateur ou invitez-en un autre. L’hôte invité prête sa voix et son IA sans pouvoir régler le robot. Il sert le robot même quand sa fenêtre est réduite ou son écran verrouillé.
+- **Hôte.** Choisissez cet ordinateur ou invitez-en un autre. L’app affiche alors un code à copier sur l’autre ordinateur, puis vous acceptez sa demande. L’hôte invité prête sa voix et son IA sans pouvoir régler le robot. Il sert le robot même quand sa fenêtre est réduite ou son écran verrouillé.
 - **Trajets.** Le réseau de la maison fonctionne sans Internet. Avec Tailscale, la voix peut quitter la maison.
-- **Robot absent.** Les retraits d’appareil, de trajet ou de jeu et les installations attendent son retour. Annulez-les tant qu’ils sont en attente. Une installation attend aussi que le robot ait gardé la liste de rappels. Les autres réglages demandent que le robot réponde.
-- **Oublier ce robot.** L’app efface son lien. Le robot garde l’accès de cet ordinateur jusqu’à ce qu’un autre appareil le retire.
+- **Robot absent.** Les retraits d’appareil, de trajet ou de jeu et les installations attendent son retour. Annulez-les tant qu’ils sont en attente. Si le robot refuse un changement, sa raison s’affiche et vous pouvez réessayer. Les autres réglages demandent que le robot réponde.
+- **Oublier ce robot.** L’app efface son lien. Si le robot répond, il retire aussi l’accès de cet ordinateur. Sinon, un autre appareil doit le retirer.
 
 ### Choisir les jeux
 

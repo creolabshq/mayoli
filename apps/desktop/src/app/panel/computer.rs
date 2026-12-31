@@ -116,6 +116,7 @@ impl Panel {
             .single_line()
             .color(INK)
             .w_full()
+            .py(12.0)
             .on_edit(move |s: &mut Mayoli| s.edit(field));
         let input = match field {
             Field::Password => input.secure(),
@@ -129,9 +130,7 @@ impl Panel {
             .child(
                 row()
                     .w_full()
-                    .min_h(48.0)
                     .px(12.0)
-                    .center_y()
                     .radius(12.0)
                     .fill(PAPER)
                     .border(2.0, EDGE)

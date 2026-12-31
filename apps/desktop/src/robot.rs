@@ -1,186 +1,97 @@
-use std::fmt;
-use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::thread;
-use std::time::Duration;
+use std::sync::mpsc::channel;
 
-use mayoli_host::Error;
 use mayoli_host::link::StaticSecret;
-use mayoli_host::link::control::{
-    Channel, Code, DECISION_LIMIT, Done, Identity, PRESENCE_LIMIT, Purpose, Refusal, Reply,
-    Request, Status, TRANSFER_LIMIT,
-};
+use mayoli_setup::adult::Platform;
+use mayoli_setup::{HostTrouble, Trouble};
+use rune::AppHandle;
 
-use crate::line::{Place, RETRY};
+use crate::app::Mayoli;
+use crate::library::Library;
 
-const POLL: Duration = Duration::from_secs(2);
-
-#[derive(Clone)]
-pub struct Contact {
-    pub place: Place,
+pub(crate) struct Desk {
+    pub app: AppHandle<Mayoli>,
+    pub library: Arc<Library>,
     pub secret: StaticSecret,
-    pub robot: Identity,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Setback {
-    Unreachable,
-    WrongCode,
-    Refused(Refusal),
-}
+impl Platform for Desk {
+    fn identity(&self) -> Option<StaticSecret> {
+        Some(self.secret.clone())
+    }
 
-impl fmt::Display for Setback {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unreachable => f.write_str("Mayoli ne répond pas"),
-            Self::WrongCode => f.write_str("Le code est faux ou périmé"),
-            Self::Refused(refusal) => refusal.fmt(f),
+    fn load(&self) -> Result<Option<Vec<u8>>, Trouble> {
+        self.library.robots().map_err(|_| Trouble::Storage)
+    }
+
+    fn save(&self, robots: &[u8]) -> Result<(), Trouble> {
+        self.library
+            .keep_robots(robots)
+            .map_err(|_| Trouble::Storage)
+    }
+
+    fn authenticate(&self, _: &str) -> bool {
+        let (approve, approved) = channel();
+        self.app.update(|s, _| s.approve(approve));
+        approved.recv().is_ok()
+    }
+
+    fn join_wifi(&self, _: &str, _: &str) -> bool {
+        false
+    }
+
+    fn leave_wifi(&self) {}
+
+    fn changed(&self, state: &str) {
+        if let Ok(state) = serde_json::from_str(state) {
+            self.app.update(move |s, _| s.robot_heard(state));
         }
     }
 }
 
-pub fn meet(
-    place: &Place,
-    purpose: Purpose,
-    secret: &StaticSecret,
-    code: &Code,
-) -> Result<(Identity, Done), Setback> {
-    let stream = place.reach(purpose).ok_or(Setback::Unreachable)?;
-    let mut channel =
-        Channel::meet(&stream, purpose, secret, code).map_err(|_| Setback::WrongCode)?;
-    let (reply, _) = channel
-        .receive::<Reply>(0)
-        .map_err(|_| Setback::WrongCode)?;
-    let done = reply.outcome.map_err(Setback::Refused)?;
-    Ok((channel.peer(), done))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Contacted {
-    Away,
-    Stranger,
-    Known(Box<Status>),
-}
-
-type Answer = Result<Done, Setback>;
-
-struct Errand {
-    request: Request,
-    file: Vec<u8>,
-    then: Box<dyn FnOnce(Answer) + Send>,
-}
-
-pub struct Remote {
-    errands: Sender<Errand>,
-    open: Arc<AtomicBool>,
-}
-
-impl Drop for Remote {
-    fn drop(&mut self) {
-        self.open.store(false, Ordering::Release);
-    }
-}
-
-impl Remote {
-    pub fn open(contact: Contact, heard: impl Fn(Contacted) + Send + 'static) -> Self {
-        let (errands, inbox) = channel();
-        let open = Arc::new(AtomicBool::new(true));
-        let still_open = open.clone();
-        thread::spawn(move || keep_in_touch(&contact, &inbox, &still_open, &heard));
-        Self { errands, open }
-    }
-
-    pub fn ask(&self, request: Request, file: Vec<u8>, then: impl FnOnce(Answer) + Send + 'static) {
-        let errand = Errand {
-            request,
-            file,
-            then: Box::new(then),
-        };
-        if let Err(refused) = self.errands.send(errand) {
-            (refused.0.then)(Err(Setback::Unreachable));
+pub(crate) fn sentence(trouble: Trouble) -> &'static str {
+    match trouble {
+        Trouble::Unreachable => {
+            "Mayoli ne répond pas. Vérifiez qu’il est allumé et sur le même réseau."
         }
+        Trouble::Consent => "Ces réglages sont réservés à un adulte.",
+        Trouble::File => "Ce fichier n’est plus lisible sur cet ordinateur.",
+        Trouble::Storage => "L’enregistrement a échoué. Réessayez.",
+        Trouble::Gesture => "Faites d’abord le geste d’association pour obtenir un nouveau code.",
+        Trouble::Code => "Ce code est faux ou périmé.",
+        Trouble::Refused => "La demande est refusée ou le code est périmé.",
+        Trouble::Full => "Quatre appareils règlent déjà Mayoli. Retirez-en un d’abord.",
+        Trouble::Access => "Mayoli n’autorise pas cet ordinateur.",
+        Trouble::Outdated => "Les accès ont changé entre-temps. Vérifiez-les, puis recommencez.",
+        Trouble::Playing => "Une partie est en cours.",
+        Trouble::Wifi => {
+            "Mayoli n’a pas pu rejoindre ce Wi-Fi. Vérifiez son nom et son mot de passe."
+        }
+        Trouble::Changed => "Mayoli a changé depuis cette demande. Vérifiez, puis réessayez.",
+        Trouble::Damaged => "Ce fichier est abîmé ou n’est pas un jeu Mayoli signé.",
+        Trouble::Contract => "Ce jeu demande une version plus récente de Mayoli.",
+        Trouble::Author => "L’auteur diffère de celui du jeu installé.",
+        Trouble::Version => "Mayoli a déjà cette version ou une plus récente.",
+        Trouble::Capability => "Il manque à Mayoli du matériel pour ce jeu.",
+        Trouble::Size => "Ce fichier est trop lourd.",
+        Trouble::Space => "Mayoli n’a plus assez de place. Retirez un jeu.",
+        Trouble::Recalled => "Mayoli a rappelé ce jeu.",
+        Trouble::Incompatible => "Ce jeu est incompatible avec le robot.",
+        Trouble::Settings => "Ces réglages ne vont pas ensemble.",
+        Trouble::Launch => "Le jeu n’a pas pu démarrer. Les jeux installés n’ont pas changé.",
+        Trouble::Planned => "Annulez d’abord l’installation prévue.",
+        Trouble::Host => "Aucun hôte relié. L’essai demande un hôte qui répond.",
     }
 }
 
-impl Contact {
-    fn call(&self) -> Option<Channel<TcpStream>> {
-        let stream = self.place.reach(Purpose::Control)?;
-        Channel::call(stream, &self.secret, self.robot).ok()
-    }
-}
-
-fn exchange(
-    channel: &mut Channel<TcpStream>,
-    request: &Request,
-    file: &[u8],
-) -> Result<Reply, Error> {
-    let patience = match request {
-        Request::Status => PRESENCE_LIMIT,
-        _ => DECISION_LIMIT + TRANSFER_LIMIT,
-    };
-    channel
-        .stream()
-        .set_read_timeout(Some(patience))
-        .map_err(|_| Error::Link)?;
-    channel.send(request, file)?;
-    channel.receive(0).map(|(reply, _)| reply)
-}
-
-fn keep_in_touch(
-    contact: &Contact,
-    errands: &Receiver<Errand>,
-    still_open: &AtomicBool,
-    heard: &impl Fn(Contacted),
-) {
-    loop {
-        let mut channel = contact.call();
-        let mut wait = Duration::ZERO;
-        if channel.is_none() {
-            heard(Contacted::Away);
-            wait = RETRY;
+pub(crate) fn host_sentence(trouble: HostTrouble) -> &'static str {
+    match trouble {
+        HostTrouble::Busy => "Hôte déjà occupé.",
+        HostTrouble::Memory => {
+            "Mémoire insuffisante sur l’hôte. Libérez de la mémoire et réessayez."
         }
-        loop {
-            let errand = match errands.recv_timeout(wait) {
-                Ok(errand) => Some(errand),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-            if !still_open.load(Ordering::Acquire) {
-                return;
-            }
-            let Some(open) = &mut channel else {
-                let Some(errand) = errand else { break };
-                (errand.then)(Err(Setback::Unreachable));
-                continue;
-            };
-            wait = POLL;
-            let (request, file, then) = match errand {
-                Some(errand) => (errand.request, errand.file, Some(errand.then)),
-                None => (Request::Status, Vec::new(), None),
-            };
-            let reply = exchange(open, &request, &file);
-            let lost = reply.is_err();
-            let answer = match reply {
-                Ok(reply) => {
-                    heard(match reply.status {
-                        Some(status) => Contacted::Known(Box::new(status)),
-                        None => Contacted::Stranger,
-                    });
-                    reply.outcome.map_err(Setback::Refused)
-                }
-                Err(_) => {
-                    heard(Contacted::Away);
-                    Err(Setback::Unreachable)
-                }
-            };
-            if let Some(then) = then {
-                then(answer);
-            }
-            if lost {
-                break;
-            }
-        }
+        HostTrouble::Models => "L’hôte n’a pas pu lancer la voix et l’IA. Vérifiez ses modèles.",
+        HostTrouble::Game => "L’hôte n’a pas le fichier de ce jeu. Importez-le sur cet ordinateur.",
+        HostTrouble::Silent => "L’hôte n’a pas répondu à temps.",
     }
 }

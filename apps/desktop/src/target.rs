@@ -237,7 +237,7 @@ impl<D: Devices> Target<D> {
         let perform = |package: &Package<'_>, action| launch.perform(package, action);
         match change {
             Change::PlayNext(id) => self.shelf.choose(&id),
-            Change::Configure(id, settings) => self.shelf.configure(&id, settings.config()?),
+            Change::Configure(id, settings) => self.shelf.configure(&id, settings.try_into()?),
             Change::Install(file) => self.shelf.install(by, file, perform),
             Change::Remove(id) => self.shelf.remove(by, &id, perform),
         }

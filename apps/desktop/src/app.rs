@@ -5,10 +5,11 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
 use mayoli_core::{
-    ActionId, CoreSnapshot, GameVisibility, ListeningIndicator, PhaseKind, Route, TurnStageKind,
+    ActionId, CoreSnapshot, GameVisibility, ListeningIndicator, PhaseKind, TurnStageKind,
 };
 use mayoli_host::Error;
-use mayoli_host::link::control::Shelved;
+use mayoli_host::link::StaticSecret;
+use mayoli_setup::Installed;
 use rune::credentials::{CredentialError, Credentials};
 use rune::{
     App, AppHandle, AppSpec, Cx, El, Family, Icon, Key, KeyEvent, LiveRegion, PowerEvent,
@@ -17,9 +18,8 @@ use rune::{
 
 use crate::engines::{Models, Preparation};
 use crate::library::Library;
-use crate::line::{Attendance, Dial, Door, OpenDoor, PORT, Place, Trouble};
-use crate::robot::Contact;
-use crate::settings::{Planned, Settings};
+use crate::line::{Attendance, Contact, Dial, Door, OpenDoor, PORT, Place, Trouble};
+use crate::settings::Settings;
 use crate::target::{Input, remote};
 
 mod companion;
@@ -74,7 +74,7 @@ pub struct Outside {
     pub inputs: Sender<Input>,
     pub integrated: Dial,
     pub open_door: Box<dyn Fn(Door) -> io::Result<OpenDoor>>,
-    pub attend: Box<dyn Fn(Contact, Route, Attended) -> Attendance>,
+    pub attend: Box<dyn Fn(Contact, StaticSecret, Attended) -> Attendance>,
     pub locate: Box<dyn Fn(&str) -> Place>,
     pub authenticate: fn(Answer),
     pub store: Credentials,
@@ -113,13 +113,12 @@ pub struct Mayoli {
     store: Sender<StoreJob>,
     settings: Settings,
     companion: Companion,
-    games: Vec<Shelved>,
+    games: Vec<Installed>,
     next: String,
     engines: Option<Result<(), Error>>,
     preparation: Option<Progress>,
     rehearsing: bool,
     tuning: bool,
-    cancelled: Vec<Planned>,
     imports: u64,
     window: Window,
     reported: GameVisibility,
@@ -160,7 +159,6 @@ pub fn app(outside: Outside) -> App<Mayoli> {
         preparation: None,
         rehearsing: false,
         tuning: false,
-        cancelled: Vec::new(),
         imports: 0,
         window: Window::default(),
         reported: GameVisibility::Hidden,
@@ -193,11 +191,14 @@ impl Mayoli {
         self.load_engines();
         self.with_store(Settings::load, |s, settings| {
             let readable = settings.is_ok();
+            let reachable = matches!(settings, Ok(_) | Err(CredentialError::Invalid));
             if let Ok(Some(settings)) = settings {
                 s.settings = settings;
             }
             s.apply();
-            s.follow_robot();
+            if reachable {
+                s.follow_robots();
+            }
             if !readable {
                 s.notice = Some(
                     "Les réglages sont illisibles. Mayoli joue avec cet ordinateur.".to_owned(),
@@ -241,18 +242,6 @@ impl Mayoli {
         change: impl FnOnce(&mut Settings) + Send + 'static,
         then: impl FnOnce(&mut Self) + Send + 'static,
     ) {
-        self.record(change, |s, saved| {
-            if saved {
-                then(s);
-            }
-        });
-    }
-
-    fn record(
-        &self,
-        change: impl FnOnce(&mut Settings) + Send + 'static,
-        then: impl FnOnce(&mut Self, bool) + Send + 'static,
-    ) {
         let known = self.settings.clone();
         let work = move |store: &Credentials| {
             let mut settings = match Settings::load(store) {
@@ -265,16 +254,11 @@ impl Mayoli {
         };
         self.with_store(work, |s, saved| match saved {
             Ok(settings) => {
-                let before = std::mem::replace(&mut s.settings, settings);
-                if before.followed() != s.settings.followed() {
-                    s.follow_robot();
-                }
-                then(s, true);
+                s.settings = settings;
+                s.follow_robots();
+                then(s);
             }
-            Err(_) => {
-                s.tell("Le trousseau du système a refusé l’enregistrement.");
-                then(s, false);
-            }
+            Err(_) => s.tell("Le trousseau du système a refusé l’enregistrement."),
         });
     }
 
@@ -408,7 +392,7 @@ impl Mayoli {
 
     pub fn shelved(
         &mut self,
-        games: Vec<Shelved>,
+        games: Vec<Installed>,
         next: String,
         change: Result<(), mayoli_modules::Error>,
         kept: bool,

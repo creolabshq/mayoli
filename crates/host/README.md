@@ -20,17 +20,9 @@ For clipped, uncertain or wordless quiz input, the judge can only request a repe
 
 Use a fresh `Cancel` per turn. On interruption, call `interrupt` from the supervising thread, close any blocked transport and discard pending replies. Never log inputs, outputs or engine diagnostics. Mutable inputs and owned exchange buffers are wiped on return, including errors.
 
-## Control channel to the robot
+## Voice line of the robot
 
-`link/control.rs` carries every adult request to a robot. Devices always call the robot, on TCP port 47151. The first byte is a `Purpose`, in clear.
-
-| Purpose | Handshake | Then |
-| --- | --- | --- |
-| `Voice(route)` | Noise KK, started by the host as above | The [adapter contract](#adapter-contract) |
-| `Control` | Noise IK with the robot's known identity | One `Request`, an optional file and one `Reply` at a time |
-| `Pairing`, `Invitation` | Noise XXpsk3 with the one-time `Code` | One `Reply`, then the stream closes |
-
-A `Code` has 12 characters without I, L, O or U, about 60 bits. A wrong code fails the handshake and leaves the pending code usable until it expires. The robot accepts files only from an approved device. Each `Reply` holds the outcome and, for an approved device, the full `Status`. The robot identifies the caller by its authenticated key and ignores any identity in the payload for access rights.
+The host calls the robot on TCP port 47151 (`PORT`), so the host needs no open port. It sends one byte for the route in clear with `announce`, then starts the Noise KK handshake as above. The robot reads the route with `announced` and refuses one that has no consent. Adults configure the robot with [`mayoli-setup`](../setup/README.md) on another port.
 
 ## Desktop engines and tests
 

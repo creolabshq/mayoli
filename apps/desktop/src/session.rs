@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use mayoli_core::{Action, ActionId, CoreSnapshot, ListenId, ListeningIndicator, StepOutput};
 use mayoli_host::link::Recording;
-use mayoli_host::link::control::Shelved;
 use mayoli_modules::{Error, Shelf};
+use mayoli_setup::Installed;
 use rune::AppHandle;
 use rune::privacy::{Permission, PermissionStatus, status};
 
@@ -130,7 +130,7 @@ impl Devices for Computer {
     fn shelved(&mut self, shelf: &Shelf<'static>, change: Option<Result<(), Error>>) {
         let kept = change.is_none() || self.library.keep(shelf).is_ok();
         let change = change.unwrap_or(Ok(()));
-        let games = shelf.slots().filter_map(Shelved::of).collect();
+        let games = shelf.slots().filter_map(Installed::of).collect();
         let next = shelf.next().to_owned();
         self.app
             .update(move |s, _| s.shelved(games, next, change, kept));

@@ -32,16 +32,16 @@ authentifié relèvent de [#57](https://github.com/creolabshq/mayoli/issues/57).
 
 ## Liaison avec les appareils de la maison
 
-L’option `link` ajoute `src/robot.rs`, le côté robot de la [liaison de réglage](../../crates/host/README.md#control-channel-to-the-robot).
-La [mini-app](../desktop/README.md) l’utilise dans ses tests avec le vrai chiffrement. Le firmware ne l’active pas encore.
-`Robot` tient les droits, le code affiché, l’hôte et les jeux. Appelez `tick` avec l’heure depuis le démarrage, `advance`
-pour chaque événement local et `serve` pour chaque connexion. `tick` réessaie aussi une fermeture du micro qui a échoué. Implémentez `Body` pour l’écran, le son, le Wi-Fi et la NVS.
+[`mayoli-setup`](../../crates/setup/README.md) tient les droits, le code affiché, l’hôte et les jeux du robot. Son `Service` répond aux
+appareils de l’adulte sur le port 47152. L’option `link` ajoute `src/robot.rs`, la [liaison vocale](../../crates/host/README.md#voice-line-of-the-robot)
+du même robot sur le port 47151. Créez un seul `VoiceLine` et appelez `serve` pour chaque connexion. Il accepte un hôte à la fois,
+raccroche à la fin de la partie ou après six secondes de silence, et transmet l’essai de la voix.
+La [mini-app](../desktop/README.md) utilise les deux dans ses tests avec le vrai chiffrement. Le firmware ne les active pas encore.
 
 [#57](https://github.com/creolabshq/mayoli/issues/57) doit encore ajouter :
 
-- l’enregistrement de l’identité, des appareils autorisés, des accords, des jeux et de la liste de rappels. `Robot` les garde en mémoire vive ;
-- le son et l’affichage réels. `Body::perform` doit aujourd’hui terminer l’action avant de répondre ;
-- la capture du micro vers l’hôte et l’heure du cœur pendant un silence ;
+- un `Board` pour l’écran, le Wi-Fi, le son et l’enregistrement en mémoire flash ;
+- la capture du micro vers l’hôte ;
 - la vérification du trajet. Le robot croit aujourd’hui le trajet qu’annonce l’hôte authentifié, car une passerelle Tailscale masque l’adresse d’origine ;
 - le point d’accès Wi-Fi temporaire, son mot de passe et l’affichage du code.
 

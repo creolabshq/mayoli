@@ -166,7 +166,7 @@ pub struct Phone {
     states: Receiver<String>,
     pub vault: Arc<Vault>,
     folder: Arc<TempDir>,
-    notices: Option<&'static [u8]>,
+    notices: Option<Arc<[u8]>>,
 }
 
 impl Phone {
@@ -175,15 +175,11 @@ impl Phone {
     }
 
     pub fn update(mut self, notices: Vec<u8>) -> Result<Self> {
-        self.notices = Some(Box::leak(notices.into_boxed_slice()));
+        self.notices = Some(notices.into());
         self.restart()
     }
 
-    fn open(
-        vault: Arc<Vault>,
-        folder: Arc<TempDir>,
-        notices: Option<&'static [u8]>,
-    ) -> Result<Self> {
+    fn open(vault: Arc<Vault>, folder: Arc<TempDir>, notices: Option<Arc<[u8]>>) -> Result<Self> {
         let (sender, states) = channel();
         let handset = Handset {
             vault: vault.clone(),
@@ -192,7 +188,7 @@ impl Phone {
         let catalog = Catalog {
             mayoli_key: mayoli().verifying_key().to_bytes(),
             game: QUIZ,
-            notices,
+            notices: notices.clone(),
         };
         let adult = Adult::open(Arc::new(handset), catalog, folder.path().join("games"))?;
         Ok(Self {
@@ -208,7 +204,7 @@ impl Phone {
         if let Some(adult) = self.adult.take() {
             adult.close();
         }
-        Self::open(self.vault.clone(), self.folder.clone(), self.notices)
+        Self::open(self.vault.clone(), self.folder.clone(), self.notices.take())
     }
 
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<String> {

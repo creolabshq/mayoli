@@ -3,16 +3,18 @@ use std::sync::Arc;
 use std::thread;
 
 use mayoli_core::{Difficulty, TargetCapabilities, questions_for_difficulty_count};
-use mayoli_host::link::control::{Request, Shelved};
 use mayoli_modules::quiz::Settings;
-use mayoli_modules::{Block, Error, MAX_FILE_BYTES, Package, Target};
+use mayoli_modules::{Block, Error, Hex, MAX_FILE_BYTES, Package, Target};
+use mayoli_setup::Installed;
+use mayoli_setup::adult::{Command, Plan, RobotView, Sheet};
 use rune::{El, FileDialogOptions, Tx, col, text};
 
+use super::super::companion::plans;
 use super::super::palette::INK;
 use super::super::{BUTTON, Mayoli, button, paragraph, quiet_button};
 use super::{Panel, choices, line, section};
 use crate::library::{self, LIMITS};
-use crate::settings::Planned;
+use crate::robot::sentence;
 use crate::target::{Change, Input};
 
 const OFFICIAL_GAMES: &str = "https://github.com/creolabshq/mayoli/tree/main/modules";
@@ -47,29 +49,33 @@ fn knobs(settings: &Settings) -> [Knob; 3] {
 }
 
 impl Mayoli {
-    fn games_on_robot(&self) -> bool {
-        let robot = self.settings.robot.as_ref();
-        let chosen = self.panel.as_ref().is_some_and(|p| p.games.on_robot);
-        chosen && robot.is_some_and(|robot| robot.adult)
+    fn robot_to_play(&self) -> Option<&RobotView> {
+        let panel = self.panel.as_ref()?;
+        self.companion.robot().filter(|_| panel.games.on_robot)
     }
 
-    fn installed(&self, on_robot: bool) -> &[Shelved] {
-        match &self.companion.status {
-            _ if !on_robot => &self.games,
-            Some(status) => &status.games,
-            None => &[],
+    fn installed(&self, robot: Option<&RobotView>) -> &[Installed] {
+        match robot.map(|_| self.companion.status()) {
+            None => &self.games,
+            Some(Some(status)) => &status.games,
+            Some(None) => &[],
         }
     }
 
-    fn play_next(&mut self, on_robot: bool, id: String) {
-        if on_robot {
-            self.order(Request::PlayNext(id), |_, _| {});
-        } else {
-            self.send(Input::Manage(Change::PlayNext(id)));
+    fn play_next(&mut self, robot: Option<Hex>, game: String) {
+        match robot {
+            Some(robot) => self.order(Command::ChooseNext { robot, game }),
+            None => self.send(Input::Manage(Change::PlayNext(game))),
         }
     }
 
-    fn adjust(&mut self, on_robot: bool, id: String, before: Settings, mut settings: Settings) {
+    fn adjust(
+        &mut self,
+        robot: Option<Hex>,
+        game: String,
+        before: Settings,
+        mut settings: Settings,
+    ) {
         if self.tuning {
             return;
         }
@@ -81,25 +87,20 @@ impl Mayoli {
         if settings.hints == 0 || before.hints == 0 {
             settings.points_after_hint = settings.hints;
         }
-        if on_robot {
-            self.hush();
-            let request = Request::Configure { id, settings };
-            self.ask_robot(request, Vec::new(), |s, answer| {
-                s.tuning = false;
-                if let Err(setback) = answer {
-                    s.tell(format!("{setback}."));
-                }
-            });
-        } else {
-            self.send(Input::Manage(Change::Configure(id, settings)));
+        match robot {
+            Some(robot) => self.order(Command::Tune {
+                robot,
+                game,
+                settings,
+            }),
+            None => self.send(Input::Manage(Change::Configure(game, settings))),
         }
     }
 
-    fn withdraw(&mut self, on_robot: bool, id: String, game: [u8; 32]) {
-        if on_robot {
-            self.plan(Planned::Remove { id, game });
-        } else {
-            self.confirm_adult(|s| s.send(Input::Manage(Change::Remove(id))));
+    fn withdraw(&mut self, robot: Option<Hex>, game: String) {
+        match robot {
+            Some(robot) => self.order(Command::RemoveGame { robot, game }),
+            None => self.confirm_adult(|s| s.send(Input::Manage(Change::Remove(game)))),
         }
     }
 
@@ -133,69 +134,86 @@ impl Mayoli {
         let Some(package) = panel.games.candidate.clone() else {
             return;
         };
-        let on_robot = self.games_on_robot();
-        let id = &package.manifest().id;
-        let installed = self.installed(on_robot).iter();
-        let replaces = installed.clone().find(|game| game.id == *id);
-        let replaces = replaces.map(|game| game.game);
-        self.confirm_adult(move |s| {
-            let library = s.outside.library.clone();
-            let kept = package.clone();
-            s.with_store(
-                move |_| library.add(kept),
-                move |s, added| {
-                    if added.is_err() {
-                        return s.tell("Cet ordinateur n’a pas pu garder ce fichier.");
-                    }
-                    if let Some(panel) = &mut s.panel {
-                        panel.games.candidate = None;
-                    }
-                    if on_robot {
-                        let game = package.fingerprint();
-                        s.schedule(Planned::Install { game, replaces });
-                    } else {
-                        let file = package.bytes().to_vec();
-                        s.send(Input::Manage(Change::Install(file)));
-                        s.close_panel();
-                    }
-                },
-            );
-        });
+        match self.robot_to_play().map(|robot| robot.key) {
+            Some(robot) => self.keep_game(package, move |s, fingerprint| {
+                if !s.companion.knows(&fingerprint) {
+                    let path = s.outside.library.path(&fingerprint);
+                    s.order(Command::Import {
+                        path: path.to_string_lossy().into_owned(),
+                    });
+                }
+                s.order(Command::Install {
+                    robot,
+                    fingerprint: Hex(fingerprint),
+                });
+            }),
+            None => self.confirm_adult(move |s| {
+                let file = package.bytes().to_vec();
+                s.keep_game(package, |s, _| {
+                    s.send(Input::Manage(Change::Install(file)));
+                    s.close_panel();
+                });
+            }),
+        }
     }
 
-    fn objection(&self, on_robot: bool, package: &Package<'_>) -> Option<String> {
-        let (target, capabilities) = if on_robot {
-            (Target::K151, TargetCapabilities::full_robot())
-        } else {
-            (Target::Desktop, TargetCapabilities::desktop())
-        };
-        if let Err(error) = package.check_target(capabilities) {
-            return Some(error.to_string());
-        }
+    fn keep_game(
+        &self,
+        package: Arc<Package<'static>>,
+        then: impl FnOnce(&mut Self, [u8; 32]) + Send + 'static,
+    ) {
+        let library = self.outside.library.clone();
+        let fingerprint = package.fingerprint();
+        self.with_store(
+            move |_| library.add(package),
+            move |s, added| {
+                if added.is_err() {
+                    return s.tell("Cet ordinateur n’a pas pu garder ce fichier.");
+                }
+                if let Some(panel) = &mut s.panel {
+                    panel.games.candidate = None;
+                }
+                then(s, fingerprint);
+            },
+        );
+    }
+
+    fn objection(&self, robot: Option<&RobotView>, package: &Package<'_>) -> Option<String> {
+        let target = robot.map_or(Target::Desktop, |_| Target::K151);
         let registry = self.outside.library.registry(target);
         match registry.block(&package.fingerprint()) {
-            Some(Block::Recalled { reason }) => return Some(format!("Jeu rappelé : {reason}")),
+            Some(Block::Recalled { reason }) => return Some(format!("Jeu rappelé : {reason}.")),
             Some(Block::Incompatible { reason, .. }) => {
-                return Some(format!("Incompatible : {reason}"));
+                return Some(format!("Incompatible : {reason}."));
             }
             None => {}
         }
+        if robot.is_some() {
+            let Some(status) = self.companion.status() else {
+                return Some("Il n’a pas encore répondu.".to_owned());
+            };
+            let trouble = Sheet::of(package).obstacle(registry, status)?;
+            return Some(sentence(trouble).to_owned());
+        }
+        if let Err(error) = package.check_target(TargetCapabilities::desktop()) {
+            return Some(format!("{error}."));
+        }
         let manifest = package.manifest();
         if manifest.contract == 2 && LIMITS.fuel == 0 {
-            return Some(Error::Contract.to_string());
+            return Some(format!("{}.", Error::Contract));
         }
-        if !on_robot && self.state.is_some_and(|state| state.incident.is_some()) {
+        if self.state.is_some_and(|state| state.incident.is_some()) {
             return Some(
-                "la voix est coupée. Enregistrez d’abord l’hôte dans « Cet ordinateur »".to_owned(),
+                "La voix est coupée. Enregistrez d’abord l’hôte dans « Cet ordinateur »."
+                    .to_owned(),
             );
         }
-        let mut installed = self.installed(on_robot).iter();
-        let installed = installed.find(|game| game.id == manifest.id)?;
-        if installed.author_key != package.author_key() {
-            return Some(Error::Author.to_string());
+        let installed = self.games.iter().find(|game| game.id == manifest.id)?;
+        if installed.author_key.0 != package.author_key() {
+            return Some(format!("{}.", Error::Author));
         }
         (installed.blocked.is_none() && installed.version >= manifest.version)
-            .then(|| format!("La version {} est déjà installée", installed.version))
+            .then(|| format!("La version {} est déjà installée.", installed.version))
     }
 }
 
@@ -214,8 +232,9 @@ fn import(tx: &mut Tx) {
 
 impl Panel {
     pub(super) fn games(&self, s: &Mayoli, mut page: El) -> El {
-        let on_robot = s.games_on_robot();
-        if s.settings.robot.as_ref().is_some_and(|robot| robot.adult) {
+        let robot = s.robot_to_play();
+        let on_robot = robot.is_some();
+        if s.companion.robot().is_some() {
             page = page.child(section("Appareil à régler")).child(choices(
                 "games-for",
                 "Appareil à régler",
@@ -231,11 +250,11 @@ impl Panel {
                 },
             ));
         }
-        let next = match &s.companion.status {
-            Some(status) if on_robot => &status.next,
-            _ => &s.next,
+        let next = match robot {
+            Some(robot) => robot.status.as_ref().and_then(|s| s.next.as_ref()),
+            None => Some(&s.next),
         };
-        let games = s.installed(on_robot);
+        let games = s.installed(robot);
         page = page.child(section("Jeux installés"));
         if games.is_empty() {
             page = page.child(
@@ -248,10 +267,10 @@ impl Panel {
             );
         }
         for game in games {
-            page = page.child(installed(s, on_robot, game, game.id == *next));
+            page = page.child(installed(robot, game, next == Some(&game.id)));
         }
-        if on_robot {
-            page = s.planned(page);
+        if let Some(robot) = robot {
+            page = s.planned(robot, page);
         }
         page = page.child(section("Ajouter un jeu")).child(
             line()
@@ -269,14 +288,19 @@ impl Panel {
                 )),
         );
         match &self.games.candidate {
-            Some(package) => candidate(s, on_robot, package, page),
+            Some(package) => candidate(s, robot, package, page),
             None => page,
         }
     }
 }
 
-fn installed(s: &Mayoli, on_robot: bool, game: &Shelved, next: bool) -> El {
+fn installed(robot: Option<&RobotView>, game: &Installed, next: bool) -> El {
     let id = &game.id;
+    let key = robot.map(|robot| robot.key);
+    let concerns = |plan: &Plan| match plan {
+        Plan::Install { game, .. } | Plan::RemoveGame { game, .. } => game == id,
+        Plan::Revoke { .. } | Plan::RemoveDevice { .. } => false,
+    };
     let mut entry = col()
         .key(format!("game-{id}"))
         .role("group")
@@ -300,31 +324,30 @@ fn installed(s: &Mayoli, on_robot: bool, game: &Shelved, next: bool) -> El {
             quiet_button(
                 format!("play-{id}"),
                 "Jouer au prochain réveil",
-                move |s, _| s.play_next(on_robot, chosen.clone()),
+                move |s, _| s.play_next(key, chosen.clone()),
             )
             .label(format!("Jouer à « {} » au prochain réveil", game.title)),
         );
     }
-    let planned = &s.settings.planned;
-    if on_robot && planned.iter().any(|p| p.installed() == Some(game.game)) {
+    if robot.is_some_and(|robot| plans(robot, concerns)) {
         actions = actions.child(paragraph("Changement en attente").key(format!("waiting-{id}")));
     } else {
-        let (removed, file) = (id.clone(), game.game);
+        let removed = id.clone();
         actions = actions.child(
             quiet_button(format!("withdraw-{id}"), "Retirer", move |s, _| {
-                s.withdraw(on_robot, removed.clone(), file);
+                s.withdraw(key, removed.clone());
             })
             .label(format!("Retirer « {} »", game.title)),
         );
     }
     entry = entry.child(actions);
     match game.settings {
-        Some(settings) => knob_rows(on_robot, id, settings, entry),
+        Some(settings) => knob_rows(key, id, settings, entry),
         None => entry,
     }
 }
 
-fn knob_rows(on_robot: bool, id: &str, settings: Settings, mut entry: El) -> El {
+fn knob_rows(robot: Option<Hex>, id: &str, settings: Settings, mut entry: El) -> El {
     let level = id.to_owned();
     entry = entry.child(paragraph("Difficulté")).child(choices(
         format!("level-{id}"),
@@ -336,7 +359,7 @@ fn knob_rows(on_robot: bool, id: &str, settings: Settings, mut entry: El) -> El 
                 difficulty,
                 ..settings
             };
-            s.adjust(on_robot, level.clone(), settings, chosen);
+            s.adjust(robot, level.clone(), settings, chosen);
         },
     ));
     for (key, name, knob, least, most) in knobs(&settings) {
@@ -352,7 +375,7 @@ fn knob_rows(on_robot: bool, id: &str, settings: Settings, mut entry: El) -> El 
                 let mut chosen = settings;
                 if usable {
                     *knob(&mut chosen) = value.saturating_add_signed(step);
-                    s.adjust(on_robot, id.clone(), settings, chosen);
+                    s.adjust(robot, id.clone(), settings, chosen);
                 }
             };
             row = row.child(
@@ -366,16 +389,12 @@ fn knob_rows(on_robot: bool, id: &str, settings: Settings, mut entry: El) -> El 
     entry
 }
 
-fn candidate(s: &Mayoli, on_robot: bool, package: &Package<'_>, page: El) -> El {
+fn candidate(s: &Mayoli, robot: Option<&RobotView>, package: &Package<'_>, page: El) -> El {
     let manifest = package.manifest();
-    let objection = s.objection(on_robot, package);
-    let target = if on_robot {
-        "Robot Mayoli"
-    } else {
-        "Cet ordinateur"
-    };
+    let objection = s.objection(robot, package);
+    let target = robot.map_or("Cet ordinateur", |_| "Robot Mayoli");
     let verdict = match &objection {
-        Some(reason) => format!("{target} : {reason}."),
+        Some(reason) => format!("{target} : {reason}"),
         None => format!("{target} : compatible. La signature est valide."),
     };
     let mut page = page
@@ -398,7 +417,7 @@ fn candidate(s: &Mayoli, on_robot: bool, package: &Package<'_>, page: El) -> El 
         .child(paragraph(verdict).key("candidate-target"));
     let mut actions = line();
     if objection.is_none() {
-        let known = s.installed(on_robot).iter().any(|g| g.id == manifest.id);
+        let known = s.installed(robot).iter().any(|g| g.id == manifest.id);
         let label = if known { "Remplacer" } else { "Installer" };
         actions = actions.child(button("install", label, |s, _| s.add_game()));
     }

@@ -27,6 +27,7 @@ export const troubles: Record<Trouble, string> = {
   settings: "Ces réglages ne vont pas ensemble.",
   launch: "Le jeu n’a pas démarré sur le robot. La version précédente reste en place.",
   planned: "Annulez d’abord l’installation prévue sur un robot.",
+  host: "Aucun ordinateur relié au robot ne répond.",
 };
 
 export const networks: Record<

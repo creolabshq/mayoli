@@ -2,7 +2,7 @@ use std::thread;
 
 use mayoli_core::{DeviceId, Event, VoiceLink};
 use mayoli_setup::adult::{Command, join_as_host};
-use mayoli_setup::{Network, Routes, StaticSecret, Status, Trouble};
+use mayoli_setup::{HostTrouble, Network, Routes, StaticSecret, Status, Trial, Trouble};
 
 use crate::Result;
 use crate::changes::{echo, install};
@@ -149,7 +149,7 @@ fn withdrawing_the_voice_stops_the_microphone_at_once() -> Result {
     })?;
     let status = phone.status(&home, |status| !status.listening)?;
     assert_eq!(status.routes, Routes::default());
-    assert!(!status.host_ready);
+    assert_eq!(status.answering, None);
     Ok(())
 }
 
@@ -214,8 +214,51 @@ fn a_listening_sign_that_fails_during_an_installation_cuts_the_voice_too() -> Re
     };
     phone.ask(retry.clone())?;
     assert!(phone.online(&home)?.games.is_empty());
-    home.event(Event::ProtectionRestored)?;
+    let restore = Command::RestoreProtection { robot: home.key() };
+    *lock(&phone.vault.refuses) = true;
+    assert_eq!(phone.ask(restore.clone())?.trouble, Some(Trouble::Consent));
+    assert!(phone.online(&home)?.alert);
+    *lock(&phone.vault.refuses) = false;
+    phone.ask(restore)?;
     phone.ask(retry)?;
     phone.installed(&home, "bebes-animaux")?;
+    Ok(())
+}
+
+#[test]
+fn a_voice_test_needs_a_linked_host_and_reports_its_answer() -> Result {
+    let home = Home::new()?;
+    let phone = Phone::new()?;
+    home.joined_by(&phone)?;
+    let link = authorize(&phone, &home, Network::Lan)?;
+    phone.ask(install(&home, QUIZ)?)?;
+    phone.installed(&home, "bebes-animaux")?;
+    let test = || phone.ask(Command::Rehearse { robot: home.key() });
+    let ends = |trial| phone.status(&home, |status| status.trial == Some(trial));
+    assert_eq!(test()?.trouble, Some(Trouble::Host));
+
+    home.event(Event::HostReady(link))?;
+    assert_eq!(test()?.trouble, None);
+    ends(Trial::Running)?;
+    lock(&home.toy.robot).rehearsed(Ok(()));
+    ends(Trial::Passed)?;
+    test()?;
+    lock(&home.toy.robot).host_failed(link, HostTrouble::Memory)?;
+    let status = ends(Trial::Failed(HostTrouble::Memory))?;
+    assert_eq!(
+        (status.answering, status.host_trouble),
+        (None, Some(HostTrouble::Memory))
+    );
+
+    home.event(Event::HostReady(link))?;
+    test()?;
+    home.later(60_000);
+    let status = ends(Trial::Failed(HostTrouble::Silent))?;
+    assert_eq!(
+        (status.answering, status.host_trouble),
+        (Some(Network::Lan), None)
+    );
+    home.play(link)?;
+    assert_eq!(test()?.trouble, Some(Trouble::Playing));
     Ok(())
 }

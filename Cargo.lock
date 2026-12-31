@@ -1291,6 +1291,7 @@ dependencies = [
  "mayoli-host",
  "mayoli-k151",
  "mayoli-modules",
+ "mayoli-setup",
  "robius-authentication",
  "rubato",
  "rune",
@@ -1309,7 +1310,6 @@ dependencies = [
  "llama-cpp-2",
  "mayoli-core",
  "mayoli-modules",
- "serde",
  "serde_json",
  "sha2",
  "snow",
@@ -1325,7 +1325,7 @@ version = "0.1.0"
 dependencies = [
  "mayoli-core",
  "mayoli-host",
- "mayoli-modules",
+ "mayoli-setup",
 ]
 
 [[package]]

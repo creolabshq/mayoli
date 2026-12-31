@@ -1,14 +1,14 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
-use mayoli_core::{DrawStrategy, TargetCapabilities};
-use mayoli_host::link::control::{Identity, Status};
+use mayoli_core::{DrawStrategy, QuizConfig, TargetCapabilities};
 use mayoli_modules::quiz::Settings;
 use mayoli_modules::{
-    Error, Game, Limits, MAX_FILE_BYTES, MAX_NOTICES_BYTES, Package, Registry, Shelf, Target,
+    Error, Game, Hex, Limits, MAX_FILE_BYTES, MAX_NOTICES_BYTES, Package, Registry, Shelf, Target,
 };
+use mayoli_setup::adult::Catalog;
 use serde::{Deserialize, Serialize};
 
 pub const GAME: &[u8] = include_bytes!("../../../modules/bebes-animaux/quiz.mayoli");
@@ -24,7 +24,7 @@ pub const RECALLS: Recalls = Recalls {
 
 const INDEX: &str = "shelf.json";
 const NOTICES: &str = "recalls";
-const ROBOT: &str = "robot.json";
+const ROBOTS: &str = "robots.json";
 
 #[cfg(target_os = "macos")]
 pub const FOLDER: &str = "Library/Application Support/Mayoli/games";
@@ -58,8 +58,8 @@ pub struct Library {
     games: RwLock<Vec<Arc<Package<'static>>>>,
     here: Registry,
     robot: Registry,
-    notices: Vec<u8>,
-    seen: Mutex<Option<(Identity, Status)>>,
+    key: [u8; 32],
+    notices: Arc<[u8]>,
 }
 
 fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -84,10 +84,6 @@ fn is_damaged(error: &io::Error) -> bool {
     use io::ErrorKind::{InvalidData, UnexpectedEof};
 
     matches!(error.kind(), InvalidData | UnexpectedEof)
-}
-
-fn hex(fingerprint: &[u8; 32]) -> String {
-    fingerprint.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Library {
@@ -124,16 +120,13 @@ impl Library {
                 games.push(Arc::new(package));
             }
         }
-        let seen = read(&folder.join(ROBOT), MAX_NOTICES_BYTES)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         Ok(Self {
             folder,
             games: RwLock::new(games),
             here: registry,
             robot: Registry::new(recalls.key, Target::K151).apply(&notices)?,
-            notices,
-            seen: Mutex::new(seen),
+            key: recalls.key,
+            notices: notices.into(),
         })
     }
 
@@ -144,31 +137,36 @@ impl Library {
         }
     }
 
-    pub fn last_seen(&self, robot: Identity) -> Option<Status> {
-        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_, status) = seen.as_ref().filter(|(identity, _)| *identity == robot)?;
-        Some(status.clone())
-    }
-
-    pub fn see(&self, robot: Identity, status: &Status) -> io::Result<()> {
-        let still = Status {
-            answering: None,
-            trouble: None,
-            listening: false,
-            playing: false,
-            ..status.clone()
-        };
-        let now = Some((robot, still));
-        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        if *seen != now {
-            replace(&self.folder.join(ROBOT), &serde_json::to_vec(&now)?)?;
-            *seen = now;
+    pub fn catalog(&self) -> Catalog {
+        Catalog {
+            mayoli_key: self.key,
+            game: GAME,
+            notices: Some(self.notices.clone()),
         }
-        Ok(())
     }
 
-    pub fn notices(&self) -> &[u8] {
-        &self.notices
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub fn path(&self, game: &[u8; 32]) -> PathBuf {
+        self.folder.join(format!("{}.mayoli", Hex(*game)))
+    }
+
+    pub fn robots(&self) -> io::Result<Option<Vec<u8>>> {
+        match fs::read(self.folder.join(ROBOTS)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            robots => {
+                let readable = |robots: &Vec<u8>| {
+                    serde_json::from_slice::<serde::de::IgnoredAny>(robots).is_ok()
+                };
+                Ok(Some(robots?).filter(readable))
+            }
+        }
+    }
+
+    pub fn keep_robots(&self, robots: &[u8]) -> io::Result<()> {
+        replace(&self.folder.join(ROBOTS), robots)
     }
 
     pub fn find(&self, game: &[u8; 32]) -> Option<Arc<Package<'static>>> {
@@ -182,8 +180,7 @@ impl Library {
     pub fn add(&self, package: Arc<Package<'static>>) -> io::Result<()> {
         let game = package.fingerprint();
         if self.find(&game).is_none() {
-            let name = format!("{}.mayoli", hex(&game));
-            replace(&self.folder.join(name), package.bytes())?;
+            replace(&self.path(&game), package.bytes())?;
             let mut games = self.games.write().unwrap_or_else(PoisonError::into_inner);
             games.push(package);
         }
@@ -226,7 +223,7 @@ impl Library {
             if shelf.restore(package.bytes().to_vec()).is_err() {
                 continue;
             }
-            if let Some(settings) = entry.settings.and_then(|settings| settings.config().ok()) {
+            if let Some(Ok(settings)) = entry.settings.map(QuizConfig::try_from) {
                 shelf.configure(&entry.id, settings).unwrap_or_default();
             }
         }

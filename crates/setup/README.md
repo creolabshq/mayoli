@@ -1,6 +1,6 @@
 # Robot setup protocol
 
-`mayoli-setup` lets an adult configure a robot over the local network. The mobile app uses the adult side now. Rune can reuse it for #55. The K151 firmware needs the robot side for #57.
+`mayoli-setup` lets an adult configure a robot over the local network. The mobile app and the [Rune app](../../apps/desktop/README.md) use the adult side. The K151 firmware needs the robot side for #57.
 
 | Part | Use |
 | --- | --- |
@@ -9,7 +9,7 @@
 | `Service` | TCP service in front of a `Robot` |
 | `examples/robot.rs` | Simulated robot for the apps |
 
-The voice link stays in [`mayoli-host`](../host/README.md). This protocol never carries sound or transcripts.
+The voice link stays in [`mayoli-host`](../host/README.md). This protocol never carries sound or transcripts. `VoiceLine` in [`apps/k151`](../../apps/k151/README.md#liaison-avec-les-appareils-de-la-maison) puts a `Robot` on that link.
 
 ## Transport
 
@@ -22,7 +22,7 @@ The robot listens on TCP port 47152 (`PORT`). Each frame starts with a big-endia
 
 ## Adult side
 
-Create one `Adult` per app with a `Platform`. `Platform::load` must return an error when the vault is locked, never an empty value, because an empty vault creates a new identity. `authenticate` runs the system prompt and blocks the worker. Commands that change access, voice, or games call it first.
+Create one `Adult` per app with a `Platform`. `Platform::load` must return an error when the vault is locked, never an empty value, because an empty vault creates a new identity. If the app already holds its key elsewhere, return it from `identity`. The saved bytes then contain no secret. `authenticate` runs the system prompt and blocks the worker. Commands that change access, voice, or games call it first.
 
 Send each `Command` and show each `State`. Call `set_visible(false)` when the app leaves the screen. It closes every link and stops the polling. Dropping an `Adult` ends its work in the background. `close` waits for the end, for example before you open the same vault again.
 
@@ -31,6 +31,8 @@ A removal or an installation becomes a `Change`. It stays visible until the robo
 The robot applies an access, voice or settings decision first and stores it next, so a withdrawal closes the microphone even if the flash fails. The app then shows an error, and the same command is safe to send again. The robot repeats a failed write at its next event. The app also sends a withdrawal again by itself, because a restart before that write brings the old access back.
 
 `Catalog::notices` holds the recall list signed by Mayoli. The app sends the same bytes until `Status::notices` reaches their revision.
+
+`Command::Rehearse` tests the voice without the microphone. It needs a linked host and no game in progress. Read the result in `Status::trial`, and in `Status::host_trouble` the reason why the host cannot serve. `Command::RestoreProtection` brings the voice back after an incident and asks for the adult's consent.
 
 ## Robot side
 
@@ -42,6 +44,9 @@ Implement `Board` for the screen, the Wi-Fi, the flash and the game actions. `Ro
 - Send the host, link, gesture and action events to `Robot::event`. Drain `next_action` after each event and after each network request.
 - Close the microphone, then call `mic_closed`. No game starts while a microphone has not confirmed that it is closed.
 - A game that reports an incident cuts the voice for all games. Only `ProtectionRestored` and a new consent bring it back.
+- If a microphone does not close, the robot repeats the stop at each event.
+- If the flash refuses a recall list or a recalled game does not stop, the robot confirms nothing. Until the same bytes succeed, it refuses other games and any list that lifts one of those recalls.
+- For each voice connection, call `voice_call(route)`. It gives the approved host and the game in progress, or the next one. Close the line when that answer changes. Report a host that cannot serve with `host_failed` and the end of a test with `rehearsed`.
 - Call `pairing_gesture`, `withdraw_voice` and `reset` only for a gesture on the robot.
 - Advertise `hostname(&key)` with mDNS. The apps try it when the last address stops answering.
 

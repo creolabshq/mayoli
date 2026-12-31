@@ -1,3 +1,4 @@
+use mayoli_setup::adult::ROBOT_ADDRESS;
 use rune::credentials::{CredentialError, Credentials};
 use rune::privacy::{Permission, PermissionStatus, status};
 use rune::{El, LiveRegion, ScrollSpec, TextEdit, col, el, row, text};
@@ -14,7 +15,7 @@ mod voice;
 const UNREADABLE: &str =
     "Les réglages enregistrés sont illisibles. Enregistrez pour les remplacer.";
 const LEAVES_HOME: &str = "La voix peut quitter la maison. Elle reste chiffrée jusqu’à l’hôte.";
-const FIELDS: usize = 7;
+const FIELDS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -23,6 +24,7 @@ enum Field {
     GuestIdentity,
     RobotAddress,
     Code,
+    Name,
     Wifi,
     Password,
 }
@@ -48,7 +50,7 @@ pub(super) struct Panel {
     host: Option<Network>,
     guest: Option<Network>,
     mic: PermissionStatus,
-    joins_as_host: Option<Network>,
+    lends: Option<Network>,
     games: games::Games,
     pub(super) message: String,
 }
@@ -79,13 +81,11 @@ impl Mayoli {
 
     fn open_panel(&self) {
         let request = self.adult_request;
-        let load = |store: &Credentials| match Settings::load(store) {
+        let known = self.settings.clone();
+        let load = move |store: &Credentials| match Settings::load(store) {
             Ok(Some(settings)) => Ok((settings, "")),
-            Ok(None) => {
-                let settings = Settings::default();
-                settings.save(store).map(|()| (settings, ""))
-            }
-            Err(CredentialError::Invalid) => Ok((Settings::default(), UNREADABLE)),
+            Ok(None) => known.save(store).map(|()| (known, "")),
+            Err(CredentialError::Invalid) => Ok((known, UNREADABLE)),
             Err(error) => Err(error),
         };
         self.with_store(load, move |s, settings| match settings {
@@ -94,6 +94,7 @@ impl Mayoli {
                 s.notice = None;
                 s.panel = Some(Panel::new(&settings, message));
                 s.settings = settings;
+                s.follow_robots();
                 s.report_visibility();
             }
             Err(_) => {
@@ -124,12 +125,13 @@ impl Panel {
             host: None,
             guest: None,
             mic: status(Permission::Microphone),
-            joins_as_host: None,
+            lends: None,
             games: games::Games::default(),
             message: message.to_owned(),
         };
         panel.recall(settings);
-        panel.write(Field::RobotAddress, robot::FIRST_ADDRESS);
+        panel.write(Field::RobotAddress, ROBOT_ADDRESS);
+        panel.write(Field::Name, "Ordinateur");
         panel
     }
 

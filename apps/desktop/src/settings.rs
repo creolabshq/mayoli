@@ -1,9 +1,9 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use mayoli_host::link::StaticSecret;
-use mayoli_host::link::control::Request;
-pub use mayoli_host::link::control::{Identity, Network};
+use mayoli_host::link::{PublicKey, StaticSecret};
+use mayoli_modules::Hex;
+pub use mayoli_setup::Network;
 use rune::credentials::{CredentialError, Credentials};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -14,7 +14,49 @@ use crate::target::remote;
 const SERVICE: &str = "mayoli";
 const ACCOUNT: &str = "desktop";
 const LONGEST_ADDRESS: usize = 253;
-pub const MAX_PLANNED: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity([u8; 32]);
+
+impl Identity {
+    pub fn key(self) -> PublicKey {
+        self.0.into()
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits: Vec<_> = text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_digit(16))
+            .collect::<Option<_>>()?;
+        let bytes: Vec<_> = digits
+            .chunks(2)
+            .map(|pair| pair.iter().fold(0, |byte, digit| byte << 4 | *digit as u8))
+            .collect();
+        (digits.len() == 64).then_some(())?;
+        bytes.try_into().ok().map(Self)
+    }
+}
+
+impl From<Hex> for Identity {
+    fn from(key: Hex) -> Self {
+        Self(key.0)
+    }
+}
+
+impl fmt::Display for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, pair) in self.0.chunks(2).enumerate() {
+            if index > 0 {
+                f.write_str(" ")?;
+            }
+            for byte in pair {
+                write!(f, "{byte:02x}")?;
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address(String);
@@ -51,69 +93,10 @@ pub struct Peer {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Robot {
-    pub identity: Identity,
+pub struct Loan {
+    pub robot: Hex,
     pub address: Address,
-    pub adult: bool,
-    pub serves: Option<Network>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Planned {
-    RemoveDevice(Identity),
-    Revoke {
-        host: Identity,
-        network: Network,
-    },
-    Install {
-        game: [u8; 32],
-        replaces: Option<[u8; 32]>,
-    },
-    Remove {
-        id: String,
-        game: [u8; 32],
-    },
-}
-
-impl Planned {
-    pub fn file(&self) -> Option<[u8; 32]> {
-        match self {
-            Self::Install { game, .. } => Some(*game),
-            _ => None,
-        }
-    }
-
-    pub fn ends_a_game(&self) -> bool {
-        matches!(self, Self::Install { .. } | Self::Remove { .. })
-    }
-
-    pub fn installed(&self) -> Option<[u8; 32]> {
-        match self {
-            Self::Install { replaces, .. } => *replaces,
-            Self::Remove { game, .. } => Some(*game),
-            _ => None,
-        }
-    }
-
-    pub fn supersedes(&self, other: &Self) -> bool {
-        self == other || self.installed().is_some() && self.installed() == other.installed()
-    }
-
-    pub fn request(&self, interrupt: bool) -> Request {
-        match self.clone() {
-            Self::RemoveDevice(identity) => Request::RemoveDevice(identity),
-            Self::Revoke { host, network } => Request::Revoke { host, network },
-            Self::Install { replaces, .. } => Request::Install {
-                replaces,
-                interrupt,
-            },
-            Self::Remove { id, game } => Request::Remove {
-                id,
-                game,
-                interrupt,
-            },
-        }
-    }
+    pub network: Network,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -122,9 +105,7 @@ pub struct Settings {
     pub host: Option<(Peer, Address)>,
     pub guest: Option<Peer>,
     #[serde(default)]
-    pub robot: Option<Robot>,
-    #[serde(default)]
-    pub planned: Vec<Planned>,
+    pub loan: Option<Loan>,
 }
 
 impl Default for Settings {
@@ -133,8 +114,7 @@ impl Default for Settings {
             secret: Zeroizing::new(StaticSecret::random().to_bytes()),
             host: None,
             guest: None,
-            robot: None,
-            planned: Vec::new(),
+            loan: None,
         }
     }
 }
@@ -162,17 +142,7 @@ impl Settings {
     }
 
     pub fn identity(&self) -> Identity {
-        Identity::of(&self.secret())
-    }
-
-    pub fn followed(&self) -> Option<Robot> {
-        let mut robot = self.robot.clone()?;
-        let host = self.identity();
-        robot.serves.take_if(|network| {
-            let network = *network;
-            self.planned.contains(&Planned::Revoke { host, network })
-        });
-        Some(robot)
+        Identity(PublicKey::from(&self.secret()).to_bytes())
     }
 
     pub fn remote_host(&self) -> Option<Dial> {
