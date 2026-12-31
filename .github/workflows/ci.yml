@@ -34,6 +34,8 @@ jobs:
         run: cargo lint-nostd
       - name: Run workspace tests
         run: cargo test --workspace
+      - name: Check the generated TypeScript types
+        run: git diff --exit-code -- apps/mobile/src/native/generated
   desktop:
     name: Desktop app on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -50,6 +52,39 @@ jobs:
         run: cargo clippy --locked -p mayoli-desktop --all-targets -- -D warnings
       - name: Test desktop app
         run: cargo test --locked -p mayoli-desktop
+  mobile:
+    name: Mobile app
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/mobile/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/mobile/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Check types
+        run: pnpm types
+      - name: Lint
+        run: pnpm lint
+      - name: Test screens
+        run: pnpm test
+      - name: Install the Android NDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006"
+      - name: Build the Android app
+        run: pnpm android --release
   msrv:
     name: MSRV 1.85 no_std check
     runs-on: ubuntu-24.04

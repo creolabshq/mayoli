@@ -270,30 +270,40 @@ fn a_doubtful_identity_during_the_first_connection_blocks_only_the_chosen_host()
 }
 
 #[test]
-fn a_controller_can_be_removed_and_the_last_one_never_locks_the_adult_out() {
+fn removing_a_device_ends_its_rights_and_its_game_but_keeps_the_others() {
     let mut target = SimulatedTarget::v1_robot();
-    let remove = |device| configure(CONTROLLER, Configuration::RemoveController(device));
-    refused(&mut target, remove(CONTROLLER));
-    refused(&mut target, remove(SECOND));
     target.step(Event::Access(AccessEvent::PairingGesture(CodeId(3))));
     target.step(pair(SECOND, CodeId(3), Some(Reauthenticated(CONTROLLER))));
     target.boot_and_start_quiz();
-    let revision = target.core.access().revision();
 
-    target.step(configure(
-        SECOND,
-        Configuration::RemoveController(CONTROLLER),
-    ));
-    assert!(!target.core.access().controllers().contains(&CONTROLLER));
-    assert_eq!(target.core.access().host(), None);
-    assert!(!target.core.access().allows(LAN));
-    assert!(target.core.access().revision() > revision);
+    let remove = |device| configure(SECOND, Configuration::Remove(device));
+    refused(&mut target, remove(REMOTE));
+    let old_grant = target.grant(SECOND, LAN);
+    let out = target.dispatch(remove(CONTROLLER));
+    assert!(out.actions.contains(&Action::StopSending));
+    target.settle_adapter();
     assert_eq!(target.snapshot().phase, PhaseKind::Resting);
     assert_eq!(target.snapshot().mic, MicState::Off);
+    assert_eq!(target.core.access().host(), None);
+    assert!(!target.core.access().allows(LAN));
+    refused(&mut target, old_grant);
+    refused(&mut target, Event::HostReady(LAN));
     refused(
         &mut target,
         configure(CONTROLLER, Configuration::SelectHost(CONTROLLER)),
     );
+    target.step(configure(SECOND, Configuration::SelectHost(SECOND)));
+    let (host, invitation) = (REMOTE, CodeId(4));
+    target.step(configure(
+        SECOND,
+        Configuration::InviteHost { host, invitation },
+    ));
+    target.step(Event::Access(AccessEvent::HostConfirmed {
+        host,
+        invitation,
+    }));
+    target.step(remove(SECOND));
+    assert_eq!(target.core.access().host(), None);
 }
 
 #[test]

@@ -3,6 +3,7 @@
 extern crate alloc;
 
 mod compute;
+mod hex;
 pub mod instructions;
 mod manifest;
 mod package;
@@ -12,6 +13,7 @@ mod shelf;
 mod slot;
 
 pub use compute::{MAX_COMPUTED_BYTES, MAX_WASM_BYTES};
+pub use hex::Hex;
 pub use manifest::{Capabilities, Game, Manifest, Motion, Part, Reply, Required, Turn};
 pub use mayoli_core::DialogueAnswer as Answer;
 pub use package::{MAX_CLIP_BYTES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, Package, pack};

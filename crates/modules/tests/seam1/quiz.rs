@@ -1,11 +1,11 @@
 use ed25519_dalek::SigningKey;
 use mayoli_core::{
-    BABY_ANIMALS_CATALOG, Effect, EffectBatch, Event, HeadMotion, HostProposal, QUESTION_CAT,
-    QUESTION_DOG, QUESTION_HORSE, QuizConfig, SpokenPrompt, Verdict, WAKE_INVITATION,
+    BABY_ANIMALS_CATALOG, Difficulty, Effect, EffectBatch, Event, HeadMotion, HostProposal,
+    QUESTION_CAT, QUESTION_DOG, QUESTION_HORSE, QuizConfig, SpokenPrompt, Verdict, WAKE_INVITATION,
     confirm_correct, reply_text,
 };
 use mayoli_modules::{
-    Error, Game, Gesture, Limits, Package, Slot, instructions::Instructions, pack,
+    Error, Game, Gesture, Limits, Package, Slot, instructions::Instructions, pack, quiz::Settings,
 };
 use serde_json::Value;
 use std::fs;
@@ -210,4 +210,33 @@ pub fn propose(
             effects,
         }),
     )
+}
+
+#[test]
+fn a_new_tuning_of_the_quiz_waits_for_the_next_game() -> Result {
+    let bytes = std::fs::read("../../modules/bebes-animaux/quiz.mayoli")?;
+    let mut slot = connected_slot(
+        "bebes-animaux",
+        Limits {
+            file: 3_000_000,
+            storage: 3_000_000,
+            fuel: 0,
+        },
+    )?;
+    let short = QuizConfig::try_from(Settings {
+        questions: 2,
+        difficulty: Difficulty::Hard,
+        attempts: 1,
+        hints: 0,
+        points_after_hint: 0,
+    })?;
+    slot.install(ADULT, &bytes, |_, _| Ok(()))?;
+    slot.configure(short);
+    assert_eq!(slot.settings(), Some(short));
+    dispatch(&mut slot, Event::WakeGesture)?;
+    slot.configure(QuizConfig::v1_preset());
+    propose(&mut slot, Verdict::AcceptPlay, &[Effect::StartGame])?;
+    assert_eq!(slot.snapshot().total_questions, 2);
+    assert_eq!(slot.snapshot().attempts_remaining, 1);
+    Ok(())
 }

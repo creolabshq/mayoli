@@ -252,7 +252,6 @@ fn an_interruption_during_inference_discards_even_a_valid_choice() {
 #[cfg(feature = "native")]
 mod local;
 
-mod control;
 mod link;
 
 #[derive(Debug, Default)]

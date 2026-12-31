@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/host", "crates/modules", "apps/desktop", "apps/k151"]
+members = ["crates/core", "crates/host", "crates/modules", "crates/setup", "apps/desktop", "apps/k151", "apps/mobile/rust"]
 exclude = ["apps/k151/firmware"]
 
 [workspace.dependencies]
@@ -8,13 +8,18 @@ mayoli-core = { path = "crates/core", default-features = false }
 mayoli-host = { path = "crates/host", default-features = false }
 mayoli-k151 = { path = "apps/k151", default-features = false }
 mayoli-modules = { path = "crates/modules", default-features = false }
+mayoli-setup = { path = "crates/setup" }
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["zeroize"] }
+getrandom = { version = "0.2.17", default-features = false }
 llama-cpp-2 = { version = "=0.1.161", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10.9", default-features = false }
 snow = { version = "0.9.7", default-features = false, features = ["default-resolver"] }
+spake2 = { version = "0.4", default-features = false, features = ["getrandom"] }
 tempfile = { version = "3.27", default-features = false }
+ts-rs = { version = "12.0", default-features = false, features = ["serde-compat"] }
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
 wasmi = { version = "0.41.3", default-features = false }
 wasmparser = { version = "0.258", default-features = false }
 wat = { version = "1.226", default-features = false }

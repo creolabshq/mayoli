@@ -1,0 +1,227 @@
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use mayoli_core::{
+    Action, ActionFailure, DrawStrategy, Event, HostTurnRequest, TargetCapabilities,
+};
+use mayoli_modules::{Error, Package};
+use mayoli_setup::robot::{Board, File, Profile, Robot, Stored};
+use mayoli_setup::{Service, Trouble};
+
+pub const WIFI_PASSWORD: &str = "wifi-de-la-maison";
+const BEAT: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+pub struct Flash {
+    pub record: Option<Vec<u8>>,
+    pub notices: Option<Vec<u8>>,
+    pub games: BTreeMap<String, Vec<u8>>,
+    pub staged: Option<Vec<u8>>,
+    pub broken: bool,
+    pub forgetful: bool,
+    pub stuck: bool,
+}
+
+pub struct Bench {
+    clock: Arc<AtomicU64>,
+    flash: Arc<Mutex<Flash>>,
+    home: SocketAddr,
+    pub screen: Option<String>,
+    pub silent: bool,
+    pub dark: bool,
+    pub asleep: bool,
+    pub jammed_mic: bool,
+    pub jammed_speech: bool,
+    pub hushed: bool,
+    pub moved: bool,
+    pub turn: Option<HostTurnRequest>,
+}
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Board for Bench {
+    fn now_ms(&self) -> u64 {
+        self.clock.load(Ordering::Acquire)
+    }
+
+    fn show_code(&mut self, code: Option<&str>) {
+        self.screen = code.map(str::to_owned);
+    }
+
+    fn join_wifi(&mut self, _ssid: &str, password: &str) -> Option<String> {
+        (password == WIFI_PASSWORD).then(|| self.home.to_string())
+    }
+
+    fn store(&mut self, file: File<'_>, bytes: &[u8]) -> io::Result<()> {
+        let mut flash = lock(&self.flash);
+        if flash.broken || (flash.forgetful && matches!(file, File::Record)) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        let place = match file {
+            File::Record => &mut flash.record,
+            File::Notices => &mut flash.notices,
+            File::Staged(_) => &mut flash.staged,
+        };
+        *place = Some(bytes.to_vec());
+        Ok(())
+    }
+
+    fn promote(&mut self, game: &str) -> io::Result<()> {
+        let mut flash = lock(&self.flash);
+        if flash.stuck {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        let file = flash.staged.take().ok_or(io::ErrorKind::NotFound)?;
+        flash.games.insert(game.to_owned(), file);
+        Ok(())
+    }
+
+    fn erase_game(&mut self, game: &str) -> io::Result<()> {
+        let mut flash = lock(&self.flash);
+        if flash.stuck {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        flash.games.remove(game);
+        Ok(())
+    }
+
+    fn perform(&mut self, _game: &Package<'_>, action: Action) -> Result<(), Error> {
+        match action {
+            Action::Speak { .. } if self.silent => Err(Error::Launch),
+            Action::SetIndicator { .. } if self.dark => Err(Error::Launch),
+            Action::CloseMic { .. } if self.jammed_mic => Err(Error::Shutdown),
+            Action::StopSpeech => {
+                self.hushed = !self.jammed_speech;
+                self.hushed.then_some(()).ok_or(Error::Shutdown)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+pub fn settle(robot: &mut Robot<Bench>) -> Result<(), Trouble> {
+    while !robot.board().asleep {
+        let Some(action) = robot.next_action() else {
+            break;
+        };
+        match action {
+            Action::SetIndicator { action_id, .. } if robot.board().dark => {
+                robot.event(Event::ActionFailed {
+                    action_id,
+                    reason: ActionFailure::IndicatorDisplay,
+                })?;
+            }
+            Action::Speak { action_id, .. } if robot.board().silent => {
+                robot.event(Event::ActionFailed {
+                    action_id,
+                    reason: ActionFailure::SpeechPlayback,
+                })?;
+            }
+            Action::Speak { action_id, .. }
+            | Action::SetIndicator { action_id, .. }
+            | Action::OpenMic { action_id, .. } => {
+                robot.event(Event::ActionCompleted { action_id })?;
+            }
+            Action::HeadMotion { action_id, .. } => {
+                robot.board().moved = true;
+                robot.event(Event::ActionCompleted { action_id })?;
+            }
+            Action::Express(_) => robot.board().moved = true,
+            Action::RequestHostTurn(turn) => robot.board().turn = Some(turn),
+            Action::CloseMic {
+                listen_id: Some(id),
+            } if !robot.board().jammed_mic => robot.mic_closed(id),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub struct Toy {
+    pub robot: Arc<Mutex<Robot<Bench>>>,
+    awake: Arc<AtomicBool>,
+    heart: Option<JoinHandle<Result<(), Trouble>>>,
+}
+
+impl Drop for Toy {
+    fn drop(&mut self) {
+        self.awake.store(false, Ordering::Release);
+        self.heart.take().map(JoinHandle::join);
+    }
+}
+
+impl Toy {
+    pub fn wake(
+        clock: Arc<AtomicU64>,
+        flash: Arc<Mutex<Flash>>,
+        home: SocketAddr,
+        mayoli_key: [u8; 32],
+    ) -> Result<Self, Trouble> {
+        let stored = {
+            let flash = lock(&flash);
+            Stored {
+                record: flash.record.clone(),
+                notices: flash.notices.clone(),
+                games: flash.games.values().cloned().collect(),
+            }
+        };
+        let profile = Profile {
+            capabilities: TargetCapabilities {
+                requires_visible_window: false,
+                head_motion: true,
+                ..TargetCapabilities::desktop()
+            },
+            draw: DrawStrategy::CatalogOrder,
+            file: 3_000_000,
+            storage: 6_000_000,
+            fuel: 10_000,
+            mayoli_key,
+        };
+        let bench = Bench {
+            clock: clock.clone(),
+            flash,
+            home,
+            screen: None,
+            silent: false,
+            dark: false,
+            asleep: false,
+            jammed_mic: false,
+            jammed_speech: false,
+            hushed: false,
+            moved: false,
+            turn: None,
+        };
+        let robot = Arc::new(Mutex::new(Robot::open(bench, profile, stored)?));
+        let awake = Arc::new(AtomicBool::new(true));
+        let (body, alive) = (robot.clone(), awake.clone());
+        let heart = Some(thread::spawn(move || {
+            while alive.load(Ordering::Acquire) {
+                let now_ms = clock.fetch_add(BEAT.as_millis() as u64, Ordering::AcqRel);
+                let mut robot = lock(&body);
+                robot.event(Event::TimeAdvanced { now_ms })?;
+                settle(&mut robot)?;
+                drop(robot);
+                thread::sleep(BEAT);
+            }
+            Ok(())
+        }));
+        Ok(Self {
+            robot,
+            awake,
+            heart,
+        })
+    }
+
+    pub fn listen(&self, address: SocketAddr) -> io::Result<(Service, SocketAddr)> {
+        let listener = TcpListener::bind(address)?;
+        let address = listener.local_addr()?;
+        Ok((Service::start(listener, self.robot.clone())?, address))
+    }
+}

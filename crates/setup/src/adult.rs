@@ -1,0 +1,831 @@
+mod library;
+mod state;
+
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use mayoli_core::QuizConfig;
+use mayoli_modules::{Hex, Registry, Target};
+use serde::{Deserialize, Serialize};
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::channel::{Channel, Line, Purpose};
+use crate::service::lock;
+use crate::wire::{Answer, Envelope, Install, Request, Status, Trouble, Welcome};
+use crate::{PORT, hostname};
+use library::Library;
+pub use state::{Change, Command, Offer, Pairing, Plan, Reach, RobotView, Sheet, State};
+
+pub const ROBOT_WIFI: &str = "Mayoli-";
+pub const ROBOT_ADDRESS: &str = "192.168.4.1";
+const POLL: Duration = Duration::from_secs(2);
+const DIAL: Duration = Duration::from_secs(2);
+const SLOW: Duration = Duration::from_secs(60);
+const APPROVAL: Duration = Duration::from_secs(130);
+
+pub trait Platform: Send + Sync + 'static {
+    fn load(&self) -> Result<Option<Vec<u8>>, Trouble>;
+    fn save(&self, settings: &[u8]) -> Result<(), Trouble>;
+    fn authenticate(&self, reason: &str) -> bool;
+    fn join_wifi(&self, prefix: &str, password: &str) -> bool;
+    fn leave_wifi(&self);
+    fn changed(&self, state: &str);
+}
+
+#[derive(Clone, Copy)]
+pub struct Catalog {
+    pub mayoli_key: [u8; 32],
+    pub game: &'static [u8],
+    pub notices: Option<&'static [u8]>,
+}
+
+enum Message {
+    Command(Command),
+    Visible(bool),
+    Waiting(u32, Option<Line>),
+    Joined(u32, Result<(Hex, String), Trouble>),
+    Linked(Hex, Result<Channel, Trouble>),
+    Close,
+}
+
+pub struct Adult {
+    inbox: Sender<Message>,
+    state: Arc<Mutex<String>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for Adult {
+    fn drop(&mut self) {
+        drop(self.inbox.send(Message::Close));
+    }
+}
+
+impl Adult {
+    pub fn open(
+        platform: Arc<dyn Platform>,
+        catalog: Catalog,
+        folder: PathBuf,
+    ) -> Result<Self, Trouble> {
+        let (inbox, messages) = channel();
+        let state = Arc::new(Mutex::new(String::new()));
+        let mut worker = Worker::open(platform, catalog, folder, inbox.clone(), state.clone())?;
+        worker.publish();
+        let worker = Some(thread::spawn(move || worker.run(&messages)));
+        Ok(Self {
+            inbox,
+            state,
+            worker,
+        })
+    }
+
+    pub fn close(mut self) {
+        let worker = self.worker.take();
+        drop(self);
+        worker.map(JoinHandle::join);
+    }
+
+    pub fn send(&self, command: Command) -> Result<(), Trouble> {
+        self.tell(Message::Command(command))
+    }
+
+    pub fn set_visible(&self, visible: bool) -> Result<(), Trouble> {
+        self.tell(Message::Visible(visible))
+    }
+
+    pub fn state(&self) -> String {
+        lock(&self.state).clone()
+    }
+
+    fn tell(&self, message: Message) -> Result<(), Trouble> {
+        self.inbox.send(message).map_err(|_| Trouble::Launch)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    secret: [u8; 32],
+    robots: Vec<SavedRobot>,
+    last_change: u32,
+}
+
+impl Drop for Saved {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedRobot {
+    key: Hex,
+    address: String,
+    status: Option<Status>,
+    changes: Vec<Change>,
+}
+
+struct Contact {
+    robot: SavedRobot,
+    reach: Reach,
+    link: Option<Channel>,
+    dialing: bool,
+}
+
+impl SavedRobot {
+    fn call(&self, secret: &StaticSecret) -> Result<Channel, Trouble> {
+        let robot = PublicKey::from(self.key.0);
+        let known = self.status.as_ref().and_then(|s| s.address.clone());
+        [known, Some(self.address.clone()), Some(hostname(&self.key))]
+            .into_iter()
+            .flatten()
+            .find_map(|address| Channel::call(dial(&address).ok()?, secret, &robot).ok())
+            .ok_or(Trouble::Unreachable)
+    }
+}
+
+impl Contact {
+    fn new(robot: SavedRobot) -> Self {
+        Self {
+            robot,
+            reach: Reach::Searching,
+            link: None,
+            dialing: false,
+        }
+    }
+
+    fn connect(&mut self, link: Channel) -> &mut Channel {
+        self.link.insert(link)
+    }
+
+    fn lose(&mut self, reach: Reach) {
+        self.reach = reach;
+        self.link = None;
+        self.robot.status = self.robot.status.take().map(Status::at_rest);
+    }
+
+    fn exchange(
+        &mut self,
+        secret: &StaticSecret,
+        envelope: &Envelope,
+        file: &[u8],
+    ) -> Result<Status, Trouble> {
+        let link = match self.link.take() {
+            Some(link) => self.link.insert(link),
+            None => {
+                let link = self.robot.call(secret)?;
+                self.connect(link)
+            }
+        };
+        link.send(envelope)?;
+        link.wait(envelope.request.is_slow().then_some(SLOW))?;
+        let mut answer: Result<Answer, Trouble> = link.receive()?;
+        if let Ok(Answer::SendFile) = answer {
+            link.send_file(file)?;
+            answer = link.receive()?;
+        }
+        link.wait(None)?;
+        match answer? {
+            Answer::Status(status) => Ok(*status),
+            Answer::SendFile => Err(Trouble::Unreachable),
+        }
+    }
+
+    fn ask(
+        &mut self,
+        secret: &StaticSecret,
+        envelope: &Envelope,
+        file: &[u8],
+    ) -> Result<(), Trouble> {
+        let answer = self.exchange(secret, envelope, file);
+        match answer {
+            Err(Trouble::Unreachable) => self.lose(Reach::Offline),
+            Err(Trouble::Access) => self.lose(Reach::Removed),
+            _ => self.reach = Reach::Online,
+        }
+        self.robot.status = Some(answer?);
+        Ok(())
+    }
+}
+
+impl Status {
+    fn at_rest(self) -> Self {
+        Self {
+            host_ready: false,
+            listening: false,
+            playing: false,
+            candidate: None,
+            invitation: None,
+            ..self
+        }
+    }
+}
+
+pub(crate) fn dial(address: &str) -> Result<Line, Trouble> {
+    let address = address.trim();
+    let named = if address.contains(':') {
+        address.to_socket_addrs()
+    } else {
+        (address, PORT).to_socket_addrs()
+    };
+    let stream = named
+        .map_err(|_| Trouble::Unreachable)?
+        .find_map(|address| TcpStream::connect_timeout(&address, DIAL).ok())
+        .ok_or(Trouble::Unreachable)?;
+    Line::new(stream)
+}
+
+fn join(
+    address: &str,
+    purpose: Purpose,
+    secret: &StaticSecret,
+    code: &str,
+    name: &str,
+    waiting: impl FnOnce(&Channel),
+) -> Result<Hex, Trouble> {
+    let digits: String = code.chars().filter(char::is_ascii_digit).collect();
+    let (mut channel, robot) =
+        Channel::join(dial(address)?, purpose, &digits, secret, name.trim())?;
+    let mut welcome: Result<Welcome, Trouble> = channel.receive()?;
+    if let Ok(Welcome::AwaitApproval) = welcome {
+        waiting(&channel);
+        channel.wait(Some(APPROVAL))?;
+        welcome = channel.receive()?;
+    }
+    welcome.map(|_| Hex(robot.to_bytes()))
+}
+
+pub fn join_as_host(
+    address: &str,
+    secret: &StaticSecret,
+    code: &str,
+    name: &str,
+) -> Result<Hex, Trouble> {
+    join(address, Purpose::Host, secret, code, name, |_| {})
+}
+
+struct Worker {
+    platform: Arc<dyn Platform>,
+    secret: StaticSecret,
+    last_change: u32,
+    contacts: Vec<Contact>,
+    library: Library,
+    registry: Registry,
+    notices: Option<&'static [u8]>,
+    saved: Zeroizing<Vec<u8>>,
+    pairing: Option<Pairing>,
+    attempt: u32,
+    awaiting: Option<Line>,
+    trouble: Option<Trouble>,
+    busy: bool,
+    visible: bool,
+    outbox: Sender<Message>,
+    published: Arc<Mutex<String>>,
+}
+
+impl Worker {
+    fn open(
+        platform: Arc<dyn Platform>,
+        catalog: Catalog,
+        folder: PathBuf,
+        outbox: Sender<Message>,
+        published: Arc<Mutex<String>>,
+    ) -> Result<Self, Trouble> {
+        let mut registry = Registry::new(catalog.mayoli_key, Target::K151);
+        if let Some(notices) = catalog.notices {
+            registry = registry.apply(notices)?;
+        }
+        let stored = platform.load()?.map(Zeroizing::new);
+        let saved: Saved = match &stored {
+            Some(bytes) => serde_json::from_slice(bytes).map_err(|_| Trouble::Storage)?,
+            None => Saved {
+                secret: StaticSecret::random().to_bytes(),
+                robots: Vec::new(),
+                last_change: 0,
+            },
+        };
+        let mut worker = Self {
+            platform,
+            secret: saved.secret.into(),
+            last_change: saved.last_change,
+            contacts: saved.robots.iter().cloned().map(Contact::new).collect(),
+            library: Library::open(folder, catalog.game)?,
+            registry,
+            notices: catalog.notices,
+            saved: stored.unwrap_or_default(),
+            pairing: None,
+            attempt: 0,
+            awaiting: None,
+            trouble: None,
+            busy: false,
+            visible: true,
+            outbox,
+            published,
+        };
+        worker.persist()?;
+        Ok(worker)
+    }
+
+    fn run(&mut self, messages: &Receiver<Message>) {
+        loop {
+            let message = if self.visible {
+                messages.recv_timeout(POLL)
+            } else {
+                messages.recv().map_err(RecvTimeoutError::from)
+            };
+            match message {
+                Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => {
+                    return self.platform.leave_wifi();
+                }
+                Ok(Message::Linked(key, link)) => self.linked(key, link),
+                Ok(message) => {
+                    self.receive(message);
+                    self.poll();
+                }
+                Err(RecvTimeoutError::Timeout) => self.poll(),
+            }
+            if let Err(trouble) = self.persist() {
+                self.trouble = Some(trouble);
+            }
+            self.publish();
+        }
+    }
+
+    fn poll(&mut self) {
+        if !self.visible {
+            return;
+        }
+        for index in 0..self.contacts.len() {
+            let contact = &mut self.contacts[index];
+            if contact.link.is_some() {
+                self.refresh(index);
+            } else if !contact.dialing {
+                contact.dialing = true;
+                let (robot, secret) = (contact.robot.clone(), self.secret.clone());
+                let outbox = self.outbox.clone();
+                thread::spawn(move || {
+                    let link = robot.call(&secret);
+                    outbox.send(Message::Linked(robot.key, link)).is_ok()
+                });
+            }
+        }
+    }
+
+    fn linked(&mut self, key: Hex, link: Result<Channel, Trouble>) {
+        let Ok(index) = self.contact(key) else {
+            return;
+        };
+        let contact = &mut self.contacts[index];
+        contact.dialing = false;
+        if contact.link.is_some() || !self.visible {
+            return;
+        }
+        match link {
+            Ok(link) => {
+                contact.connect(link);
+                self.refresh(index);
+            }
+            Err(_) => contact.lose(Reach::Offline),
+        }
+    }
+
+    fn receive(&mut self, message: Message) {
+        match message {
+            Message::Command(command) => {
+                self.trouble = None;
+                self.busy = true;
+                self.publish();
+                self.trouble = self.execute(command).err();
+                self.busy = false;
+            }
+            Message::Visible(visible) => {
+                self.visible = visible;
+                if !visible {
+                    self.hang_up();
+                }
+            }
+            Message::Joined(attempt, Ok((key, address))) => {
+                let known = self.contacts.iter().position(|c| c.robot.key == key);
+                let changes = known.map(|index| self.contacts.remove(index).robot.changes);
+                self.contacts.push(Contact::new(SavedRobot {
+                    key,
+                    address,
+                    status: None,
+                    changes: changes.unwrap_or_default(),
+                }));
+                self.follow_pairing(attempt, Pairing::Joined(key), None);
+            }
+            Message::Joined(attempt, Err(trouble)) => {
+                self.follow_pairing(attempt, Pairing::Failed(trouble), None);
+            }
+            Message::Waiting(attempt, line) => {
+                self.follow_pairing(attempt, Pairing::Waiting, line);
+            }
+            Message::Linked(..) | Message::Close => {}
+        }
+    }
+
+    fn new_attempt(&mut self, pairing: Option<Pairing>) -> u32 {
+        self.attempt = self.attempt.wrapping_add(1);
+        self.awaiting = None;
+        self.pairing = pairing;
+        self.attempt
+    }
+
+    fn follow_pairing(&mut self, attempt: u32, pairing: Pairing, awaiting: Option<Line>) {
+        if attempt == self.attempt {
+            self.pairing = Some(pairing);
+            self.awaiting = awaiting;
+        }
+    }
+
+    fn hang_up(&mut self) {
+        for contact in &mut self.contacts {
+            contact.link = None;
+        }
+    }
+
+    fn persist(&mut self) -> Result<(), Trouble> {
+        let saved = Saved {
+            secret: self.secret.to_bytes(),
+            robots: self
+                .contacts
+                .iter()
+                .map(|contact| SavedRobot {
+                    status: contact.robot.status.clone().map(Status::at_rest),
+                    ..contact.robot.clone()
+                })
+                .collect(),
+            last_change: self.last_change,
+        };
+        let bytes = Zeroizing::new(serde_json::to_vec(&saved).map_err(|_| Trouble::Storage)?);
+        if *bytes != *self.saved {
+            self.platform.save(&bytes)?;
+            self.saved = bytes;
+        }
+        Ok(())
+    }
+
+    fn publish(&self) {
+        let state = State::of(self);
+        let Ok(state) = serde_json::to_string(&state) else {
+            return;
+        };
+        let mut published = lock(&self.published);
+        if *published != state {
+            published.clone_from(&state);
+            drop(published);
+            self.platform.changed(&state);
+        }
+    }
+
+    fn contact(&mut self, robot: Hex) -> Result<usize, Trouble> {
+        self.contacts
+            .iter()
+            .position(|contact| contact.robot.key == robot)
+            .ok_or(Trouble::Changed)
+    }
+
+    fn ask(
+        &mut self,
+        index: usize,
+        request: Request,
+        consent: bool,
+        file: &[u8],
+    ) -> Result<(), Trouble> {
+        let envelope = Envelope { consent, request };
+        self.contacts[index].ask(&self.secret, &envelope, file)
+    }
+
+    fn refresh(&mut self, index: usize) {
+        if self.ask(index, Request::Status, false, &[]).is_ok() {
+            self.relay_notices(index);
+            let changes = self.contacts[index].robot.changes.clone();
+            for change in changes.iter().filter(|change| change.retries_alone()) {
+                if self.contacts[index].reach == Reach::Online {
+                    self.apply(index, change, false);
+                }
+            }
+        }
+    }
+
+    fn relay_notices(&mut self, index: usize) {
+        let status = self.contacts[index].robot.status.as_ref();
+        let acknowledged = status.map(|status| status.notices);
+        if let Some(notices) = self.notices {
+            if acknowledged < Some(self.registry.revision()) {
+                let size = notices.len();
+                self.ask(index, Request::Notices { size }, false, notices)
+                    .unwrap_or_default();
+            }
+        }
+    }
+
+    fn apply(&mut self, index: usize, change: &Change, interrupt: bool) {
+        let result = self.attempt(index, &change.plan, interrupt);
+        let changes = &mut self.contacts[index].robot.changes;
+        match result {
+            Ok(()) => changes.retain(|other| other.id != change.id),
+            Err(Trouble::Playing | Trouble::Unreachable | Trouble::Access) => {}
+            Err(trouble) => {
+                for other in changes.iter_mut().filter(|other| other.id == change.id) {
+                    other.trouble = Some(trouble);
+                }
+            }
+        }
+    }
+
+    fn attempt(&mut self, index: usize, plan: &Plan, interrupt: bool) -> Result<(), Trouble> {
+        let status = self.status(index)?;
+        match plan {
+            Plan::Install {
+                fingerprint,
+                game,
+                expected,
+                ..
+            } => {
+                let installed = status.game(game).map(|game| game.fingerprint);
+                if installed == Some(*fingerprint) {
+                    return Ok(());
+                }
+                if installed != *expected {
+                    return Err(Trouble::Changed);
+                }
+                let sheet = self.library.sheet(fingerprint).ok_or(Trouble::File)?;
+                if let Some(trouble) = sheet.obstacle(&self.registry, status) {
+                    return Err(trouble);
+                }
+                if status.playing && !interrupt {
+                    return Err(Trouble::Playing);
+                }
+                let file = self.library.read(fingerprint)?;
+                let request = Request::Install(Install {
+                    id: game.clone(),
+                    fingerprint: *fingerprint,
+                    size: file.len(),
+                    expected: *expected,
+                    interrupt,
+                });
+                self.ask(index, request, true, &file)
+            }
+            Plan::RemoveGame { game, expected, .. } => {
+                match status.game(game).map(|game| game.fingerprint) {
+                    None => return Ok(()),
+                    installed if installed != Some(*expected) => return Err(Trouble::Changed),
+                    _ if status.playing && !interrupt => return Err(Trouble::Playing),
+                    _ => {}
+                }
+                let request = Request::RemoveGame {
+                    id: game.clone(),
+                    expected: *expected,
+                    interrupt,
+                };
+                self.ask(index, request, true, &[])
+            }
+            Plan::Revoke { host, network } => {
+                let request = Request::Revoke {
+                    host: *host,
+                    network: *network,
+                };
+                self.ask(index, request, true, &[])
+            }
+            Plan::RemoveDevice { device, .. } => {
+                self.ask(index, Request::RemoveDevice(*device), true, &[])
+            }
+        }
+    }
+
+    fn plan(&mut self, index: usize, plan: Plan) {
+        self.last_change = self.last_change.wrapping_add(1);
+        let changes = &mut self.contacts[index].robot.changes;
+        changes.retain(|change| !change.plan.concerns_same(&plan));
+        changes.push(Change {
+            id: self.last_change,
+            plan,
+            trouble: None,
+        });
+    }
+
+    fn status(&self, index: usize) -> Result<&Status, Trouble> {
+        self.contacts[index]
+            .robot
+            .status
+            .as_ref()
+            .ok_or(Trouble::Unreachable)
+    }
+
+    fn execute(&mut self, command: Command) -> Result<(), Trouble> {
+        let reason = command.consent_reason();
+        let consent = reason.is_some();
+        if let Some(reason) = reason {
+            self.hang_up();
+            if !self.platform.authenticate(reason) {
+                return Err(Trouble::Consent);
+            }
+        }
+        match command {
+            Command::JoinRobotWifi { password } => {
+                let joined = self.platform.join_wifi(ROBOT_WIFI, password.trim());
+                joined.then_some(()).ok_or(Trouble::Wifi)
+            }
+            Command::Pair {
+                address,
+                code,
+                name,
+            } => {
+                let attempt = self.new_attempt(Some(Pairing::Connecting));
+                let (secret, outbox) = (self.secret.clone(), self.outbox.clone());
+                let address = address.unwrap_or_else(|| ROBOT_ADDRESS.to_owned());
+                thread::spawn(move || {
+                    let waiting = |channel: &Channel| {
+                        drop(outbox.send(Message::Waiting(attempt, channel.handle())));
+                    };
+                    let purpose = Purpose::Controller;
+                    let joined = join(&address, purpose, &secret, &code, &name, waiting);
+                    outbox
+                        .send(Message::Joined(attempt, joined.map(|key| (key, address))))
+                        .is_ok()
+                });
+                Ok(())
+            }
+            Command::ClosePairing => {
+                self.new_attempt(None);
+                self.platform.leave_wifi();
+                Ok(())
+            }
+            Command::SetWifi {
+                robot,
+                ssid,
+                password,
+            } => {
+                let index = self.contact(robot)?;
+                let request = Request::JoinWifi { ssid, password };
+                self.ask(index, request, consent, &[])?;
+                self.contacts[index].link = None;
+                self.platform.leave_wifi();
+                Ok(())
+            }
+            Command::SetAddress { robot, address } => {
+                let index = self.contact(robot)?;
+                let contact = &mut self.contacts[index];
+                contact.robot.address = address.trim().to_owned();
+                contact.link = None;
+                Ok(())
+            }
+            Command::Forget { robot } => {
+                let index = self.contact(robot)?;
+                let left = match self.own_id(index) {
+                    Some(me) => self.ask(index, Request::RemoveDevice(me), consent, &[]),
+                    None => Ok(()),
+                };
+                if !matches!(left, Err(Trouble::Access | Trouble::Unreachable)) {
+                    left?;
+                }
+                self.contacts.remove(index);
+                Ok(())
+            }
+            Command::Approve { robot, key } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::Approve(key), consent, &[])
+            }
+            Command::Refuse { robot, key } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::Refuse(key), consent, &[])
+            }
+            Command::InviteHost { robot } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::InviteHost, consent, &[])
+            }
+            Command::SelectHost { robot, device } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::SelectHost(device), consent, &[])
+            }
+            Command::Authorize {
+                robot,
+                host,
+                network,
+                revision,
+            } => {
+                let index = self.contact(robot)?;
+                let request = Request::Authorize {
+                    host,
+                    network,
+                    revision,
+                };
+                self.ask(index, request, consent, &[])
+            }
+            Command::Revoke {
+                robot,
+                host,
+                network,
+            } => {
+                let index = self.contact(robot)?;
+                self.plan(index, Plan::Revoke { host, network });
+                Ok(())
+            }
+            Command::RemoveDevice { robot, device } => {
+                let index = self.contact(robot)?;
+                let devices = &self.status(index)?.devices;
+                let name = devices
+                    .iter()
+                    .find(|other| other.id == device)
+                    .map(|device| device.name.clone())
+                    .ok_or(Trouble::Changed)?;
+                self.plan(index, Plan::RemoveDevice { device, name });
+                Ok(())
+            }
+            Command::Import { path } => self.library.import(&PathBuf::from(path)),
+            Command::Discard { fingerprint } => {
+                let planned = |change: &Change| matches!(&change.plan, Plan::Install { fingerprint: other, .. } if *other == fingerprint);
+                if self
+                    .contacts
+                    .iter()
+                    .any(|contact| contact.robot.changes.iter().any(planned))
+                {
+                    return Err(Trouble::Planned);
+                }
+                self.library.discard(&fingerprint)
+            }
+            Command::Install { robot, fingerprint } => {
+                let index = self.contact(robot)?;
+                let status = self.status(index)?;
+                let sheet = self.library.sheet(&fingerprint).ok_or(Trouble::File)?;
+                if let Some(trouble) = sheet.obstacle(&self.registry, status) {
+                    return Err(trouble);
+                }
+                let plan = Plan::Install {
+                    fingerprint,
+                    game: sheet.id.clone(),
+                    title: sheet.title.clone(),
+                    version: sheet.version,
+                    expected: status.game(&sheet.id).map(|game| game.fingerprint),
+                };
+                self.plan(index, plan);
+                Ok(())
+            }
+            Command::RemoveGame { robot, game } => {
+                let index = self.contact(robot)?;
+                let installed = self.status(index)?.game(&game).ok_or(Trouble::Changed)?;
+                let plan = Plan::RemoveGame {
+                    title: installed.title.clone(),
+                    expected: installed.fingerprint,
+                    game,
+                };
+                self.plan(index, plan);
+                Ok(())
+            }
+            Command::Apply {
+                robot,
+                change,
+                stop,
+            } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::Status, false, &[])?;
+                let robot = &mut self.contacts[index].robot;
+                let status = robot.status.as_ref().ok_or(Trouble::Unreachable)?;
+                let change = robot
+                    .changes
+                    .iter_mut()
+                    .find(|other| other.id == change)
+                    .ok_or(Trouble::Changed)?;
+                change.plan.renew(status);
+                change.trouble = None;
+                let change = change.clone();
+                self.apply(index, &change, stop);
+                Ok(())
+            }
+            Command::Cancel { robot, change } => {
+                let index = self.contact(robot)?;
+                let changes = &mut self.contacts[index].robot.changes;
+                changes.retain(|other| other.id != change);
+                Ok(())
+            }
+            Command::ChooseNext { robot, game } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::Next(game), consent, &[])
+            }
+            Command::Tune {
+                robot,
+                game,
+                settings,
+            } => {
+                QuizConfig::try_from(settings).map_err(|_| Trouble::Settings)?;
+                let index = self.contact(robot)?;
+                self.ask(index, Request::Tune(game, settings), consent, &[])
+            }
+            Command::SetCalm { robot, calm } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::Calm(calm), consent, &[])
+            }
+        }
+    }
+
+    fn own_id(&self, index: usize) -> Option<u16> {
+        let key = Hex(PublicKey::from(&self.secret).to_bytes());
+        let status = self.contacts[index].robot.status.as_ref()?;
+        let device = status.devices.iter().find(|device| device.key == key)?;
+        Some(device.id)
+    }
+}

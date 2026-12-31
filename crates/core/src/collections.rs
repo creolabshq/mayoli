@@ -60,6 +60,20 @@ impl<T, const N: usize> FixedList<T, N> {
         first
     }
 
+    pub fn remove(&mut self, target: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        let before = self.len;
+        for _ in 0..before {
+            let kept = self.pop_front().filter(|value| value != target);
+            if kept.is_some_and(|value| self.push(value).is_err()) {
+                break;
+            }
+        }
+        self.len < before
+    }
+
     pub fn clear(&mut self) {
         for index in 0..self.len {
             if let Some(slot) = self.items.get_mut(index) {

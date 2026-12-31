@@ -1,9 +1,9 @@
 use alloc::{string::String, vec::Vec};
 use ed25519_dalek::SigningKey;
-use serde::{Deserialize, Deserializer, de};
+use serde::{Deserialize, Deserializer};
 
 use crate::{
-    Error,
+    Error, Hex,
     manifest::text,
     package::{authenticate, sign, take},
 };
@@ -60,16 +60,7 @@ struct Notices {
 }
 
 fn fingerprint<'de, D: Deserializer<'de>>(input: D) -> Result<[u8; 32], D::Error> {
-    let value = String::deserialize(input)?;
-    let mut bytes = [0; 32];
-    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(de::Error::custom("invalid SHA-256"));
-    }
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte =
-            u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(de::Error::custom)?;
-    }
-    Ok(bytes)
+    Hex::deserialize(input).map(|hex| hex.0)
 }
 
 fn known_target<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Target>, D::Error> {

@@ -50,7 +50,7 @@ pub enum Configuration {
     InviteHost { host: DeviceId, invitation: CodeId },
     Authorize { link: VoiceLink, revision: u64 },
     Revoke(VoiceLink),
-    RemoveController(DeviceId),
+    Remove(DeviceId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,22 +160,6 @@ impl Access {
         Ok(())
     }
 
-    fn remove_controller(&mut self, device: DeviceId) -> Result<(), StepNotice> {
-        if !self.controllers.contains(&device) || self.controllers.len() == 1 {
-            return Err(StepNotice::AccessDenied);
-        }
-        let mut kept = FixedList::new();
-        for &other in self.controllers.iter().filter(|other| **other != device) {
-            kept.push(other).map_err(|_| StepNotice::AccessDenied)?;
-        }
-        self.controllers = kept;
-        if self.host == Some(device) {
-            self.revoke_voice();
-            self.host = None;
-        }
-        Ok(())
-    }
-
     fn configure(&mut self, change: Configuration, now_ms: u64) -> Result<(), StepNotice> {
         match change {
             Configuration::InviteHost { host, invitation } => {
@@ -200,7 +184,17 @@ impl Access {
                 self.set_grant(link, true)
             }
             Configuration::Revoke(link) => self.set_grant(link, false),
-            Configuration::RemoveController(device) => self.remove_controller(device),
+            Configuration::Remove(device) => {
+                let controlled = self.controllers.remove(&device);
+                if !controlled && self.host != Some(device) {
+                    return Err(StepNotice::AccessDenied);
+                }
+                if self.host == Some(device) || self.controllers.is_empty() {
+                    self.revoke_voice();
+                    self.host = None;
+                }
+                Ok(())
+            }
         }
     }
 

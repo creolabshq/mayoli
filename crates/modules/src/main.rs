@@ -6,8 +6,8 @@ use std::path::Path;
 
 use ed25519_dalek::SigningKey;
 use mayoli_modules::{
-    MAX_CLIP_BYTES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_NOTICES_BYTES, Package, Part, pack,
-    sign_notices,
+    Hex, MAX_CLIP_BYTES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_NOTICES_BYTES, Package, Part,
+    pack, sign_notices,
 };
 use tempfile::{TempPath, tempdir_in};
 use zeroize::Zeroizing;
@@ -46,16 +46,8 @@ fn main() -> Result {
                 manifest.replies.len(),
                 bytes.len()
             );
-            for (name, hash) in [
-                ("Ed25519", package.author_key()),
-                ("SHA-256", package.fingerprint()),
-            ] {
-                print!("{name} ");
-                for byte in hash {
-                    print!("{byte:02x}");
-                }
-                println!();
-            }
+            println!("Ed25519 {}", Hex(package.author_key()));
+            println!("SHA-256 {}", Hex(package.fingerprint()));
         }
         [cmd, file, folder] if cmd == "unpack" => {
             let bytes = read(file, MAX_FILE_BYTES)?;

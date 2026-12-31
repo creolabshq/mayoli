@@ -40,17 +40,19 @@ pub struct Settings {
     pub points_after_hint: u8,
 }
 
-impl Settings {
-    pub fn config(self) -> Result<QuizConfig, Error> {
-        let policy = match NonZeroU8::new(self.hints) {
+impl TryFrom<Settings> for QuizConfig {
+    type Error = Error;
+
+    fn try_from(value: Settings) -> Result<Self, Error> {
+        let policy = match NonZeroU8::new(value.hints) {
             Some(max_hints_per_question) => HintPolicy::Enabled {
                 max_hints_per_question,
-                points_after_hint: self.points_after_hint,
+                points_after_hint: value.points_after_hint,
             },
-            None if self.points_after_hint == 0 => HintPolicy::Disabled,
+            None if value.points_after_hint == 0 => HintPolicy::Disabled,
             None => return Err(Error::Manifest),
         };
-        QuizConfig::new(self.questions, self.difficulty, self.attempts, 1, policy)
+        Self::new(value.questions, value.difficulty, value.attempts, 1, policy)
             .map_err(|_| Error::Manifest)
     }
 }
@@ -74,7 +76,7 @@ impl From<QuizConfig> for Settings {
 
 pub(crate) fn settings<'de, D: Deserializer<'de>>(input: D) -> Result<QuizConfig, D::Error> {
     Settings::deserialize(input)?
-        .config()
+        .try_into()
         .map_err(de::Error::custom)
 }
 
