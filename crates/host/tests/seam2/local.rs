@@ -25,7 +25,7 @@ fn speech(vad: bool) -> Whisper {
 
 #[cfg(not(feature = "native"))]
 pub(super) fn judge() -> Luth {
-    Luth::load(models(), 4).unwrap()
+    Luth::load(models(), 4, &Cancel::default()).unwrap()
 }
 
 #[cfg(not(feature = "native"))]

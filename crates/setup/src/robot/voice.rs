@@ -81,7 +81,7 @@ struct Asked {
 #[derive(Default)]
 pub(super) struct Voice {
     visit: Option<Arc<Visit>>,
-    confirmed: bool,
+    confirmed: Option<Hex>,
     seen: Option<(VoiceLink, u64)>,
     recording: Option<Arc<Recording>>,
     asked: Option<Asked>,
@@ -134,9 +134,10 @@ impl Voice {
     }
 
     fn release(&mut self) {
+        self.end_rehearsal(Err(Trouble::Host));
         self.asked = None;
         self.engaged = false;
-        self.confirmed = false;
+        self.confirmed = None;
         if let Some(visit) = self.visit.take() {
             hang_up(visit.line.stream());
         }
@@ -157,7 +158,7 @@ impl Voice {
         else {
             return;
         };
-        if self.confirmed && !asked.sent {
+        if self.confirmed.is_some() && !asked.sent {
             asked.sent = true;
             let (visit, recording) = (visit.clone(), recording.clone());
             let (action, computed) = (asked.action, std::mem::take(&mut asked.computed));
@@ -175,7 +176,14 @@ impl Voice {
         true
     }
 
+    pub fn give_way(&mut self) {
+        if self.end_rehearsal(Err(Trouble::Playing)) {
+            self.release();
+        }
+    }
+
     pub fn withdraw(&mut self, allows: impl Fn(VoiceLink) -> bool) {
+        self.trouble = None;
         if self
             .visit
             .as_ref()
@@ -183,7 +191,6 @@ impl Voice {
         {
             self.release();
             self.seen = None;
-            self.trouble = None;
         }
     }
 }
@@ -199,11 +206,15 @@ impl<B: Board> Robot<B> {
         Some((device.key.0.into(), links.collect()))
     }
 
-    pub(super) fn voice_slot(&self) -> Option<&Slot<'static>> {
+    pub(super) fn voice_shelf(&self) -> Option<&str> {
         match self.is_playing() {
-            true => self.playing_slot(),
-            false => self.slot(self.record.next.as_deref()?),
+            true => self.current.as_deref(),
+            false => self.record.next.as_deref(),
         }
+    }
+
+    pub(super) fn voice_slot(&self) -> Option<&Slot<'static>> {
+        self.slot(self.voice_shelf()?)
     }
 
     pub(crate) fn voice_game(&self) -> Option<Hex> {
@@ -233,6 +244,7 @@ impl<B: Board> Robot<B> {
     pub(crate) fn hear(
         &mut self,
         visit: &Arc<Visit>,
+        game: Option<Hex>,
         heard: Result<Event, Error>,
     ) -> Result<(), Trouble> {
         self.tick();
@@ -240,13 +252,14 @@ impl<B: Board> Robot<B> {
             return Err(Trouble::Outdated);
         }
         match heard {
+            Ok(Event::HostReady(_)) if game != self.voice_game() => Ok(()),
             Ok(event @ Event::HostReady(link)) => {
                 self.event(event)?;
                 let slot = self.playing_slot().filter(|_| self.is_playing());
                 if slot.is_some_and(|slot| slot.snapshot().connected != Some(link)) {
                     return Err(Trouble::Host);
                 }
-                self.voice.confirmed = true;
+                self.voice.confirmed = game;
                 self.voice.trouble = None;
                 self.voice.seen = Some((link, self.board.now_ms()));
                 self.voice.deliver();
@@ -255,7 +268,7 @@ impl<B: Board> Robot<B> {
             Ok(event) => self.decide(event),
             Err(Error::Link) => Err(Trouble::Unreachable),
             Err(error) => {
-                self.voice.confirmed = false;
+                self.voice.confirmed = None;
                 self.voice.trouble = Some(error.into());
                 self.voice.end_rehearsal(Err(error.into()));
                 self.lose_host(LinkFailure::Disconnected);
@@ -271,7 +284,10 @@ impl<B: Board> Robot<B> {
         }
         let outcome = match event {
             Event::HostProposal(_) => Ok(()),
-            Event::HostOutOfMemory { .. } => Err(Trouble::Memory),
+            Event::HostOutOfMemory { .. } => {
+                self.voice.trouble = Some(Trouble::Memory);
+                Err(Trouble::Memory)
+            }
             _ => Err(Trouble::Engine),
         };
         if self.voice.end_rehearsal(outcome) {
@@ -285,7 +301,9 @@ impl<B: Board> Robot<B> {
     pub(crate) fn see_off(&mut self, visit: &Arc<Visit>, cause: LinkFailure) {
         if self.is_current(visit) {
             self.voice.release();
-            self.voice.trouble = None;
+            self.voice
+                .trouble
+                .take_if(|&mut trouble| trouble != Trouble::Memory);
             self.lose_host(cause);
         }
     }
@@ -303,10 +321,10 @@ impl<B: Board> Robot<B> {
             Duration::from_millis(now_ms.saturating_sub(since_ms)) >= limit
         };
         let late = |asked: &Asked| past(asked.at_ms, DECISION_LIMIT);
-        if let Some(asked) = self.voice.asked.take_if(|asked| late(asked)) {
+        if self.voice.asked.as_ref().is_some_and(late) {
+            let turn = self.voice.asked.take_if(|asked| asked.rehearsal.is_none());
             self.voice.release();
-            if let (None, Some((_, listen_id, attempt))) = (asked.rehearsal, request(asked.action))
-            {
+            if let Some((_, listen_id, attempt)) = turn.and_then(|turn| request(turn.action)) {
                 self.tell_current(Event::HostTimeout { listen_id, attempt });
             }
         }
@@ -363,13 +381,15 @@ impl<B: Board> Robot<B> {
     }
 
     pub(crate) fn rehearse(&mut self) -> Result<Receiver<Result<(), Trouble>>, Trouble> {
-        if self.is_playing() {
+        if !self.is_at_rest() {
             return Err(Trouble::Playing);
         }
         if self.voice.asked.is_some() {
             return Err(Trouble::Busy);
         }
-        let visit = self.voice.visit.as_ref().filter(|_| self.voice.confirmed);
+        let game = self.voice_game();
+        let confirmed = game.is_some() && self.voice.confirmed == game;
+        let visit = self.voice.visit.as_ref().filter(|_| confirmed);
         let Some(visit) = visit else {
             return Err(self.voice.trouble.unwrap_or(Trouble::Host));
         };

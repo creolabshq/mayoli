@@ -86,7 +86,7 @@ export const robot = {
   changes: [],
   offers: [{ fingerprint: sheet.fingerprint, installed: false, trouble: null }],
   recallPending: false,
-  rehearsed: false,
+  rehearsal: null,
 } satisfies RobotView;
 
 export const empty = {

@@ -52,7 +52,7 @@ pub(super) struct Call {
 }
 
 impl Call {
-    fn connect(&self, secret: &StaticSecret) -> Option<(Line, HostLink)> {
+    fn connect(&self, secret: &StaticSecret) -> Option<(Line, VoiceLink, HostLink)> {
         self.addresses.iter().find_map(|address| {
             let mut line = dial(address).ok()?;
             let ip = line.stream().local_addr().ok()?.ip();
@@ -62,27 +62,40 @@ impl Call {
             };
             let link = *self.links.iter().find(|link| link.route == route)?;
             line.announce(Purpose::Voice).ok()?;
-            let link = greet(line.stream(), link, secret, &self.robot.0.into())?;
-            Some((line, link))
+            let host = greet(line.stream(), link, secret, &self.robot.0.into())?;
+            Some((line, link, host))
         })
     }
 }
 
 struct Wire {
     open: AtomicBool,
-    stream: Mutex<Option<TcpStream>>,
+    call: Mutex<Call>,
+    held: Mutex<Option<(VoiceLink, TcpStream)>>,
 }
 
 impl Wire {
-    fn hold(&self, stream: &TcpStream) -> bool {
-        let mut held = lock(&self.stream);
-        *held = stream.try_clone().ok();
-        held.is_some() && self.open.load(Ordering::Acquire)
+    fn hold(&self, link: VoiceLink, stream: &TcpStream) -> bool {
+        let Ok(stream) = stream.try_clone() else {
+            return false;
+        };
+        *lock(&self.held) = Some((link, stream));
+        self.open.load(Ordering::Acquire) && lock(&self.call).links.contains(&link)
     }
 
-    fn cut(&self) {
+    fn follow(&self, call: Call) {
+        let links = call.links.clone();
+        *lock(&self.call) = call;
+        self.cut(|link| !links.contains(link));
+    }
+
+    fn close(&self) {
         self.open.store(false, Ordering::Release);
-        if let Some(stream) = lock(&self.stream).take() {
+        self.cut(|_| true);
+    }
+
+    fn cut(&self, unwanted: impl Fn(&VoiceLink) -> bool) {
+        if let Some((_, stream)) = lock(&self.held).take_if(|(link, _)| unwanted(link)) {
             hang_up(&stream);
         }
     }
@@ -98,7 +111,6 @@ impl Wire {
 
 struct Seat {
     robot: Hex,
-    call: Arc<Mutex<Call>>,
     game: Option<Hex>,
     wire: Arc<Wire>,
     service: Arc<Service>,
@@ -106,30 +118,34 @@ struct Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        self.wire.cut();
+        self.wire.close();
     }
 }
 
 impl Seat {
-    fn take(call: Call, service: Service, secret: StaticSecret) -> Self {
+    fn take(call: Call, service: Service, desk: Arc<Desk>) -> Self {
         let seat = Self {
             robot: call.robot,
             game: call.game,
-            call: Arc::new(Mutex::new(call)),
             wire: Arc::new(Wire {
                 open: AtomicBool::new(true),
-                stream: Mutex::default(),
+                call: Mutex::new(call),
+                held: Mutex::default(),
             }),
             service: Arc::new(service),
         };
-        let (call, wire) = (seat.call.clone(), seat.wire.clone());
-        let waiting = Arc::downgrade(&seat.service);
+        let (wire, waiting) = (seat.wire.clone(), Arc::downgrade(&seat.service));
         thread::spawn(move || {
             while wire.open.load(Ordering::Acquire) {
-                let current = lock(&call).clone();
-                if let Some((line, link)) = current.connect(&secret) {
-                    if let Some(service) = waiting.upgrade().filter(|_| wire.hold(line.stream())) {
-                        host(line.stream(), link, &service, &wire.open);
+                let call = lock(&wire.call).clone();
+                if let Some((line, link, host_link)) = call.connect(&desk.secret) {
+                    let service = waiting.upgrade();
+                    if let Some(service) = service.filter(|_| wire.hold(link, line.stream())) {
+                        let ended = host(line.stream(), host_link, &service, &wire.open);
+                        if ended == Err(Error::OutOfMemory) {
+                            desk.run_out_of_memory();
+                            drop(desk.outbox.send(Message::Voice));
+                        }
                     }
                 }
                 wire.rest();
@@ -144,6 +160,7 @@ struct Room {
     open: bool,
     trouble: Option<Trouble>,
     engines: Option<Arc<Loaded>>,
+    loading: Arc<Cancel>,
     memory: Weak<()>,
     seats: Vec<Seat>,
 }
@@ -151,6 +168,7 @@ struct Room {
 impl Room {
     fn clear(&mut self) {
         self.seats.clear();
+        self.loading.interrupt();
         self.engines = None;
     }
 }
@@ -199,9 +217,7 @@ impl Desk {
     }
 
     pub fn open(&self) {
-        let mut room = lock(&self.room);
-        room.open = true;
-        room.trouble = None;
+        lock(&self.room).open = true;
     }
 
     pub fn close(&self) -> Erasure {
@@ -256,12 +272,13 @@ impl Desk {
             return self.load(&mut room);
         };
         match engines.get() {
-            None => return,
-            Some(Ok(_)) if self.platform.free_memory() < RESERVE => {
+            Some(Err(_)) => {}
+            _ if self.platform.free_memory() < RESERVE => {
                 drop(room);
                 return self.run_out_of_memory();
             }
-            Some(_) => {}
+            None => return,
+            Some(Ok(_)) => {}
         }
         room.seats.retain(|seat| {
             let kept = |call: &Call| call.robot == seat.robot && call.game == seat.game;
@@ -269,33 +286,31 @@ impl Desk {
         });
         for call in calls {
             if let Some(seat) = room.seats.iter().find(|seat| seat.robot == call.robot) {
-                *lock(&seat.call) = call;
+                seat.wire.follow(call);
             } else if let Some(game) = game(call.game.as_ref()) {
                 let service = Service {
                     engines: engines.clone(),
                     game,
                 };
-                room.seats
-                    .push(Seat::take(call, service, self.secret.clone()));
+                room.seats.push(Seat::take(call, service, self.clone()));
             }
         }
     }
 
     fn load(self: &Arc<Self>, room: &mut Room) {
         let (engines, memory) = (Arc::new(Loaded::new()), Arc::new(()));
+        let loading = Arc::new(Cancel::default());
         let previous = std::mem::replace(&mut room.memory, Arc::downgrade(&memory));
         room.engines = Some(engines.clone());
+        room.loading = loading.clone();
         let desk = self.clone();
         thread::spawn(move || {
             while previous.strong_count() > 0 {
                 thread::sleep(POLL);
             }
-            if Arc::strong_count(&engines) == 1 {
-                return;
-            }
             let loaded = match desk.platform.free_memory() {
                 ..LOADED => Err(Error::OutOfMemory),
-                _ => desk.platform.engines(&desk.models),
+                _ => desk.platform.engines(&desk.models, &loading),
             };
             let host = loaded.map(|(speech, judge)| {
                 let mind = Mind {

@@ -139,7 +139,7 @@ fn attend<B: Board>(visit: &Arc<Visit>, robot: &Mutex<Robot<B>>) -> LinkFailure 
         };
         let game = lock(robot).voice_game();
         let heard = visit.understand(&frame, game);
-        if lock(robot).hear(visit, heard).is_err() {
+        if lock(robot).hear(visit, game, heard).is_err() {
             return LinkFailure::Disconnected;
         }
     }

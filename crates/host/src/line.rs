@@ -113,16 +113,18 @@ pub fn host<S: Transcriber + Send, J: Judge + Send>(
     link: HostLink,
     service: &Service<S, J>,
     open: &AtomicBool,
-) {
+) -> Result<(), Error> {
     let link = Mutex::new(link);
     let playing = AtomicBool::new(false);
     let deciding = AtomicBool::new(false);
     thread::scope(|scope| {
         let (turns, inbox) = channel();
-        scope.spawn(|| {
-            if decide_turns(stream, &link, service, &playing, &deciding, inbox).is_err() {
+        let decisions = scope.spawn(|| {
+            let ended = decide_turns(stream, &link, service, &playing, &deciding, inbox);
+            if ended.is_err() {
                 hang_up(stream);
             }
+            ended
         });
         let mut cancel = Arc::new(Cancel::default());
         while open.load(Ordering::Acquire) {
@@ -166,7 +168,8 @@ pub fn host<S: Transcriber + Send, J: Judge + Send>(
         cancel.interrupt();
         hang_up(stream);
         drop(turns);
-    });
+        decisions.join().unwrap_or(Err(Error::Engine))
+    })
 }
 
 fn decide_turns<S: Transcriber, J: Judge>(
@@ -203,6 +206,9 @@ fn decide_turns<S: Transcriber, J: Judge>(
         send(stream, link, |link| {
             link.reply(turn.capture.action, decision)
         })?;
+        if decision == Err(Error::OutOfMemory) {
+            return Err(Error::OutOfMemory);
+        }
     }
     Ok(())
 }

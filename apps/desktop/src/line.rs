@@ -376,7 +376,7 @@ impl Door {
                 thread::spawn(move || match greet(&stream, link, &secret, &target) {
                     Some(link) => {
                         if lock(&visitors).admit(&stream) {
-                            host(&stream, link, &service, &open);
+                            host(&stream, link, &service, &open).unwrap_or_default();
                         }
                     }
                     None => lock(&visitors).turn_away(&stream),

@@ -51,10 +51,6 @@ const buildTools = () => {
   };
   const cmake = join(androidSdk, "cmake/3.22.1/bin");
   if (existsSync(cmake)) env.PATH = [process.env.PATH, cmake].join(delimiter);
-  if (platform() === "darwin" && !process.env.LIBCLANG_PATH) {
-    const xcode = ask("xcode-select", "-p");
-    env.LIBCLANG_PATH = join(xcode, "Toolchains/XcodeDefault.xctoolchain/usr/lib");
-  }
   return env;
 };
 
@@ -110,7 +106,7 @@ const rustForIos = () => {
     const sysroot = ask("xcrun", "--sdk", sdk, "--show-sdk-path");
     const folder = compile(triple, {
       IPHONEOS_DEPLOYMENT_TARGET: "16.4",
-      [`BINDGEN_EXTRA_CLANG_ARGS_${triple.replaceAll("-", "_")}`]: `-isysroot ${sysroot}`,
+      [`BINDGEN_EXTRA_CLANG_ARGS_${triple.replaceAll("-", "_")}`]: `-isysroot '${sysroot}'`,
     });
     return join(folder, "libmayoli_mobile.a");
   });
@@ -154,7 +150,7 @@ const rustForAndroid = () => {
       CMAKE_ANDROID_NDK: ndk,
       CMAKE_SYSTEM_VERSION: "29",
       [`AR_${name}`]: join(tools, `llvm-ar${windows ? ".exe" : ""}`),
-      [`BINDGEN_EXTRA_CLANG_ARGS_${name}`]: `--target=${triple}29 --sysroot=${join(toolchain, "sysroot")}`,
+      [`BINDGEN_EXTRA_CLANG_ARGS_${name}`]: `--target=${triple}29 --sysroot='${join(toolchain, "sysroot")}'`,
       [`CC_${name}`]: clang,
       [`CXX_${name}`]: join(tools, `${triple}29-clang++${suffix}`),
       [`${variable}_LINKER`]: clang,

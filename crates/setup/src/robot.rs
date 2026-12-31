@@ -403,6 +403,10 @@ impl<B: Board> Robot<B> {
         self.playing_slot().is_some_and(playing)
     }
 
+    fn is_at_rest(&self) -> bool {
+        self.shelves.iter().all(|shelf| at_rest(&shelf.slot))
+    }
+
     fn tick(&mut self) {
         let clock = Event::TimeAdvanced {
             now_ms: self.board.now_ms(),
@@ -424,7 +428,11 @@ impl<B: Board> Robot<B> {
     }
 
     fn broadcast(&mut self, event: Event) {
-        for shelf in &mut self.shelves {
+        self.tell_games(event, |_| true);
+    }
+
+    fn tell_games(&mut self, event: Event, concerns: impl Fn(&str) -> bool) {
+        for shelf in self.shelves.iter_mut().filter(|shelf| concerns(&shelf.id)) {
             let known = shelf.slot.snapshot().incident;
             if known.is_some_and(|incident| event == Event::CriticalIncident(incident)) {
                 continue;
@@ -440,7 +448,12 @@ impl<B: Board> Robot<B> {
     pub fn event(&mut self, event: Event) -> Result<(), Trouble> {
         self.tick();
         match event {
-            Event::HostReady(_) | Event::LinkLost { .. } => {
+            Event::HostReady(_) => {
+                let confirmed = self.voice_shelf().map(str::to_owned);
+                self.tell_games(event, |id| confirmed.as_deref() == Some(id));
+                return self.share_alert(None);
+            }
+            Event::LinkLost { .. } => {
                 self.broadcast(event);
                 return self.share_alert(None);
             }
@@ -449,7 +462,8 @@ impl<B: Board> Robot<B> {
                 self.tell_gate(event);
                 return self.follow_gate();
             }
-            Event::WakeGesture if self.shelves.iter().all(|shelf| at_rest(&shelf.slot)) => {
+            Event::WakeGesture if self.is_at_rest() => {
+                self.voice.give_way();
                 self.current.clone_from(&self.record.next);
             }
             _ => {}

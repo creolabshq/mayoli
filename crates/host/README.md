@@ -21,7 +21,7 @@ Use a fresh `Cancel` per turn. On interruption, call `interrupt` from the superv
 
 ## Phone engines
 
-Phones cannot start helper processes. The `embedded` feature runs Whisper and Luth in the process of the app with `embedded::load`. Both keep their weights loaded, create a new state for each turn and free it after the turn. The desktop binaries use the same code.
+Phones cannot start helper processes. The `embedded` feature runs Whisper and Luth in the process of the app with `embedded::load`. Both keep their weights loaded, create a new state for each turn and free it after the turn. The native libraries free that state without overwriting it. Interrupt the `Cancel` given to `load` to stop a loading. The desktop binaries use the same code.
 
 - Whisper and llama.cpp each bring their own version of ggml. `whisper.cmake` renames the symbols of the Whisper copy, so one binary can hold both. It keeps a weak `ggml_log_set` for `mayoli-whisper`, because `whisper-rs` calls that name and this binary has no llama.cpp. `.cargo/config.toml` gives this file to CMake. Run `cargo clean -p whisper-rs-sys` after a change to it.
 - The engines run on the CPU with four threads. An ARM phone needs the `dotprod` and `fp16` instructions. Without them, `load` returns `Error::Engine`.

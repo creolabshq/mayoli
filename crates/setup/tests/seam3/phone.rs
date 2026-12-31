@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use mayoli_core::{Event, VoiceLink};
-use mayoli_host::Error;
+use mayoli_host::{Cancel, Error};
 use mayoli_modules::Hex;
 use mayoli_setup::adult::{
     Adult, Catalog, Command, Engines, Folders, Pairing, Platform, Reach, RobotView, State,
@@ -136,6 +136,7 @@ pub struct Vault {
     pub robot_wifi: Mutex<bool>,
     pub mind: Arc<Mind>,
     pub internet: Mutex<Vec<&'static [u8]>>,
+    pub old: Mutex<bool>,
 }
 
 struct Handset {
@@ -185,18 +186,18 @@ impl Platform for Handset {
     fn stop_download(&self) {}
 
     fn free_memory(&self) -> u64 {
-        if *lock(&self.vault.mind.crowded) {
-            0
-        } else {
-            u64::MAX
-        }
+        lock(&self.vault.mind.free).unwrap_or(u64::MAX)
     }
 
-    fn engines(&self, models: &Path) -> Result<Engines, Error> {
+    fn runs_engines(&self) -> bool {
+        !*lock(&self.vault.old)
+    }
+
+    fn engines(&self, models: &Path, cancel: &Cancel) -> Result<Engines, Error> {
         for model in voice_models() {
             model.open(models)?;
         }
-        Ok(self.vault.mind.engines())
+        self.vault.mind.engines(cancel)
     }
 }
 

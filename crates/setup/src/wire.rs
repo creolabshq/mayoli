@@ -42,6 +42,7 @@ pub enum Trouble {
     Models,
     Game,
     Download,
+    Processor,
 }
 
 impl fmt::Display for Trouble {

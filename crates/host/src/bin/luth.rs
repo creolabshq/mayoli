@@ -11,7 +11,7 @@ fn main() -> ExitCode {
 }
 
 fn classify() -> Result<(), Error> {
-    let luth = engine::Luth::load(&common::models()?, common::THREADS)?;
+    let luth = engine::Luth::load(&common::models()?, common::THREADS, &Cancel::default())?;
     let ready = luth.prepare()?;
     let input = common::input(3 + 16_384 + MAX_TEXT)?;
     let [choices @ 1..=26, lo, hi, data @ ..] = input.as_slice() else {

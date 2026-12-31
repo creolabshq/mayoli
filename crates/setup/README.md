@@ -18,7 +18,7 @@ The robot listens on TCP port 47152 (`PORT`). Each frame starts with a big-endia
 - **Joining.** A gesture on the robot opens a window of two minutes and three attempts. [SPAKE2](https://www.rfc-editor.org/rfc/rfc9382.html) turns the six-digit code into a key, so someone on the network cannot test codes offline. That key protects a [Noise](https://noiseprotocol.org/noise.html) `XXpsk0` handshake in which both sides learn their long-term X25519 key. The first device gets access at once. The next ones wait for the approval of a device that already has access.
 - **Voice host.** An adult invites a host from the app. The code appears in the app, not on the robot. The host proves it with `adult::join_as_host`, waits for the approval and gets no configuration right.
 - **Sessions.** Known devices use Noise `IK`. The robot checks the access again for every request.
-- **Voice.** After one `Purpose::Voice` frame, the connection carries the `mayoli-host` handshake and its 80-byte frames. The robot accepts only its chosen host, on a route that the adult allowed. The address of the local interface decides the route. Loopback counts as the home network.
+- **Voice.** After one `Purpose::Voice` frame, the connection carries the `mayoli-host` handshake and its 80-byte frames. The robot accepts only its chosen host, on a route that the adult allowed. The host names the route after the address of its own interface. A robot behind a [subnet router](https://tailscale.com/docs/features/subnet-routers) sees the same interface for both routes and cannot tell them apart. Loopback counts as the home network.
 - **Files.** The robot accepts or refuses the size, the space and a recalled file before the bytes travel. It verifies the package, its author and its version before it stops a game or touches the installed one.
 
 ## Adult side
@@ -37,10 +37,12 @@ The robot applies an access, voice or settings decision first and stores it next
 
 A paired phone becomes the host with `Command::SelectHost` and its own ID. `join_as_host` is only for a device without configuration rights.
 
-- `Command::PrepareVoice` downloads the files of `Catalog::models` through `Platform::download`, which appends to the given file from its current length. `Command::ImportVoice` takes files from the phone. Both keep a file only after its SHA-256 matches.
+- `Command::PrepareVoice` downloads the files of `Catalog::models` through `Platform::download`, which appends to the given file from its current length. `Command::ImportVoice` takes over copies of files and deletes them at the end. Both keep a file only after its SHA-256 matches. Both fail at once with `Trouble::Processor` if `Platform::runs_engines` is false. The preparation stops when no robot uses this phone any more.
 - `Adult` loads the engines when the files are ready, the app is visible, and a robot that chose this phone has an allowed route and a game. It opens one voice connection per robot. They share one `Host`, so a second game gets `Trouble::Busy`.
-- `set_visible(false)` cuts the connections at once and then waits up to 20 seconds, until the engines have erased the turn. Call it off the main thread and keep the process awake until it returns.
-- Call `run_out_of_memory` for a system warning. It frees both engines until `Command::RetryVoice`. The setup sessions stay open.
+- `set_visible(false)` cuts the connections at once and then waits up to 20 seconds, until the engines have erased the turn or stopped their loading. Call it off the main thread and keep the process awake until it returns.
+- Pass the `Cancel` of `Platform::engines` to `embedded::load`. A departure or a lack of memory interrupts the loading.
+- Call `run_out_of_memory` for a system warning. It frees both engines until `Command::RetryVoice`, even if the app leaves the screen in between. A turn that runs out of memory does the same. The setup sessions stay open.
+- `Command::Rehearse` uses its own session, so the other settings stay available. `RobotView::rehearsal` stays `Passed` only while the robot keeps the game of the test and no consent is withdrawn.
 - `Platform::free_memory` returns the bytes that this process may still take. The engines need 1.5 GB to load. They stop below 100 MB. Both values are provisional until real phones are measured.
 - Keep the screen on while `State::awake` is true.
 
@@ -51,10 +53,10 @@ Implement `Board` for the screen, the Wi-Fi, the flash and the game actions. `Ro
 - `store` must replace a file atomically. `promote` moves the staged game to its place after its first launch succeeded. `erase_game` succeeds if the file is already gone. If one of them fails, the robot keeps the installed game and the app offers a new attempt.
 - Give every stored game to `Robot::open`. It skips a file that no longer opens, and the adult can install the game again.
 - `perform` runs the closing orders of a stopped game at once. For `CloseMic`, also cancel an `OpenMic` that is still in progress. If a closing order fails after a failed first launch, the robot repeats it at its next event and accepts no other installation or removal before it succeeds.
-- Send the host, link, gesture and action events to `Robot::event`. Drain `next_action` after each event and after each network request.
+- Send the host, link, gesture and action events to `Robot::event`. `HostReady` concerns only the game in progress or the next one, so confirm the host again after a change of game. Drain `next_action` after each event and after each network request.
 - Close the microphone, then call `mic_closed`. No game starts while a microphone has not confirmed that it is closed.
 - A game that reports an incident cuts the voice for all games. Only `ProtectionRestored` and a new consent bring it back.
-- After `SpeechCaptured`, pass each `RequestHostTurn` or `RequestPauseCommand` to `Robot::ask`, with the samples the first time and `None` for a retry. The robot sends the turn, watches the 60-second limit and gives the answer to its game. It also erases the recording when the core asks for it. `Request::Rehearse` runs the same path with a synthetic clip of the game and a closed microphone, and never touches a game.
+- After `SpeechCaptured`, pass each `RequestHostTurn` or `RequestPauseCommand` to `Robot::ask`, with the samples the first time and `None` for a retry. The robot sends the turn, watches the 60-second limit and gives the answer to its game. It also erases the recording when the core asks for it. `Request::Rehearse` runs the same path with a synthetic clip of the game and a closed microphone, and never touches a game. A wake gesture ends it.
 - Call `pairing_gesture`, `withdraw_voice` and `reset` only for a gesture on the robot.
 - Advertise `hostname(&key)` with mDNS. The apps try it when the last address stops answering.
 

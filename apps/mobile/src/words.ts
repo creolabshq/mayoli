@@ -36,6 +36,8 @@ export const troubles: Record<Trouble, string> = {
   models: "Un fichier de la voix ou de l’IA manque ou n’est pas le bon. Préparez-les à nouveau.",
   game: "L’appareil qui comprend la voix n’a pas le même jeu que le robot. Importez-y ce jeu.",
   download: "Le téléchargement s’est arrêté. Vérifiez la connexion, puis reprenez.",
+  processor:
+    "Ce téléphone est trop ancien pour comprendre la voix. Choisissez un autre appareil. Vous pouvez toujours régler le robot.",
 };
 
 export const networks: Record<

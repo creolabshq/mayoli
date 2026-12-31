@@ -17,15 +17,15 @@ La clé privée, les robots et les changements prévus restent dans le trousseau
 
 Dans l’écran « Voix » d’un robot, l’adulte choisit ce téléphone, prépare la voix et l’IA, puis autorise un trajet.
 
-- **Préparer.** L’application affiche la taille des fichiers (1,76 Go), les télécharge ou les importe, puis vérifie leur SHA-256. Un téléchargement coupé reprend où il en était. Les fichiers restent hors des sauvegardes du système.
-- **Tester.** Le robot envoie une phrase synthétique par la liaison chiffrée, micro coupé. La voix et l’IA doivent répondre ensemble.
+- **Préparer.** L’application affiche la taille des fichiers (1,76 Go), les télécharge ou les importe, puis vérifie leur SHA-256. Elle refuse avant le téléchargement un téléphone dont le processeur est trop ancien. Un téléchargement coupé reprend où il en était. Les fichiers restent hors des sauvegardes du système.
+- **Tester.** Le robot envoie une phrase synthétique par la liaison chiffrée, micro coupé. La voix et l’IA doivent répondre ensemble. L’essai existe seulement si un téléphone comprend la voix.
 - **Jouer.** L’application reste ouverte et garde l’écran allumé. Elle accepte une seule partie à la fois et répond « Hôte déjà occupé » aux autres robots.
 - **Couper.** Verrouiller le téléphone ou quitter l’application coupe la liaison et efface le tour en cours. Le robot garde la partie. Au retour du même téléphone par le même trajet, elle reprend à la même question. Après 60 secondes, il faut un geste sur le robot.
 - **Mémoire.** Si la mémoire manque, l’application libère la voix et l’IA et guide l’adulte. Les réglages du robot restent disponibles.
 
 ## Préparer
 
-Il faut Node 24, pnpm 9, Rust stable, CMake, Clang avec libclang et, selon le système, Xcode avec CocoaPods ou le SDK Android avec le NDK 27.1.12297006 et un JDK 17. Sur macOS, le script utilise le libclang de Xcode. Il trouve aussi le CMake 3.22.1 du SDK Android (`sdkmanager "cmake;3.22.1"`). Android exige la version 10 ou plus, iOS la version 16.4 ou plus.
+Il faut Node 24, pnpm 9, Rust stable, CMake, Clang avec libclang et, selon le système, Xcode avec CocoaPods ou le SDK Android avec le NDK 27.1.12297006 et un JDK 17. Sur macOS, le libclang de Xcode ou des Command Line Tools convient. Le script trouve aussi le CMake 3.22.1 du SDK Android (`sdkmanager "cmake;3.22.1"`). Android exige la version 10 ou plus, iOS la version 16.4 ou plus.
 
 ```bash
 cd apps/mobile

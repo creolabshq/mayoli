@@ -14,6 +14,7 @@ use std::time::Duration;
 use mayoli_core::QuizConfig;
 use mayoli_host::line::{DECISION_LIMIT, lock};
 use mayoli_host::models::Model;
+use mayoli_host::{Cancel, Error};
 use mayoli_modules::{Hex, Package, Registry, Target};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -23,9 +24,9 @@ use crate::channel::{Channel, Line, Purpose};
 use crate::wire::{Answer, Envelope, Install, Request, Status, Trouble, Welcome, voice_link};
 use crate::{PORT, hostname};
 use library::Library;
-use models::Models;
+use models::{Copies, Models};
 pub use state::{
-    Change, Command, Offer, Pairing, Plan, Reach, RobotView, Sheet, Stage, State, Voice,
+    Change, Command, Offer, Pairing, Plan, Reach, Rehearsal, RobotView, Sheet, Stage, State, Voice,
 };
 pub use voice::Engines;
 use voice::{Call, Desk};
@@ -47,7 +48,8 @@ pub trait Platform: Send + Sync + 'static {
     fn download(&self, url: &str, file: &Path) -> Result<(), Trouble>;
     fn stop_download(&self);
     fn free_memory(&self) -> u64;
-    fn engines(&self, models: &Path) -> Result<Engines, mayoli_host::Error>;
+    fn runs_engines(&self) -> bool;
+    fn engines(&self, models: &Path, cancel: &Cancel) -> Result<Engines, Error>;
 }
 
 pub struct Folders {
@@ -70,6 +72,7 @@ enum Message {
     Joined(u32, Result<(Hex, String), Trouble>),
     Linked(Hex, Result<Channel, Trouble>),
     Prepared(Result<(), Trouble>),
+    Rehearsed(Hex, Setup, Result<Status, Trouble>),
     Voice,
     Close,
 }
@@ -110,9 +113,10 @@ impl Adult {
     }
 
     pub fn close(mut self) {
-        let worker = self.worker.take();
+        let (worker, erasure) = (self.worker.take(), self.desk.close());
         drop(self);
         worker.map(JoinHandle::join);
+        erasure.finish();
     }
 
     pub fn send(&self, command: Command) -> Result<(), Trouble> {
@@ -165,12 +169,15 @@ struct SavedRobot {
     changes: Vec<Change>,
 }
 
+type Setup = (u64, Option<Hex>);
+
 struct Contact {
     robot: SavedRobot,
     reach: Reach,
     link: Option<Channel>,
     dialing: bool,
-    rehearsed: Option<u16>,
+    rehearsing: bool,
+    rehearsed: Option<Setup>,
 }
 
 impl SavedRobot {
@@ -196,6 +203,7 @@ impl Contact {
             reach: Reach::Searching,
             link: None,
             dialing: false,
+            rehearsing: false,
             rehearsed: None,
         }
     }
@@ -255,6 +263,10 @@ impl Contact {
 }
 
 impl Status {
+    fn setup(&self) -> Setup {
+        (self.revision, self.voice_game)
+    }
+
     fn at_rest(self) -> Self {
         Self {
             host_ready: false,
@@ -328,6 +340,7 @@ struct Worker {
     trouble: Option<Trouble>,
     busy: bool,
     visible: bool,
+    hosts: bool,
     outbox: Sender<Message>,
     published: Arc<Mutex<String>>,
 }
@@ -383,6 +396,7 @@ impl Worker {
             trouble: None,
             busy: false,
             visible: true,
+            hosts: false,
             outbox,
             published,
         };
@@ -404,9 +418,11 @@ impl Worker {
                 }
                 Ok(Message::Linked(key, link)) => self.linked(key, link),
                 Ok(Message::Prepared(result)) => self.prepared(result),
+                Ok(Message::Rehearsed(key, setup, result)) => self.rehearsed(key, setup, result),
                 Ok(Message::Voice) => {}
                 Ok(message) => {
                     self.receive(message);
+                    self.attend_robots();
                     self.poll();
                 }
                 Err(RecvTimeoutError::Timeout) => self.poll(),
@@ -430,7 +446,24 @@ impl Worker {
         }
     }
 
+    fn rehearsed(&mut self, key: Hex, setup: Setup, result: Result<Status, Trouble>) {
+        let Ok(index) = self.contact(key) else {
+            return;
+        };
+        let contact = &mut self.contacts[index];
+        contact.rehearsing = false;
+        match result {
+            Ok(_) => contact.rehearsed = Some(setup),
+            Err(trouble) => self.trouble = Some(trouble),
+        }
+    }
+
     fn attend_robots(&mut self) {
+        let hosts = (0..self.contacts.len()).any(|index| self.is_host(index));
+        if self.hosts && !hosts {
+            self.models.stop();
+        }
+        self.hosts = hosts;
         let mut calls = Vec::new();
         if self.models.stored() {
             let indices = 0..self.contacts.len();
@@ -539,7 +572,11 @@ impl Worker {
             Message::Waiting(attempt, line) => {
                 self.follow_pairing(attempt, Pairing::Waiting, line);
             }
-            Message::Linked(..) | Message::Prepared(_) | Message::Voice | Message::Close => {}
+            Message::Linked(..)
+            | Message::Prepared(_)
+            | Message::Rehearsed(..)
+            | Message::Voice
+            | Message::Close => {}
         }
     }
 
@@ -931,27 +968,38 @@ impl Worker {
                 let index = self.contact(robot)?;
                 self.ask(index, Request::Tune(game, settings), consent, &[])
             }
-            Command::PrepareVoice => {
-                self.models.prepare();
-                Ok(())
-            }
+            Command::PrepareVoice => self.models.prepare(),
             Command::StopPreparing => {
                 self.models.stop();
                 Ok(())
             }
-            Command::ImportVoice { paths } => self
-                .models
-                .import(paths.into_iter().map(PathBuf::from).collect()),
+            Command::ImportVoice { paths } => {
+                let copies = Copies(paths.into_iter().map(PathBuf::from).collect());
+                self.models.import(copies)
+            }
             Command::RetryVoice => {
                 self.desk.retry();
                 Ok(())
             }
             Command::Rehearse { robot } => {
                 let index = self.contact(robot)?;
-                self.contacts[index].rehearsed = None;
-                let host = self.status(index)?.host;
-                self.ask(index, Request::Rehearse, consent, &[])?;
-                self.contacts[index].rehearsed = host;
+                let setup = self.status(index)?.setup();
+                let contact = &mut self.contacts[index];
+                if contact.rehearsing {
+                    return Err(Trouble::Busy);
+                }
+                contact.rehearsing = true;
+                contact.rehearsed = None;
+                let mut caller = Contact::new(contact.robot.clone());
+                let (secret, outbox) = (self.secret.clone(), self.outbox.clone());
+                let request = Request::Rehearse;
+                thread::spawn(move || {
+                    let envelope = Envelope { consent, request };
+                    let result = caller.exchange(&secret, &envelope, &[]);
+                    outbox
+                        .send(Message::Rehearsed(robot, setup, result))
+                        .is_ok()
+                });
                 Ok(())
             }
             Command::SetCalm { robot, calm } => {

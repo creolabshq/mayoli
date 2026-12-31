@@ -300,6 +300,14 @@ pub struct Offer {
     pub trouble: Option<Trouble>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "camelCase")]
+pub enum Rehearsal {
+    Running,
+    Passed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "camelCase")]
@@ -313,7 +321,7 @@ pub struct RobotView {
     pub changes: Vec<Change>,
     pub offers: Vec<Offer>,
     pub recall_pending: bool,
-    pub rehearsed: bool,
+    pub rehearsal: Option<Rehearsal>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,8 +399,13 @@ impl State {
                     offers: library.iter().filter_map(offer).collect(),
                     recall_pending: status.map_or(0, |status| status.notices)
                         < worker.registry.revision(),
-                    rehearsed: contact.rehearsed.is_some()
-                        && contact.rehearsed == status.and_then(|status| status.host),
+                    rehearsal: if contact.rehearsing {
+                        Some(Rehearsal::Running)
+                    } else {
+                        let tried = contact.rehearsed;
+                        let passed = tried.is_some() && tried == status.map(Status::setup);
+                        passed.then_some(Rehearsal::Passed)
+                    },
                 }
             })
             .collect();
@@ -405,9 +418,10 @@ impl State {
             Readiness::Ready => Stage::Ready,
             Readiness::Failed(trouble) => Stage::Failed(trouble),
         };
-        let hosts_a_game = |(index, contact): (usize, &Contact)| {
+        let hosts_a_turn = |(index, contact): (usize, &Contact)| {
             let playing = |status: &Status| status.playing;
-            worker.is_host(index) && contact.robot.status.as_ref().is_some_and(playing)
+            let playing = contact.robot.status.as_ref().is_some_and(playing);
+            worker.is_host(index) && (playing || contact.rehearsing)
         };
         let questions = |level| questions_for_difficulty_count(level) as u8;
         Self {
@@ -426,7 +440,7 @@ impl State {
                 received: worker.models.received(),
                 size: worker.models.size(),
             },
-            awake: preparing || worker.contacts.iter().enumerate().any(hosts_a_game),
+            awake: preparing || worker.contacts.iter().enumerate().any(hosts_a_turn),
         }
     }
 }

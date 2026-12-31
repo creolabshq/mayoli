@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use mayoli_host::{Error, models};
+use mayoli_host::{Cancel, Error, models};
 use mayoli_modules::Package;
 use mayoli_setup::Trouble;
 use mayoli_setup::adult::{Adult, Catalog, Engines, Folders, Platform};
@@ -95,13 +95,23 @@ impl Platform for Handset {
     }
 
     #[cfg(feature = "voice")]
-    fn engines(&self, models: &Path) -> Result<Engines, Error> {
-        let (speech, judge) = mayoli_host::embedded::load(models)?;
+    fn runs_engines(&self) -> bool {
+        mayoli_host::embedded::supported()
+    }
+
+    #[cfg(not(feature = "voice"))]
+    fn runs_engines(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "voice")]
+    fn engines(&self, models: &Path, cancel: &Cancel) -> Result<Engines, Error> {
+        let (speech, judge) = mayoli_host::embedded::load(models, cancel)?;
         Ok((Box::new(speech), Box::new(judge)))
     }
 
     #[cfg(not(feature = "voice"))]
-    fn engines(&self, _: &Path) -> Result<Engines, Error> {
+    fn engines(&self, _: &Path, _: &Cancel) -> Result<Engines, Error> {
         Err(Error::Engine)
     }
 }

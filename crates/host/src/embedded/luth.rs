@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 
 use llama_cpp_2::{
     DecodeError,
@@ -36,7 +37,7 @@ impl Drop for Reader<'_> {
 }
 
 impl Luth {
-    pub fn load(models: &Path, threads: i32) -> Result<Self, Error> {
+    pub fn load(models: &Path, threads: i32, cancel: &Cancel) -> Result<Self, Error> {
         let weights = LUTH.open(models)?;
         let backend = BACKEND.get_or_init(|| {
             let mut backend = LlamaBackend::init().ok()?;
@@ -44,11 +45,13 @@ impl Luth {
             Some(backend)
         });
         let backend = backend.as_ref().ok_or(Error::Engine)?;
+        let interrupted = cancel.flag();
         let model = LlamaModel::load_from_file(
             backend,
             weights.path()?,
             &LlamaModelParams::default()
                 .with_n_gpu_layers(0)
+                .with_progress_callback(move |_| !interrupted.load(Ordering::Acquire))
                 .with_devices(&[])
                 .map_err(|_| Error::Engine)?,
         )

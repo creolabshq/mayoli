@@ -67,12 +67,25 @@ fn fetch(
     keep(model, &file)
 }
 
-fn copy(list: &[Model], folder: &Path, source: &Path) -> Result<(), Trouble> {
+pub(super) struct Copies(pub Vec<PathBuf>);
+
+impl Drop for Copies {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            fs::remove_file(path).unwrap_or_default();
+        }
+    }
+}
+
+fn copy(list: &[Model], folder: &Path, source: &Path, wanted: &AtomicBool) -> Result<(), Trouble> {
     let size = length(source);
     let model = list
         .iter()
         .find(|model| model.size == size && verified(model, source))
         .ok_or(Trouble::Models)?;
+    if !wanted.load(Ordering::Acquire) {
+        return Err(Trouble::Download);
+    }
     let file = folder.join(model.name);
     if fs::rename(source, draft(&file)).is_err() {
         fs::copy(source, draft(&file)).map_err(|_| Trouble::Storage)?;
@@ -126,7 +139,13 @@ impl Models {
         thread::spawn(move || outbox.send(Message::Prepared(work(&wanted))).is_ok());
     }
 
-    pub fn prepare(&mut self) {
+    fn check_processor(&self) -> Result<(), Trouble> {
+        let suited = self.platform.runs_engines();
+        suited.then_some(()).ok_or(Trouble::Processor)
+    }
+
+    pub fn prepare(&mut self) -> Result<(), Trouble> {
+        self.check_processor()?;
         self.wanted = true;
         if self.job.is_none() {
             let (platform, folder, list) = (self.platform.clone(), self.folder.clone(), self.list);
@@ -135,24 +154,35 @@ impl Models {
                     .try_for_each(|model| fetch(&*platform, &folder, model, wanted))
             });
         }
+        Ok(())
     }
 
-    pub fn import(&mut self, paths: Vec<PathBuf>) -> Result<(), Trouble> {
+    pub fn import(&mut self, copies: Copies) -> Result<(), Trouble> {
+        self.check_processor()?;
         if self.preparing() {
             return Err(Trouble::Busy);
         }
         let (folder, list) = (self.folder.clone(), self.list);
-        self.start(move |_| paths.iter().try_for_each(|path| copy(list, &folder, path)));
+        self.start(move |wanted| {
+            let mut paths = copies.0.iter();
+            paths.try_for_each(|path| copy(list, &folder, path, wanted))
+        });
         Ok(())
     }
 
     pub fn stop(&mut self) {
-        self.pause();
+        self.interrupt();
         self.wanted = false;
     }
 
     pub fn pause(&self) {
-        if let Some(job) = self.job.as_ref().filter(|_| self.wanted) {
+        if self.wanted {
+            self.interrupt();
+        }
+    }
+
+    fn interrupt(&self) {
+        if let Some(job) = &self.job {
             job.store(false, Ordering::Release);
             for _ in (0..STOP_ATTEMPTS).take_while(|_| Arc::strong_count(job) > 1) {
                 self.platform.stop_download();
@@ -163,7 +193,7 @@ impl Models {
 
     pub fn resume(&mut self) {
         if self.wanted {
-            self.prepare();
+            self.prepare().unwrap_or_default();
         }
     }
 
