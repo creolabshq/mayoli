@@ -34,10 +34,13 @@ fn draft(path: &Path) -> PathBuf {
     path.with_extension("part")
 }
 
-fn keep(model: &Model, file: &Path) -> Result<(), Trouble> {
+fn keep(model: &Model, file: &Path, wanted: &AtomicBool) -> Result<(), Trouble> {
     if !verified(model, &draft(file)) {
         fs::remove_file(draft(file)).map_err(|_| Trouble::Storage)?;
         return Err(Trouble::Models);
+    }
+    if !wanted.load(Ordering::Acquire) {
+        return Err(Trouble::Download);
     }
     fs::rename(draft(file), file).map_err(|_| Trouble::Storage)
 }
@@ -64,7 +67,7 @@ fn fetch(
         }
         received = more;
     }
-    keep(model, &file)
+    keep(model, &file, wanted)
 }
 
 pub(super) struct Copies(pub Vec<PathBuf>);
@@ -83,14 +86,11 @@ fn copy(list: &[Model], folder: &Path, source: &Path, wanted: &AtomicBool) -> Re
         .iter()
         .find(|model| model.size == size && verified(model, source))
         .ok_or(Trouble::Models)?;
-    if !wanted.load(Ordering::Acquire) {
-        return Err(Trouble::Download);
-    }
     let file = folder.join(model.name);
     if fs::rename(source, draft(&file)).is_err() {
         fs::copy(source, draft(&file)).map_err(|_| Trouble::Storage)?;
     }
-    keep(model, &file)
+    keep(model, &file, wanted)
 }
 
 impl Models {

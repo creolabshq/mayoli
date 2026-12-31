@@ -259,8 +259,10 @@ impl<B: Board> Robot<B> {
                 if slot.is_some_and(|slot| slot.snapshot().connected != Some(link)) {
                     return Err(Trouble::Host);
                 }
+                if self.voice.confirmed.is_none() {
+                    self.voice.trouble = None;
+                }
                 self.voice.confirmed = game;
-                self.voice.trouble = None;
                 self.voice.seen = Some((link, self.board.now_ms()));
                 self.voice.deliver();
                 Ok(())
