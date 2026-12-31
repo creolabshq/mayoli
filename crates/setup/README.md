@@ -42,7 +42,7 @@ A paired phone becomes the host with `Command::SelectHost` and its own ID. `join
 - `set_visible(false)` cuts the connections at once and then waits up to 20 seconds, until the engines have erased the turn or stopped their loading. Call it off the main thread and keep the process awake until it returns.
 - Pass the `Cancel` of `Platform::engines` to `embedded::load`. A departure or a lack of memory interrupts the loading.
 - Call `run_out_of_memory` for a system warning. It frees both engines until `Command::RetryVoice`, even if the app leaves the screen in between. A turn that runs out of memory does the same. The setup sessions stay open.
-- `Command::Rehearse` uses its own session, so the other settings stay available. `RobotView::rehearsal` stays `Passed` only while the robot keeps the game of the test and no consent is withdrawn.
+- `Command::Rehearse` uses its own session, so the other settings stay available. `RobotView::rehearsal` stays `Passed` only while the robot keeps the game of the test and no consent is withdrawn. A test that another host answers goes on after `set_visible(false)`, for at most 60 seconds.
 - `Platform::free_memory` returns the bytes that this process may still take. The engines need 1.5 GB to load. They stop below 100 MB. Both values are provisional until real phones are measured.
 - Keep the screen on while `State::awake` is true.
 

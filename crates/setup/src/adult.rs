@@ -453,7 +453,7 @@ impl Worker {
         let contact = &mut self.contacts[index];
         contact.rehearsing = false;
         match result {
-            Ok(_) => contact.rehearsed = Some(setup),
+            Ok(status) => contact.rehearsed = Some(status.setup()).filter(|tried| *tried == setup),
             Err(trouble) => self.trouble = Some(trouble),
         }
     }

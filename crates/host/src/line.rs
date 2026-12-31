@@ -203,12 +203,13 @@ fn decide_turns<S: Transcriber, J: Judge>(
             error => error,
         });
         deciding.store(false, Ordering::Release);
-        send(stream, link, |link| {
+        let sent = send(stream, link, |link| {
             link.reply(turn.capture.action, decision)
-        })?;
+        });
         if decision == Err(Error::OutOfMemory) {
             return Err(Error::OutOfMemory);
         }
+        sent?;
     }
     Ok(())
 }
