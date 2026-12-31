@@ -9,7 +9,7 @@ use std::time::Duration;
 use mayoli_core::{Route, VoiceLink};
 use mayoli_host::line::{self, POLL, RETRY, greet, hang_up, host, lock, route_of};
 use mayoli_host::link::HostLink;
-use mayoli_host::{Error, Host, Judge, Transcriber};
+use mayoli_host::{Cancel, Error, Host, Judge, Transcriber};
 use mayoli_modules::{Hex, Package};
 use x25519_dalek::StaticSecret;
 
@@ -18,21 +18,37 @@ use crate::Trouble;
 use crate::channel::{Line, Purpose};
 
 type Ears = Box<dyn Transcriber + Send>;
-type Mind = Box<dyn Judge + Send>;
-pub type VoiceHost = Host<Ears, Mind>;
-type Engines = line::Engines<Ears, Mind>;
+pub type Engines = (Ears, Box<dyn Judge + Send>);
+type Loaded = line::Engines<Ears, Mind>;
 type Service = line::Service<Ears, Mind>;
 
 const LOADED: u64 = 1_500_000_000;
 const RESERVE: u64 = 100_000_000;
 const ERASURE: Duration = Duration::from_secs(20);
 
+struct Mind {
+    judge: Box<dyn Judge + Send>,
+    _memory: Arc<()>,
+}
+
+impl Judge for Mind {
+    fn choose(
+        &mut self,
+        instructions: &str,
+        words: &str,
+        choices: u8,
+        cancel: &Cancel,
+    ) -> Result<u8, Error> {
+        self.judge.choose(instructions, words, choices, cancel)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Call {
     pub robot: Hex,
     pub addresses: Vec<String>,
     pub links: Vec<VoiceLink>,
-    pub game: Hex,
+    pub game: Option<Hex>,
 }
 
 impl Call {
@@ -83,7 +99,7 @@ impl Wire {
 struct Seat {
     robot: Hex,
     call: Arc<Mutex<Call>>,
-    game: Hex,
+    game: Option<Hex>,
     wire: Arc<Wire>,
     service: Arc<Service>,
 }
@@ -127,8 +143,8 @@ impl Seat {
 struct Room {
     open: bool,
     trouble: Option<Trouble>,
-    engines: Option<Arc<Engines>>,
-    last: Weak<Engines>,
+    engines: Option<Arc<Loaded>>,
+    memory: Weak<()>,
     seats: Vec<Seat>,
 }
 
@@ -139,7 +155,7 @@ impl Room {
     }
 }
 
-pub(super) struct Erasure(Weak<Engines>);
+pub(super) struct Erasure(Weak<()>);
 
 impl Erasure {
     pub fn finish(&self) {
@@ -192,7 +208,7 @@ impl Desk {
         let mut room = lock(&self.room);
         room.open = false;
         room.clear();
-        Erasure(room.last.clone())
+        Erasure(room.memory.clone())
     }
 
     pub fn retry(&self) {
@@ -215,7 +231,7 @@ impl Desk {
 
     pub fn readiness(&self) -> Readiness {
         let room = lock(&self.room);
-        match (room.trouble, room.engines.as_deref().map(Engines::get)) {
+        match (room.trouble, room.engines.as_deref().map(Loaded::get)) {
             (Some(trouble), _) => Readiness::Failed(trouble),
             (None, None) => Readiness::Idle,
             (None, Some(None)) => Readiness::Loading,
@@ -227,7 +243,7 @@ impl Desk {
     pub fn serve(
         self: &Arc<Self>,
         calls: Vec<Call>,
-        game: impl Fn(&Hex) -> Option<Package<'static>>,
+        game: impl Fn(Option<&Hex>) -> Option<Package<'static>>,
     ) {
         let mut room = lock(&self.room);
         if calls.is_empty() {
@@ -254,7 +270,7 @@ impl Desk {
         for call in calls {
             if let Some(seat) = room.seats.iter().find(|seat| seat.robot == call.robot) {
                 *lock(&seat.call) = call;
-            } else if let Some(game) = game(&call.game) {
+            } else if let Some(game) = game(call.game.as_ref()) {
                 let service = Service {
                     engines: engines.clone(),
                     game,
@@ -266,8 +282,8 @@ impl Desk {
     }
 
     fn load(self: &Arc<Self>, room: &mut Room) {
-        let engines = Arc::new(Engines::new());
-        let previous = std::mem::replace(&mut room.last, Arc::downgrade(&engines));
+        let (engines, memory) = (Arc::new(Loaded::new()), Arc::new(()));
+        let previous = std::mem::replace(&mut room.memory, Arc::downgrade(&memory));
         room.engines = Some(engines.clone());
         let desk = self.clone();
         thread::spawn(move || {
@@ -281,7 +297,14 @@ impl Desk {
                 ..LOADED => Err(Error::OutOfMemory),
                 _ => desk.platform.engines(&desk.models),
             };
-            drop(engines.set(loaded));
+            let host = loaded.map(|(speech, judge)| {
+                let mind = Mind {
+                    judge,
+                    _memory: memory,
+                };
+                Host::new(speech, mind)
+            });
+            drop(engines.set(host));
             drop(engines);
             drop(desk.outbox.send(Message::Voice));
         });

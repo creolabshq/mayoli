@@ -3,15 +3,15 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mayoli_core::{CoreSnapshot, Event, MicState, PhaseKind};
+use mayoli_core::{CoreSnapshot, Event, HOST_DISCONNECTED, MicState, PhaseKind, SpokenPrompt};
 use mayoli_host::models::Model;
-use mayoli_host::{Cancel, Error, Host, Judge, Transcriber, Transcript};
-use mayoli_setup::adult::{Command, Stage, VoiceHost};
+use mayoli_host::{Cancel, Error, Judge, Transcriber, Transcript};
+use mayoli_setup::adult::{Command, Engines, Stage};
 use mayoli_setup::{Network, Status, Trouble};
 use sha2::{Digest, Sha256};
 
 use crate::Result;
-use crate::changes::install;
+use crate::changes::{echo, import, install};
 use crate::host::authorize;
 use crate::phone::{Home, Phone, QUIZ};
 use crate::support::lock;
@@ -50,9 +50,9 @@ struct Ears(Arc<Mind>);
 struct Letters;
 
 impl Mind {
-    pub fn host(self: &Arc<Self>) -> VoiceHost {
+    pub fn engines(self: &Arc<Self>) -> Engines {
         self.loaded.fetch_add(1, Ordering::AcqRel);
-        Host::new(Box::new(Ears(self.clone())), Box::new(Letters))
+        (Box::new(Ears(self.clone())), Box::new(Letters))
     }
 
     fn working(&self) -> usize {
@@ -183,18 +183,58 @@ fn a_phone_hosts_one_game_at_a_time() -> Result {
     hosted(&phone, &kitchen)?;
     hosted(&phone, &bedroom)?;
     kitchen.event(Event::WakeGesture)?;
-    answer(&kitchen, &[YES])?;
+    listening(&kitchen)?;
+    kitchen.say(YES)?;
+    let robot = bedroom.key();
+    let refused = phone.ask(Command::Rehearse { robot })?;
+    assert_eq!(refused.trouble, Some(Trouble::Busy));
     let status = phone.status(&bedroom, |status| status.host_trouble.is_some())?;
     assert_eq!(status.host_trouble, Some(Trouble::Busy));
     assert!(!status.host_ready);
-    let refused = phone.ask(Command::Rehearse {
-        robot: bedroom.key(),
-    })?;
+    let refused = phone.ask(Command::Rehearse { robot })?;
     assert_eq!(refused.trouble, Some(Trouble::Busy));
 
     kitchen.event(Event::StopGesture)?;
     let status = phone.status(&bedroom, |status| status.host_ready)?;
     assert_eq!(status.host_trouble, None);
+    Ok(())
+}
+
+#[test]
+fn a_new_game_starts_right_after_a_stop_without_a_disconnection() -> Result {
+    let (home, phone) = (Home::new()?, Phone::new()?);
+    download(&phone)?;
+    hosted(&phone, &home)?;
+    home.event(Event::WakeGesture)?;
+    answer(&home, &[YES])?;
+    home.event(Event::StopGesture)?;
+    until(&home, |state| state.phase == PhaseKind::Resting)?;
+    thread::sleep(Duration::from_millis(200));
+
+    home.event(Event::WakeGesture)?;
+    let question = answer(&home, &[YES])?;
+    assert_eq!(question.phase, PhaseKind::InQuestion);
+    let cut = SpokenPrompt::Reply(HOST_DISCONNECTED);
+    assert!(!lock(&home.toy.robot).board().said.contains(&cut));
+    Ok(())
+}
+
+#[test]
+fn a_phone_without_the_game_hosts_it_once_the_adult_imports_it() -> Result {
+    let (home, phone) = (Home::new()?, Phone::new()?);
+    download(&phone)?;
+    hosted(&phone, &home)?;
+    let file = echo(1, 8, false)?;
+    let fingerprint = import(&phone, &file)?;
+    phone.ask(install(&home, &file)?)?;
+    phone.installed(&home, "echo")?;
+    phone.ask(Command::Discard { fingerprint })?;
+    let (robot, game) = (home.key(), "echo".to_owned());
+    phone.ask(Command::ChooseNext { robot, game })?;
+    phone.status(&home, |status| status.host_trouble == Some(Trouble::Game))?;
+
+    import(&phone, &file)?;
+    phone.status(&home, |status| status.host_ready)?;
     Ok(())
 }
 

@@ -40,6 +40,12 @@ if(NOT text MATCHES "n_threads, true, abort_callback")
   if(NOT text MATCHES "stop_backend\\(backend" OR NOT text MATCHES "n_threads, true, abort_callback")
     message(FATAL_ERROR "whisper.cpp changed: its encoder would ignore an interruption")
   endif()
+  string(APPEND text "
+#undef ggml_log_set
+extern \"C\" __attribute__((weak)) void ggml_log_set(ggml_log_callback callback, void * data) {
+    whisper_ggml_log_set(callback, data);
+}
+")
   file(WRITE src/whisper.cpp "${text}")
 endif()
 

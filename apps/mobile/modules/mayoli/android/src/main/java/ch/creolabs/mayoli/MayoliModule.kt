@@ -8,6 +8,7 @@ import java.util.concurrent.Executors
 
 class MayoliModule : Module() {
   private var mayoli: Mayoli? = null
+  private var visible = true
   private val visibility = Executors.newSingleThreadExecutor()
 
   override fun definition() = ModuleDefinition {
@@ -22,7 +23,7 @@ class MayoliModule : Module() {
         Handset(context, { appContext.currentActivity }) { state ->
           sendEvent("state", mapOf("state" to state))
         }
-      ).also { mayoli = it }
+      ).also(::start)
       opened.state()
     }
 
@@ -46,8 +47,18 @@ class MayoliModule : Module() {
     }
   }
 
+  private fun start(opened: Mayoli) {
+    visibility.submit {
+      mayoli = opened
+      if (!visible) opened.setVisible(false)
+    }.get()
+  }
+
   private fun show(visible: Boolean) {
-    val shown = mayoli ?: return
-    visibility.execute { runCatching { shown.setVisible(visible) } }
+    if (visibility.isShutdown) return
+    visibility.execute {
+      this.visible = visible
+      runCatching { mayoli?.setVisible(visible) }
+    }
   }
 }

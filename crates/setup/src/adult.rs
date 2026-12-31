@@ -20,14 +20,14 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::channel::{Channel, Line, Purpose};
-use crate::wire::{Answer, Envelope, Install, Request, Status, Trouble, Welcome};
+use crate::wire::{Answer, Envelope, Install, Request, Status, Trouble, Welcome, voice_link};
 use crate::{PORT, hostname};
 use library::Library;
 use models::Models;
 pub use state::{
     Change, Command, Offer, Pairing, Plan, Reach, RobotView, Sheet, Stage, State, Voice,
 };
-pub use voice::VoiceHost;
+pub use voice::Engines;
 use voice::{Call, Desk};
 
 pub const ROBOT_WIFI: &str = "Mayoli-";
@@ -47,7 +47,7 @@ pub trait Platform: Send + Sync + 'static {
     fn download(&self, url: &str, file: &Path) -> Result<(), Trouble>;
     fn stop_download(&self);
     fn free_memory(&self) -> u64;
-    fn engines(&self, models: &Path) -> Result<VoiceHost, mayoli_host::Error>;
+    fn engines(&self, models: &Path) -> Result<Engines, mayoli_host::Error>;
 }
 
 pub struct Folders {
@@ -399,6 +399,7 @@ impl Worker {
             };
             match message {
                 Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => {
+                    self.models.stop();
                     return self.platform.leave_wifi();
                 }
                 Ok(Message::Linked(key, link)) => self.linked(key, link),
@@ -436,7 +437,7 @@ impl Worker {
             calls.extend(indices.filter_map(|index| self.voice_call(index)));
         }
         self.desk.serve(calls, |game| {
-            let file = self.library.read(game).ok();
+            let file = game.and_then(|game| self.library.read(game).ok());
             Package::verify(file.map_or(self.library.bundled.into(), Cow::Owned)).ok()
         });
     }
@@ -450,12 +451,18 @@ impl Worker {
     fn voice_call(&self, index: usize) -> Option<Call> {
         let robot = &self.contacts[index].robot;
         let status = robot.status.as_ref().filter(|_| self.is_host(index))?;
-        let links = status.voice_links();
+        let mut links = status.voice_links();
+        for change in &robot.changes {
+            if let Plan::Revoke { host, network } = change.plan {
+                links.retain(|link| *link != voice_link(host, network));
+            }
+        }
+        let sheet = self.library.sheet(&status.voice_game?);
         (!links.is_empty()).then_some(Call {
             robot: robot.key,
             addresses: robot.addresses().collect(),
             links,
-            game: status.voice_game?,
+            game: sheet.map(|sheet| sheet.fingerprint),
         })
     }
 

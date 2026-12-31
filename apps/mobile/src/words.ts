@@ -31,7 +31,8 @@ export const troubles: Record<Trouble, string> = {
   busy: "Hôte déjà occupé par une autre partie. Attendez la fin, puis réessayez.",
   memory:
     "L’appareil qui comprend la voix manque de mémoire. Fermez ses autres applications, puis réessayez. Sinon, choisissez un autre appareil. Vous pouvez toujours régler le robot.",
-  engine: "La voix et l’IA n’ont pas démarré sur l’appareil choisi. Réessayez.",
+  engine:
+    "La voix et l’IA n’ont pas démarré sur l’appareil choisi. Réessayez. Si cela recommence, choisissez un autre appareil.",
   models: "Un fichier de la voix ou de l’IA manque ou n’est pas le bon. Préparez-les à nouveau.",
   game: "L’appareil qui comprend la voix n’a pas le même jeu que le robot. Importez-y ce jeu.",
   download: "Le téléchargement s’est arrêté. Vérifiez la connexion, puis reprenez.",

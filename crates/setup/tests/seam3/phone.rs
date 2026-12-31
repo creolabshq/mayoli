@@ -11,7 +11,7 @@ use mayoli_core::{Event, VoiceLink};
 use mayoli_host::Error;
 use mayoli_modules::Hex;
 use mayoli_setup::adult::{
-    Adult, Catalog, Command, Folders, Pairing, Platform, Reach, RobotView, State, VoiceHost,
+    Adult, Catalog, Command, Engines, Folders, Pairing, Platform, Reach, RobotView, State,
 };
 use mayoli_setup::{Installed, Service, Status, Trouble};
 use tempfile::TempDir;
@@ -192,11 +192,11 @@ impl Platform for Handset {
         }
     }
 
-    fn engines(&self, models: &Path) -> Result<VoiceHost, Error> {
+    fn engines(&self, models: &Path) -> Result<Engines, Error> {
         for model in voice_models() {
             model.open(models)?;
         }
-        Ok(self.vault.mind.host())
+        Ok(self.vault.mind.engines())
     }
 }
 

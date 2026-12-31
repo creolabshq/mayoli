@@ -97,5 +97,7 @@ jobs:
         run: cargo +1.85.0 check-nostd --locked
       - name: Check MSRV native voice engines
         run: cargo +1.85.0 check --locked -p mayoli-host --features native --all-targets
+      - name: Link the native voice processes
+        run: cargo +1.85.0 build --locked -p mayoli-host --features native --bins
       - name: Check MSRV phone voice engines
         run: cargo +1.85.0 check --locked -p mayoli-host --features embedded --all-targets

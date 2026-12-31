@@ -5,7 +5,7 @@ use std::sync::Arc;
 use mayoli_host::{Error, models};
 use mayoli_modules::Package;
 use mayoli_setup::Trouble;
-use mayoli_setup::adult::{Adult, Catalog, Folders, Platform, VoiceHost};
+use mayoli_setup::adult::{Adult, Catalog, Engines, Folders, Platform};
 
 uniffi::setup_scaffolding!();
 
@@ -95,13 +95,13 @@ impl Platform for Handset {
     }
 
     #[cfg(feature = "voice")]
-    fn engines(&self, models: &Path) -> Result<VoiceHost, Error> {
+    fn engines(&self, models: &Path) -> Result<Engines, Error> {
         let (speech, judge) = mayoli_host::embedded::load(models)?;
-        Ok(VoiceHost::new(Box::new(speech), Box::new(judge)))
+        Ok((Box::new(speech), Box::new(judge)))
     }
 
     #[cfg(not(feature = "voice"))]
-    fn engines(&self, _: &Path) -> Result<VoiceHost, Error> {
+    fn engines(&self, _: &Path) -> Result<Engines, Error> {
         Err(Error::Engine)
     }
 }

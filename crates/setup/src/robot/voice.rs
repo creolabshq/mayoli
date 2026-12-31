@@ -165,6 +165,16 @@ impl Voice {
         }
     }
 
+    fn end_rehearsal(&mut self, outcome: Result<(), Trouble>) -> bool {
+        let asked = self.asked.take_if(|asked| asked.rehearsal.is_some());
+        let Some(report) = asked.and_then(|asked| asked.rehearsal) else {
+            return false;
+        };
+        self.recording = None;
+        report.send(outcome).unwrap_or_default();
+        true
+    }
+
     pub fn withdraw(&mut self, allows: impl Fn(VoiceLink) -> bool) {
         if self
             .visit
@@ -206,8 +216,11 @@ impl<B: Board> Robot<B> {
         if !self.gate.access().allows(visit.route) {
             return Err(Trouble::Access);
         }
-        self.voice.release();
-        self.lose_host(LinkFailure::Disconnected);
+        let elsewhere = |(link, _)| link != visit.route;
+        if self.voice.visit.is_some() || self.voice.seen.is_some_and(elsewhere) {
+            self.voice.release();
+            self.lose_host(LinkFailure::Disconnected);
+        }
         self.voice.visit = Some(visit.clone());
         Ok(())
     }
@@ -228,10 +241,14 @@ impl<B: Board> Robot<B> {
         }
         match heard {
             Ok(event @ Event::HostReady(link)) => {
+                self.event(event)?;
+                let slot = self.playing_slot().filter(|_| self.is_playing());
+                if slot.is_some_and(|slot| slot.snapshot().connected != Some(link)) {
+                    return Err(Trouble::Host);
+                }
                 self.voice.confirmed = true;
                 self.voice.trouble = None;
                 self.voice.seen = Some((link, self.board.now_ms()));
-                self.event(event)?;
                 self.voice.deliver();
                 Ok(())
             }
@@ -240,6 +257,7 @@ impl<B: Board> Robot<B> {
             Err(error) => {
                 self.voice.confirmed = false;
                 self.voice.trouble = Some(error.into());
+                self.voice.end_rehearsal(Err(error.into()));
                 self.lose_host(LinkFailure::Disconnected);
                 Ok(())
             }
@@ -247,22 +265,21 @@ impl<B: Board> Robot<B> {
     }
 
     fn decide(&mut self, event: Event) -> Result<(), Trouble> {
-        let answers = |asked: &mut Asked| request(asked.action) == decision(event);
-        let Some(asked) = self.voice.asked.take_if(answers) else {
+        let answers = |asked: &Asked| request(asked.action) == decision(event);
+        if !self.voice.asked.as_ref().is_some_and(answers) {
             return Ok(());
-        };
-        let Some(rehearsal) = asked.rehearsal else {
-            return self.event(event);
-        };
+        }
         let outcome = match event {
             Event::HostProposal(_) => Ok(()),
             Event::HostOutOfMemory { .. } => Err(Trouble::Memory),
             _ => Err(Trouble::Engine),
         };
-        rehearsal.send(outcome).unwrap_or_default();
-        self.voice.recording = None;
-        self.voice.release();
-        Ok(())
+        if self.voice.end_rehearsal(outcome) {
+            self.voice.release();
+            return Ok(());
+        }
+        self.voice.asked = None;
+        self.event(event)
     }
 
     pub(crate) fn see_off(&mut self, visit: &Arc<Visit>, cause: LinkFailure) {

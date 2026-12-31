@@ -5,6 +5,7 @@ import os
 public final class MayoliModule: Module {
   private var mayoli: Mayoli?
   private var pressure: NSObjectProtocol?
+  private var visible = true
   private let visibility = DispatchQueue(label: "ch.creolabs.mayoli.visibility", qos: .userInitiated)
 
   public func definition() -> ModuleDefinition {
@@ -27,7 +28,10 @@ public final class MayoliModule: Module {
       }
       let mayoli = try Mayoli.open(
         games: folder.appendingPathComponent("games").path, models: models.path, phone: handset)
-      self.mayoli = mayoli
+      try self.visibility.sync {
+        self.mayoli = mayoli
+        if !self.visible { try mayoli.setVisible(visible: false) }
+      }
       return mayoli.state()
     }
 
@@ -44,15 +48,13 @@ public final class MayoliModule: Module {
     }
 
     OnAppEntersForeground {
-      let mayoli = self.mayoli
-      self.visibility.async { try? mayoli?.setVisible(visible: true) }
+      self.visibility.async { self.show(true) }
     }
 
     OnAppEntersBackground {
-      let mayoli = self.mayoli
       let erasure = ErasureTime()
       self.visibility.async {
-        try? mayoli?.setVisible(visible: false)
+        self.show(false)
         erasure.end()
       }
     }
@@ -61,6 +63,11 @@ public final class MayoliModule: Module {
       self.pressure.map(NotificationCenter.default.removeObserver)
       self.mayoli = nil
     }
+  }
+
+  private func show(_ visible: Bool) {
+    self.visible = visible
+    try? mayoli?.setVisible(visible: visible)
   }
 }
 
