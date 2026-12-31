@@ -204,6 +204,10 @@ fn import(screen: &mut Screen, bytes: &[u8]) {
     screen.rt.resolve_file_dialog(Some(file)).unwrap();
 }
 
+fn shown(screen: &mut Screen, key: &str) {
+    screen.wait(|s| s.rt.find(key).is_some());
+}
+
 fn gone(screen: &mut Screen, key: &str) {
     screen.wait(|s| s.rt.find(key).is_none());
 }
@@ -260,7 +264,7 @@ fn another_device_waits_for_an_approval_and_loses_its_access_once_removed() {
     second.says("robot-state", "n’autorise plus");
     assert_eq!(second.rt.find("choose-host"), None);
     second.click("forget-robot");
-    assert!(second.until("meet"));
+    shown(&mut second, "meet");
 }
 
 #[test]
@@ -286,7 +290,7 @@ fn removals_wait_for_an_isolated_robot_and_can_be_cancelled() {
 
     let mut restarted = house.enter(screen.leave(), &store);
     restarted.panel("tab-robot");
-    assert!(restarted.until("cancel-1"));
+    shown(&mut restarted, "cancel-1");
     restarted.click("cancel-1");
     gone(&mut restarted, "cancel-1");
     house.return_home();
@@ -309,7 +313,7 @@ fn an_invited_host_lends_its_voice_without_any_right_to_configure() {
 
     visitor.panel("tab-robot");
     visitor.click("join-tailscale");
-    assert!(visitor.until("leaves-home"));
+    shown(&mut visitor, "leaves-home");
     visitor.click("join-lan");
     visitor.write("name", "Salon");
     house.introduce(&mut visitor, &code);
@@ -352,11 +356,12 @@ fn a_host_that_returns_during_a_game_hears_the_game_being_played() {
     let other = Arc::new(Package::verify(other).unwrap());
     screen.home.library.add(other).unwrap();
     house.adopt(&mut screen);
-    let visits = || house.radio.visits.load(Ordering::Acquire);
-    let before = visits();
     let silence = PRESENCE_LIMIT.as_millis() as u64;
-    house.clock.fetch_add(silence, Ordering::AcqRel);
-    screen.wait(|_| visits() > before && house.hears_a_host());
+    screen.wait(|_| {
+        house.clock.fetch_add(silence, Ordering::AcqRel);
+        !house.hears_a_host()
+    });
+    screen.wait(|_| house.hears_a_host());
 
     house.play();
     let playing = house.robot().playing_slot().unwrap().id().to_owned();
@@ -364,7 +369,7 @@ fn a_host_that_returns_during_a_game_hears_the_game_being_played() {
     screen.click("tab-games");
     screen.click("games-robot");
     screen.click(&format!("play-{next}"));
-    assert!(screen.until(&format!("next-{next}")));
+    shown(&mut screen, &format!("next-{next}"));
     screen.click("tab-robot");
     house.isolate();
     screen.says("robot-state", "ne répond pas");
@@ -391,7 +396,7 @@ fn a_planned_game_waits_for_the_end_of_the_round_or_an_explicit_stop() {
     screen.click("tab-games");
     screen.click("games-robot");
     import(&mut screen, &signed("autre", 1, 1));
-    assert!(screen.until("candidate"));
+    shown(&mut screen, "candidate");
     screen.click("install");
     screen.says(
         "planned-0",
@@ -408,7 +413,7 @@ fn a_planned_game_waits_for_the_end_of_the_round_or_an_explicit_stop() {
     let withdraw = format!("withdraw-{QUIZ}");
     screen.click(&withdraw);
     gone(&mut screen, &withdraw);
-    assert!(screen.until("next-autre"));
+    shown(&mut screen, "next-autre");
     house.isolate();
     screen.click("tab-robot");
     screen.says("robot-state", "ne répond pas");
@@ -442,9 +447,9 @@ fn a_planned_game_waits_for_the_end_of_an_incident() {
     screen.click("tab-games");
     screen.click("games-robot");
     import(&mut screen, &signed("autre", 1, 1));
-    assert!(screen.until("install"));
+    shown(&mut screen, "install");
     screen.click("install");
-    assert!(screen.until("planned-0"));
+    shown(&mut screen, "planned-0");
     house.event(Event::CriticalIncident(
         CriticalIncident::ListeningIndicator,
     ));
@@ -460,7 +465,7 @@ fn a_planned_game_waits_for_the_end_of_an_incident() {
     assert_eq!(house.installed("autre"), Some(1));
 
     screen.click("forget-robot");
-    assert!(screen.until("meet"));
+    shown(&mut screen, "meet");
     screen.click("tab-games");
     import(&mut screen, &signed("encore", 1, 1));
     screen.says("candidate-target", "Cet ordinateur : compatible");
@@ -557,7 +562,7 @@ fn a_refused_adult_changes_nothing_on_the_robot() {
     let mut other = house.visitor(&Credentials::memory());
     house.introduce(&mut other, &house.code());
     other.says("meeting", "Acceptez cet ordinateur");
-    screen.wait(|s| s.rt.find("accept").is_some());
+    shown(&mut screen, "accept");
     let before = lock(&house.flash).record.clone();
     let actions = [
         "accept",
@@ -579,7 +584,7 @@ fn a_refused_adult_changes_nothing_on_the_robot() {
     for target in ["games-here", "games-robot"] {
         screen.click(target);
         import(&mut screen, &signed("autre", 1, 1));
-        assert!(screen.until("install"));
+        shown(&mut screen, "install");
         refuse(&mut screen, "tab-games", &[&withdraw, "install"]);
         assert_eq!(screen.rt.find("planned-0"), None);
     }
@@ -587,9 +592,9 @@ fn a_refused_adult_changes_nothing_on_the_robot() {
 
     house.play();
     import(&mut screen, &signed("autre", 1, 1));
-    assert!(screen.until("install"));
+    shown(&mut screen, "install");
     screen.click("install");
-    assert!(screen.until("force-0"));
+    shown(&mut screen, "force-0");
     refuse(&mut screen, "tab-games", &["force-0"]);
     assert_eq!(house.installed("autre"), None);
     assert!(house.robot().is_playing());
@@ -597,7 +602,7 @@ fn a_refused_adult_changes_nothing_on_the_robot() {
     let incident = CriticalIncident::ListeningIndicator;
     house.event(Event::CriticalIncident(incident));
     screen.click("tab-robot");
-    assert!(screen.until("restore"));
+    shown(&mut screen, "restore");
     refuse(&mut screen, "tab-robot", &["restore"]);
     let state = house.robot().next_slot().unwrap().snapshot();
     assert_eq!(state.incident, Some(incident));
