@@ -930,6 +930,32 @@ fn a_damaged_model_can_be_downloaded_again() {
 }
 
 #[test]
+fn settings_saved_with_the_former_network_names_keep_the_identity_and_the_computers() {
+    let peer = |digits: &str, network| Peer {
+        identity: Identity::parse(&digits.repeat(32)).unwrap(),
+        network,
+    };
+    let address = Address::parse("mayoli", Network::Lan).unwrap();
+    let mut settings = Settings::default();
+    settings.host = Some((peer("ab", Network::Lan), address));
+    settings.guest = Some(peer("cd", Network::Tailscale));
+    let store = Credentials::memory();
+    settings.save(&store).unwrap();
+    let stored = store.read_account("mayoli", "desktop").unwrap().unwrap();
+    let former = String::from_utf8(stored.secret().to_vec())
+        .unwrap()
+        .replace("\"lan\"", "\"Lan\"")
+        .replace("\"tailscale\"", "\"Tailscale\"");
+    assert!(former.contains("\"Lan\"") && former.contains("\"Tailscale\""));
+    store
+        .write_account("mayoli", "desktop", former.as_bytes())
+        .unwrap();
+    let loaded = Settings::load(&store).unwrap().unwrap();
+    assert_eq!(loaded.identity(), settings.identity());
+    assert_eq!((loaded.host, loaded.guest), (settings.host, settings.guest));
+}
+
+#[test]
 fn the_longest_settings_fit_in_every_system_keychain() {
     let peer = Peer {
         identity: Identity::parse(&"ff".repeat(32)).unwrap(),

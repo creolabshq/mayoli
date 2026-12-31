@@ -171,7 +171,9 @@ impl Mayoli {
                     return s.tell("Cet ordinateur n’a pas pu garder ce fichier.");
                 }
                 if let Some(panel) = &mut s.panel {
-                    panel.games.candidate = None;
+                    let kept =
+                        |package: &mut Arc<Package<'_>>| package.fingerprint() == fingerprint;
+                    panel.games.candidate.take_if(kept);
                 }
                 then(s, fingerprint);
             },

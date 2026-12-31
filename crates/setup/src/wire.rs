@@ -75,7 +75,9 @@ impl From<Error> for Trouble {
 #[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "camelCase")]
 pub enum Network {
+    #[serde(alias = "Lan")]
     Lan,
+    #[serde(alias = "Tailscale")]
     Tailscale,
 }
 
