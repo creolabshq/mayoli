@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -7,13 +8,18 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use mayoli_core::{Event, VoiceLink};
+use mayoli_host::models::Models;
+use mayoli_host::{Cancel, Error};
 use mayoli_modules::Hex;
-use mayoli_setup::adult::{Adult, Catalog, Command, Pairing, Platform, Reach, RobotView, State};
+use mayoli_setup::adult::{
+    Adult, Catalog, Command, Engines, Pairing, Platform, Reach, RobotView, State,
+};
 use mayoli_setup::{Installed, Service, Status, Trouble};
 use tempfile::TempDir;
 
 use crate::Result;
-use crate::support::{Flash, Toy, WIFI_PASSWORD, lock};
+use crate::support::{Flash, Toy, VoiceDoor, WIFI_PASSWORD, lock, say};
+use crate::voice::{Mind, voice_models};
 
 pub const QUIZ: &[u8] = include_bytes!("../../../../modules/bebes-animaux/quiz.mayoli");
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -28,6 +34,7 @@ pub struct Home {
     pub toy: Toy,
     pub setup_wifi: Option<Service>,
     pub setup_address: SocketAddr,
+    voice: Option<VoiceDoor>,
     pub lan: Option<Service>,
     lan_address: SocketAddr,
 }
@@ -36,25 +43,31 @@ impl Home {
     pub fn new() -> Result<Self> {
         let (clock, flash) = (Arc::default(), Arc::<Mutex<Flash>>::default());
         let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let lan_address = std::net::TcpListener::bind(any)?.local_addr()?;
+        let lan = TcpListener::bind(any)?;
+        let lan_address = lan.local_addr()?;
+        let neighbours = || {
+            let voice = TcpListener::bind(any).ok()?;
+            let next = voice.local_addr().ok()?.port().checked_add(1)?;
+            let setup = TcpListener::bind((any.ip(), next)).ok()?;
+            Some((voice, setup))
+        };
+        let (voice, setup) = (0..50).find_map(|_| neighbours()).ok_or("ports")?;
         let toy = Toy::wake(
             Arc::clone(&clock),
             flash.clone(),
             lan_address,
             mayoli().verifying_key().to_bytes(),
         )?;
-        let mut home = Self {
+        Ok(Self {
             flash,
             clock,
-            toy,
-            setup_wifi: None,
-            setup_address: any,
-            lan: None,
+            setup_address: setup.local_addr()?,
+            setup_wifi: Some(Service::start(setup, toy.robot.clone())?),
+            voice: Some(VoiceDoor::open(toy.robot.clone(), voice)?),
+            lan: Some(Service::start(lan, toy.robot.clone())?),
             lan_address,
-        };
-        (home.setup_wifi, home.setup_address) = home.open_setup_wifi()?;
-        home.switch_on()?;
-        Ok(home)
+            toy,
+        })
     }
 
     pub fn restart(&mut self) -> Result {
@@ -70,6 +83,7 @@ impl Home {
 
     pub fn switch_off(&mut self) {
         self.setup_wifi = None;
+        self.voice = None;
         self.lan = None;
     }
 
@@ -111,6 +125,11 @@ impl Home {
         self.event(Event::WakeGesture)
     }
 
+    pub fn say(&self, words: &str) -> Result {
+        let samples = words.encode_utf16().map(|unit| unit as i16).collect();
+        Ok(say(&mut lock(&self.toy.robot), samples)?)
+    }
+
     pub fn joined_by(&self, phone: &Phone) -> Result {
         phone.pair(self, &self.gesture()?)?;
         phone.wait(|state| state.pairing == Some(Pairing::Joined(self.key())))?;
@@ -124,6 +143,9 @@ pub struct Vault {
     pub refuses: Mutex<bool>,
     pub prompts: Mutex<Vec<String>>,
     pub robot_wifi: Mutex<bool>,
+    pub mind: Arc<Mind>,
+    pub internet: Mutex<Vec<&'static [u8]>>,
+    pub old: Mutex<bool>,
 }
 
 struct Handset {
@@ -159,6 +181,29 @@ impl Platform for Handset {
     fn changed(&self, state: &str) {
         drop(self.states.send(state.to_owned()));
     }
+
+    fn runs_engines(&self) -> bool {
+        !*lock(&self.vault.old)
+    }
+
+    fn free_memory(&self) -> u64 {
+        lock(&self.vault.mind.free).unwrap_or(u64::MAX)
+    }
+
+    fn download(&self, url: &str, file: &Path) -> Result<(), Error> {
+        let part = lock(&self.vault.internet).pop().ok_or(Error::Link)?;
+        assert!(url.ends_with("voix.bin") || url.ends_with("jeu.bin"));
+        let mut bytes = std::fs::read(file).unwrap_or_default();
+        bytes.extend_from_slice(part);
+        std::fs::write(file, bytes).map_err(|_| Error::Storage)
+    }
+
+    fn engines(&self, models: &Path, cancel: &Cancel) -> Result<Engines, Error> {
+        for model in voice_models() {
+            model.open(models)?;
+        }
+        self.vault.mind.engines(cancel)
+    }
 }
 
 pub struct Phone {
@@ -189,6 +234,10 @@ impl Phone {
             mayoli_key: mayoli().verifying_key().to_bytes(),
             game: QUIZ,
             notices: notices.clone(),
+            models: Models {
+                folder: folder.path().join("models"),
+                needed: voice_models(),
+            },
         };
         let adult = Adult::open(Arc::new(handset), catalog, folder.path().join("games"))?;
         Ok(Self {
@@ -223,6 +272,10 @@ impl Phone {
 
     pub fn state(&self) -> Result<State> {
         Ok(serde_json::from_str(&self.adult_state())?)
+    }
+
+    pub fn run_out_of_memory(&self) -> Result {
+        Ok(self.adult()?.run_out_of_memory()?)
     }
 
     pub fn set_visible(&self, visible: bool) -> Result {

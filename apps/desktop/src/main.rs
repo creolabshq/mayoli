@@ -11,13 +11,16 @@ use std::thread;
 
 use mayoli_core::{DrawStrategy, GameVisibility};
 use mayoli_desktop::app::{Answer, Outside, app};
-use mayoli_desktop::engines::{self, Engines, Models};
+use mayoli_desktop::engines::{self, Engines};
 use mayoli_desktop::library::{self, Library};
-use mayoli_desktop::line::{Dial, Door, Place, Service, attend};
+use mayoli_desktop::line::{Dial, Door};
 use mayoli_desktop::session;
 use mayoli_desktop::target::{INTEGRATED, Input};
+use mayoli_host::Error;
+use mayoli_host::line::{Place, Service, attend};
 use mayoli_host::link::{PublicKey, StaticSecret};
-use mayoli_host::{Error, models};
+use mayoli_host::models::{self, Models};
+use mayoli_setup::adult::voice_place;
 use robius_authentication::{AndroidText, Context, PolicyBuilder, Text, WindowsText};
 use rune::credentials::Credentials;
 
@@ -57,7 +60,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let home = env::home_dir().ok_or("home")?;
     let models = Models {
         folder: home.join(engines::MODELS),
-        needed: &[models::WHISPER, models::SILERO, models::LUTH],
+        needed: models::ALL,
     };
     let library = Arc::new(Library::open(home.join(library::FOLDER), library::RECALLS)?);
     let shelf = library.shelf(DrawStrategy::Seeded(RandomState::new().hash_one(0)))?;
@@ -93,10 +96,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         attend: Box::new(move |contact, secret, heard| {
             attend(contact, secret, visiting.clone(), heard)
         }),
-        locate: Box::new(|address| {
-            let name = address.split_once(':').map_or(address, |(name, _)| name);
-            Place::Other(name.to_owned())
-        }),
+        locate: Box::new(voice_place),
         authenticate,
         store: Credentials::system(),
         library: library.clone(),

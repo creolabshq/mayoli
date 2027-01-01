@@ -1,25 +1,35 @@
 mod library;
+mod models;
 mod state;
+mod voice;
 
-use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mayoli_core::QuizConfig;
+use mayoli_host::line::{lock, resolve};
+use mayoli_host::models::Models;
+use mayoli_host::{Cancel, Error};
 use mayoli_modules::{Hex, Registry, Target};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::PORT;
 use crate::channel::{Channel, Line, Purpose};
-use crate::service::lock;
 use crate::wire::{Answer, Envelope, Install, Request, Status, Trouble, Welcome};
-use crate::{PORT, hostname};
 use library::Library;
-pub use state::{Change, Command, Offer, Pairing, Plan, Reach, RobotView, Sheet, State};
+use models::{Copies, Preparation};
+use state::addresses;
+pub use state::{
+    Change, Command, Offer, Pairing, Plan, Reach, RobotView, Sheet, Stage, State, Voice,
+};
+use voice::Desk;
+pub use voice::{Engines, voice_place};
 
 pub const ROBOT_WIFI: &str = "Mayoli-";
 pub const ROBOT_ADDRESS: &str = "192.168.4.1";
@@ -38,12 +48,26 @@ pub trait Platform: Send + Sync + 'static {
     fn join_wifi(&self, prefix: &str, password: &str) -> bool;
     fn leave_wifi(&self);
     fn changed(&self, state: &str);
+    fn runs_engines(&self) -> bool {
+        false
+    }
+    fn free_memory(&self) -> u64 {
+        0
+    }
+    fn download(&self, _url: &str, _file: &Path) -> Result<(), Error> {
+        Err(Error::Link)
+    }
+    fn stop_download(&self) {}
+    fn engines(&self, _models: &Path, _cancel: &Cancel) -> Result<Engines, Error> {
+        Err(Error::Engine)
+    }
 }
 
 pub struct Catalog {
     pub mayoli_key: [u8; 32],
     pub game: &'static [u8],
     pub notices: Option<Arc<[u8]>>,
+    pub models: Models,
 }
 
 enum Message {
@@ -52,17 +76,21 @@ enum Message {
     Waiting(u32, Option<Line>),
     Joined(u32, Result<(Hex, String), Trouble>),
     Linked(Hex, Result<Channel, Trouble>),
+    Prepared(Result<(), Error>),
+    Voice,
     Close,
 }
 
 pub struct Adult {
     inbox: Sender<Message>,
     state: Arc<Mutex<String>>,
+    desk: Arc<Desk>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Drop for Adult {
     fn drop(&mut self) {
+        self.desk.close();
         drop(self.inbox.send(Message::Close));
     }
 }
@@ -76,19 +104,23 @@ impl Adult {
         let (inbox, messages) = channel();
         let state = Arc::new(Mutex::new(String::new()));
         let mut worker = Worker::open(platform, catalog, folder, inbox.clone(), state.clone())?;
+        let desk = worker.desk.clone();
+        desk.open();
         worker.publish();
         let worker = Some(thread::spawn(move || worker.run(&messages)));
         Ok(Self {
             inbox,
             state,
+            desk,
             worker,
         })
     }
 
     pub fn close(mut self) {
-        let worker = self.worker.take();
+        let (worker, erasure) = (self.worker.take(), self.desk.close());
         drop(self);
         worker.map(JoinHandle::join);
+        erasure.finish();
     }
 
     pub fn send(&self, command: Command) -> Result<(), Trouble> {
@@ -96,7 +128,19 @@ impl Adult {
     }
 
     pub fn set_visible(&self, visible: bool) -> Result<(), Trouble> {
-        self.tell(Message::Visible(visible))
+        if visible {
+            self.desk.open();
+            return self.tell(Message::Visible(true));
+        }
+        let erasure = self.desk.close();
+        let told = self.tell(Message::Visible(false));
+        erasure.finish();
+        told
+    }
+
+    pub fn run_out_of_memory(&self) -> Result<(), Trouble> {
+        self.desk.run_out_of_memory();
+        self.tell(Message::Voice)
     }
 
     pub fn state(&self) -> String {
@@ -140,10 +184,7 @@ struct Contact {
 impl SavedRobot {
     fn call(&self, secret: &StaticSecret) -> Result<Channel, Trouble> {
         let robot = PublicKey::from(self.key.0);
-        let known = self.status.as_ref().and_then(|s| s.address.clone());
-        [known, Some(self.address.clone()), Some(hostname(&self.key))]
-            .into_iter()
-            .flatten()
+        addresses(&self.key, &self.address, self.status.as_ref())
             .find_map(|address| Channel::call(dial(&address).ok()?, secret, &robot).ok())
             .ok_or(Trouble::Unreachable)
     }
@@ -229,13 +270,7 @@ impl Status {
 }
 
 pub(crate) fn dial(address: &str) -> Result<Line, Trouble> {
-    let address = address.trim();
-    let named = if address.contains(':') {
-        address.to_socket_addrs()
-    } else {
-        (address, PORT).to_socket_addrs()
-    };
-    let stream = named
+    let stream = resolve(address.trim(), PORT)
         .map_err(|_| Trouble::Unreachable)?
         .find_map(|address| TcpStream::connect_timeout(&address, DIAL).ok())
         .ok_or(Trouble::Unreachable)?;
@@ -278,6 +313,8 @@ struct Worker {
     last_change: u32,
     contacts: Vec<Contact>,
     library: Library,
+    preparation: Preparation,
+    desk: Arc<Desk>,
     registry: Registry,
     notices: Option<Arc<[u8]>>,
     saved: Zeroizing<Vec<u8>>,
@@ -287,6 +324,7 @@ struct Worker {
     trouble: Option<Trouble>,
     busy: bool,
     visible: bool,
+    hosts: bool,
     outbox: Sender<Message>,
     published: Arc<Mutex<String>>,
 }
@@ -315,13 +353,24 @@ impl Worker {
             },
         };
         let secret = identity.or(saved.secret.map(StaticSecret::from));
+        let secret = secret.ok_or(Trouble::Storage)?;
+        let library = Library::open(folder, catalog.game)?;
+        let desk = Desk::new(
+            platform.clone(),
+            catalog.models.folder.clone(),
+            secret.clone(),
+            outbox.clone(),
+            library.files.clone(),
+        );
         let mut worker = Self {
+            preparation: Preparation::new(platform.clone(), catalog.models, outbox.clone()),
+            desk: Arc::new(desk),
             platform,
-            secret: secret.ok_or(Trouble::Storage)?,
+            secret,
             saves_secret,
             last_change: saved.last_change,
             contacts: saved.robots.iter().cloned().map(Contact::new).collect(),
-            library: Library::open(folder, catalog.game)?,
+            library,
             registry,
             notices: catalog.notices,
             saved: stored.unwrap_or_default(),
@@ -331,6 +380,7 @@ impl Worker {
             trouble: None,
             busy: false,
             visible: true,
+            hosts: false,
             outbox,
             published,
         };
@@ -347,11 +397,15 @@ impl Worker {
             };
             match message {
                 Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => {
+                    self.preparation.stop();
                     return self.platform.leave_wifi();
                 }
                 Ok(Message::Linked(key, link)) => self.linked(key, link),
+                Ok(Message::Prepared(result)) => self.prepared(result),
+                Ok(Message::Voice) => {}
                 Ok(message) => {
                     self.receive(message);
+                    self.attend_robots();
                     self.poll();
                 }
                 Err(RecvTimeoutError::Timeout) => self.poll(),
@@ -359,8 +413,35 @@ impl Worker {
             if let Err(trouble) = self.persist() {
                 self.trouble = Some(trouble);
             }
+            self.attend_robots();
             self.publish();
         }
+    }
+
+    fn prepared(&mut self, result: Result<(), Error>) {
+        match self.preparation.finish(result) {
+            Err(trouble) => self.trouble = Some(trouble),
+            Ok(()) if matches!(self.desk.stage(), Stage::Failed(_)) => self.desk.retry(),
+            Ok(()) => {}
+        }
+        if self.visible {
+            self.preparation.resume();
+        }
+    }
+
+    fn attend_robots(&mut self) {
+        let robots = State::of(self).robots;
+        let hosts = robots.iter().any(RobotView::is_host);
+        if self.hosts && !hosts {
+            self.preparation.stop();
+        }
+        self.hosts = hosts;
+        let robots = robots.iter().filter(|_| self.preparation.stored());
+        self.desk.serve(
+            robots
+                .filter_map(|robot| robot.voice_contact(voice_place))
+                .collect(),
+        );
     }
 
     fn poll(&mut self) {
@@ -412,8 +493,11 @@ impl Worker {
             }
             Message::Visible(visible) => {
                 self.visible = visible;
-                if !visible {
+                if visible {
+                    self.preparation.resume();
+                } else {
                     self.hang_up();
+                    self.preparation.pause();
                 }
             }
             Message::Joined(attempt, Ok((key, address))) => {
@@ -433,7 +517,7 @@ impl Worker {
             Message::Waiting(attempt, line) => {
                 self.follow_pairing(attempt, Pairing::Waiting, line);
             }
-            Message::Linked(..) | Message::Close => {}
+            Message::Linked(..) | Message::Prepared(_) | Message::Voice | Message::Close => {}
         }
     }
 
@@ -570,7 +654,8 @@ impl Worker {
                 if status.playing && !interrupt {
                     return Err(Trouble::Playing);
                 }
-                let file = self.library.read(fingerprint)?;
+                let package = self.library.files.read(fingerprint)?;
+                let file = package.bytes();
                 let request = Request::Install(Install {
                     id: game.clone(),
                     fingerprint: *fingerprint,
@@ -578,7 +663,7 @@ impl Worker {
                     expected: *expected,
                     interrupt,
                 });
-                self.ask(index, request, true, &file)
+                self.ask(index, request, true, file)
             }
             Plan::RemoveGame { game, expected, .. } => {
                 match status.game(game).map(|game| game.fingerprint) {
@@ -832,6 +917,19 @@ impl Worker {
                 QuizConfig::try_from(settings).map_err(|_| Trouble::Settings)?;
                 let index = self.contact(robot)?;
                 self.ask(index, Request::Tune(game, settings), consent, &[])
+            }
+            Command::PrepareVoice => self.preparation.prepare(),
+            Command::StopPreparing => {
+                self.preparation.stop();
+                Ok(())
+            }
+            Command::ImportVoice { paths } => {
+                let copies = Copies(paths.into_iter().map(PathBuf::from).collect());
+                self.preparation.import(copies)
+            }
+            Command::RetryVoice => {
+                self.desk.retry();
+                Ok(())
             }
             Command::SetCalm { robot, calm } => {
                 let index = self.contact(robot)?;

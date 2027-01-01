@@ -1,4 +1,7 @@
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -10,6 +13,18 @@ pub struct Model {
     pub url: &'static str,
     pub size: u64,
     pub sha256: [u8; 32],
+}
+
+pub struct Verified {
+    file: File,
+    path: PathBuf,
+}
+
+impl Verified {
+    pub fn path(&self) -> Result<&str, Error> {
+        (&self.file).rewind().map_err(|_| Error::InvalidModel)?;
+        self.path.to_str().ok_or(Error::InvalidModel)
+    }
 }
 
 impl Model {
@@ -24,6 +39,87 @@ impl Model {
             return Err(Error::InvalidModel);
         }
         Ok(())
+    }
+
+    pub fn open(&self, folder: &Path) -> Result<Verified, Error> {
+        let path = folder.join(self.name);
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
+        let mut file = options.open(&path).map_err(|_| Error::InvalidModel)?;
+        self.verify(&mut file)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let path = PathBuf::from(format!(
+            "/dev/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&file)
+        ));
+        Ok(Verified { file, path })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Models {
+    pub folder: PathBuf,
+    pub needed: &'static [Model],
+}
+
+pub fn size(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |file| file.len())
+}
+
+impl Models {
+    fn part(&self, model: &Model) -> PathBuf {
+        self.folder.join(format!("{}.part", model.name))
+    }
+
+    pub fn received(&self, model: &Model) -> u64 {
+        let stored = size(&self.folder.join(model.name));
+        stored.max(size(&self.part(model))).min(model.size)
+    }
+
+    pub fn missing(&self) -> Vec<&'static Model> {
+        self.needed
+            .iter()
+            .filter(|model| size(&self.folder.join(model.name)) != model.size)
+            .collect()
+    }
+
+    pub fn discard_damaged(&self) {
+        for model in self.needed {
+            let path = self.folder.join(model.name);
+            let damaged = size(&path) == model.size
+                && File::open(&path).is_ok_and(|file| model.verify(file).is_err());
+            if damaged {
+                drop(fs::remove_file(path));
+            }
+        }
+    }
+
+    pub fn store(
+        &self,
+        model: &Model,
+        wanted: &AtomicBool,
+        bring: impl FnOnce(&Path) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let still_wanted = || match wanted.load(Ordering::Acquire) {
+            true => Ok(()),
+            false => Err(Error::Interrupted),
+        };
+        still_wanted()?;
+        fs::create_dir_all(&self.folder).map_err(|_| Error::Storage)?;
+        let part = self.part(model);
+        bring(&part)?;
+        still_wanted()?;
+        let file = File::options().read(true).write(true).open(&part);
+        let file = file.map_err(|_| Error::Storage)?;
+        if let Err(error) = model.verify(&file) {
+            fs::remove_file(&part).map_err(|_| Error::Storage)?;
+            return Err(error);
+        }
+        file.sync_all().map_err(|_| Error::Storage)?;
+        still_wanted()?;
+        fs::rename(&part, self.folder.join(model.name)).map_err(|_| Error::Storage)
     }
 }
 
@@ -59,3 +155,5 @@ pub const LUTH: Model = Model {
         0x62, 0x7d,
     ],
 };
+
+pub const ALL: &[Model] = &[WHISPER, SILERO, LUTH];

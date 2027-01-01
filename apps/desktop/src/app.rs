@@ -8,7 +8,9 @@ use mayoli_core::{
     ActionId, CoreSnapshot, GameVisibility, ListeningIndicator, PhaseKind, TurnStageKind,
 };
 use mayoli_host::Error;
-use mayoli_host::link::StaticSecret;
+use mayoli_host::line::{Attendance, Contact, Place};
+use mayoli_host::link::{PORT, StaticSecret};
+use mayoli_host::models::Models;
 use mayoli_setup::Installed;
 use rune::credentials::{CredentialError, Credentials};
 use rune::{
@@ -16,9 +18,9 @@ use rune::{
     PresentedOutcome, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text,
 };
 
-use crate::engines::{Models, Preparation};
+use crate::engines::Preparation;
 use crate::library::Library;
-use crate::line::{Attendance, Contact, Dial, Door, OpenDoor, PORT, Place, Trouble};
+use crate::line::{Dial, Door, OpenDoor, Trouble};
 use crate::settings::Settings;
 use crate::target::{Input, remote};
 
@@ -67,7 +69,7 @@ static PAUSED: Icon = Icon::svg("paused", include_str!("../assets/signs/paused.s
 const BLOCKED: &str = "Ce jeu est bloqué. Un adulte doit le remplacer ou le retirer.";
 
 pub type Answer = Box<dyn FnOnce(bool) + Send>;
-pub type Attended = Box<dyn Fn(bool) + Send>;
+pub type Attended = Box<dyn Fn(Result<(), Error>) + Send>;
 type StoreJob = Box<dyn FnOnce(&Credentials) + Send>;
 
 pub struct Outside {

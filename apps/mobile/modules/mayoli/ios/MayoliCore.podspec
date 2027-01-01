@@ -12,6 +12,7 @@ Pod::Spec.new do |s|
   s.dependency 'ExpoModulesCore'
   s.source_files = '*.swift', 'generated/*.swift'
   s.vendored_frameworks = 'MayoliRust.xcframework'
-  s.frameworks = 'LocalAuthentication', 'NetworkExtension', 'Security'
+  s.frameworks = 'Accelerate', 'LocalAuthentication', 'NetworkExtension', 'Security'
+  s.libraries = 'c++'
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
 end

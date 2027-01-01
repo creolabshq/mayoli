@@ -1,16 +1,15 @@
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
 use mayoli_core::{CriticalIncident, DrawStrategy, Event};
 use mayoli_desktop::app::Answer;
 use mayoli_desktop::library::{GAME, RECALLS};
-use mayoli_desktop::line::Place;
 use mayoli_host::Error;
+use mayoli_host::line::Place;
 use mayoli_host::link::PRESENCE_LIMIT;
-use mayoli_k151::robot::VoiceLine;
 use mayoli_modules::Package;
 use mayoli_setup::robot::Robot;
 use mayoli_setup::{Installed, Service};
@@ -18,36 +17,18 @@ use rune::PowerEvent;
 use rune::credentials::Credentials;
 
 use crate::shelf::{Home, QUIZ, game as signed, recalls};
-use crate::toy::{Bench, Flash, Toy, WIFI_PASSWORD, lock};
+use crate::toy::{Bench, Flash, Toy, VoiceDoor, WIFI_PASSWORD, lock};
 use crate::ui::{Around, Screen, adult};
 
 const TALL: f32 = 3_600.0;
-
-#[derive(Default)]
-struct Radio {
-    off: AtomicBool,
-    closed: AtomicBool,
-    visits: AtomicUsize,
-    streams: Mutex<Vec<TcpStream>>,
-}
-
-impl Radio {
-    fn hang_up(&self) {
-        for stream in lock(&self.streams).drain(..) {
-            stream.shutdown(Shutdown::Both).unwrap_or_default();
-        }
-    }
-}
 
 struct House {
     toy: Toy,
     clock: Arc<AtomicU64>,
     flash: Arc<Mutex<Flash>>,
-    radio: Arc<Radio>,
     address: SocketAddr,
-    voice: SocketAddr,
     service: Option<Service>,
-    door: Option<JoinHandle<()>>,
+    door: VoiceDoor,
 }
 
 impl House {
@@ -66,34 +47,14 @@ impl House {
         let address = TcpListener::bind(here).unwrap().local_addr().unwrap();
         let clock = Arc::<AtomicU64>::default();
         let toy = Toy::wake(clock.clone(), flash.clone(), address, mayoli_key).unwrap();
-        let listener = TcpListener::bind(here).unwrap();
-        let voice = listener.local_addr().unwrap();
-        let radio = Arc::<Radio>::default();
-        let (line, waves) = (Arc::new(VoiceLine::new(toy.robot.clone())), radio.clone());
-        let door = thread::spawn(move || {
-            for stream in listener.incoming() {
-                if waves.closed.load(Ordering::Acquire) {
-                    return;
-                }
-                let stream = stream.unwrap();
-                if waves.off.load(Ordering::Acquire) {
-                    continue;
-                }
-                waves.visits.fetch_add(1, Ordering::AcqRel);
-                lock(&waves.streams).push(stream.try_clone().unwrap());
-                let line = line.clone();
-                thread::spawn(move || line.serve(&stream));
-            }
-        });
+        let door = VoiceDoor::open(toy.robot.clone(), TcpListener::bind(here).unwrap()).unwrap();
         let mut house = Self {
             toy,
             clock,
             flash,
-            radio,
             address,
-            voice,
             service: None,
-            door: Some(door),
+            door,
         };
         house.return_home();
         house
@@ -105,12 +66,11 @@ impl House {
 
     fn isolate(&mut self) {
         self.service = None;
-        self.radio.off.store(true, Ordering::Release);
-        self.radio.hang_up();
+        self.door.cut();
     }
 
     fn return_home(&mut self) {
-        self.radio.off.store(false, Ordering::Release);
+        lock(&self.door.radio.streams).get_or_insert_default();
         self.service = Some(self.toy.listen(self.address).unwrap().0);
     }
 
@@ -122,7 +82,7 @@ impl House {
 
     fn around(&self, home: Home) -> Around {
         Around {
-            robot: Place::ThisComputer(self.voice),
+            robot: Place::ThisComputer(self.door.address),
             ..Around::new(home)
         }
     }
@@ -185,15 +145,6 @@ impl House {
 impl Default for House {
     fn default() -> Self {
         Self::new(RECALLS.key, &[GAME])
-    }
-}
-
-impl Drop for House {
-    fn drop(&mut self) {
-        self.radio.closed.store(true, Ordering::Release);
-        self.isolate();
-        drop(TcpStream::connect(self.voice));
-        drop(self.door.take().unwrap().join());
     }
 }
 
@@ -380,8 +331,9 @@ fn a_host_that_returns_during_a_game_hears_the_game_being_played() {
 
     house.event(Event::StopGesture);
     screen.wait(|_| !house.robot().is_playing());
-    let after = house.radio.visits.load(Ordering::Acquire);
-    screen.wait(|_| house.radio.visits.load(Ordering::Acquire) > after && house.hears_a_host());
+    let visits = &house.door.radio.visits;
+    let after = visits.load(Ordering::Acquire);
+    screen.wait(|_| visits.load(Ordering::Acquire) > after && house.hears_a_host());
     house.play();
     assert_eq!(house.robot().playing_slot().unwrap().id(), next);
 }

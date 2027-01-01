@@ -1,44 +1,35 @@
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::io::Read;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::Duration;
 
-use mayoli_core::{Event, LinkFailure, TargetCapabilities};
+use mayoli_core::{Event, LinkFailure, TargetCapabilities, VoiceLink};
 use mayoli_host::Error;
+use mayoli_host::line::{POLL, accept, hang_up, lock, timed_out};
 use mayoli_host::link::{
-    FRAME, PRESENCE_LIMIT, Recording, TRANSFER_LIMIT, TargetLink, announced, deadlines,
+    DECISION_LIMIT, FRAME, PRESENCE_LIMIT, Recording, TRANSFER_LIMIT, TargetLink, announced,
+    deadlines,
 };
 use mayoli_setup::HostTrouble;
-use mayoli_setup::robot::{Board, Robot, VoiceCall};
-
-const POLL: Duration = Duration::from_millis(50);
+use mayoli_setup::robot::{Board, Robot, Turn, VoiceCall};
 
 pub struct VoiceLine<B> {
     robot: Arc<Mutex<Robot<B>>>,
     taken: AtomicBool,
+    visits: AtomicU64,
 }
 
 fn broken<E>(_: E) -> Error {
     Error::Link
 }
 
-fn trouble(error: Error) -> HostTrouble {
-    match error {
-        Error::Busy => HostTrouble::Busy,
-        Error::OutOfMemory => HostTrouble::Memory,
-        Error::Game => HostTrouble::Game,
-        _ => HostTrouble::Models,
-    }
-}
-
 fn waits(mut stream: &TcpStream, frame: &mut [u8; FRAME]) -> Result<bool, Error> {
     stream.set_read_timeout(Some(POLL)).map_err(broken)?;
     match stream.peek(&mut [0]) {
         Ok(1..) => {}
-        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            return Ok(true);
-        }
+        Err(error) if timed_out(&error) => return Ok(true),
         _ => return Err(Error::Link),
     }
     stream
@@ -53,14 +44,15 @@ impl<B: Board> VoiceLine<B> {
         Self {
             robot,
             taken: AtomicBool::new(false),
+            visits: AtomicU64::new(0),
         }
     }
 
     fn robot(&self) -> MutexGuard<'_, Robot<B>> {
-        self.robot.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.robot)
     }
 
-    pub fn serve(&self, mut stream: &TcpStream) -> Result<(), Error> {
+    pub fn serve(&self, stream: &TcpStream) -> Result<(), Error> {
         deadlines(stream, TRANSFER_LIMIT).map_err(broken)?;
         let route = announced(stream)?;
         let (secret, call) = {
@@ -68,26 +60,39 @@ impl<B: Board> VoiceLine<B> {
             (robot.secret(), robot.voice_call(route))
         };
         let call = call.ok_or(Error::Link)?;
-        let mut hello = [0; 48];
-        stream.read_exact(&mut hello).map_err(broken)?;
-        let (waiting, answer) =
-            TargetLink::accept(&secret, &call.host, call.link, call.game, &hello)?;
-        stream.write_all(&answer).map_err(broken)?;
-        let mut confirmation = [0; 16];
-        stream.read_exact(&mut confirmation).map_err(broken)?;
-        let link = waiting.finish(&confirmation)?;
+        let link = accept(stream, &secret, &call.host, call.link, call.game).map_err(broken)??;
         if self.taken.swap(true, Ordering::AcqRel) {
             return Err(Error::Busy);
         }
+        let visit = self.visits.fetch_add(1, Ordering::AcqRel) + 1;
         let ended = self.listen(stream, link, &call);
-        let lost = Event::LinkLost {
-            link: call.link,
-            cause: LinkFailure::Disconnected,
-        };
-        self.robot().event(lost).unwrap_or_default();
+        hang_up(stream);
+        if ended == Err(Error::Interrupted) {
+            self.taken.store(false, Ordering::Release);
+            return self.await_return(call.link, visit);
+        }
+        self.lose(call.link, visit, ended.unwrap_or(LinkFailure::Disconnected));
         self.taken.store(false, Ordering::Release);
-        drop(stream.shutdown(Shutdown::Both));
-        ended
+        ended.map(drop)
+    }
+
+    fn lose(&self, link: VoiceLink, visit: u64, cause: LinkFailure) {
+        let mut robot = self.robot();
+        if self.visits.load(Ordering::Acquire) == visit {
+            let lost = Event::LinkLost { link, cause };
+            robot.event(lost).unwrap_or_default();
+        }
+    }
+
+    fn await_return(&self, link: VoiceLink, visit: u64) -> Result<(), Error> {
+        for _ in 0..PRESENCE_LIMIT.as_millis() / POLL.as_millis() {
+            if self.visits.load(Ordering::Acquire) != visit {
+                return Ok(());
+            }
+            thread::sleep(POLL);
+        }
+        self.lose(link, visit, LinkFailure::PresenceExpired);
+        Err(Error::Link)
     }
 
     fn listen(
@@ -95,31 +100,55 @@ impl<B: Board> VoiceLine<B> {
         stream: &TcpStream,
         mut link: TargetLink,
         call: &VoiceCall,
-    ) -> Result<(), Error> {
+    ) -> Result<LinkFailure, Error> {
         let mut heard_ms = self.robot().board().now_ms();
         let (mut playing, mut testing) = (false, false);
+        let mut asked: Option<(u64, Turn)> = None;
         let mut frame = [0; FRAME];
         loop {
-            let rehearsal = {
+            let (rehearsal, fresh) = {
                 let mut robot = self.robot();
-                let silence = robot.board().now_ms().saturating_sub(heard_ms);
+                let now_ms = robot.board().now_ms();
+                let past = |since_ms: u64, limit: Duration| {
+                    Duration::from_millis(now_ms.saturating_sub(since_ms)) >= limit
+                };
                 let played = std::mem::replace(&mut playing, robot.is_playing());
                 let tested = testing && !robot.rehearsing();
+                if past(heard_ms, PRESENCE_LIMIT) {
+                    return Ok(LinkFailure::PresenceExpired);
+                }
                 if (!playing && (played || tested))
-                    || silence >= PRESENCE_LIMIT.as_millis() as u64
                     || robot.voice_call(call.link.route).as_ref() != Some(call)
                 {
-                    return Ok(());
+                    return Ok(LinkFailure::Disconnected);
                 }
+                if let Some((at_ms, turn)) = &asked {
+                    if past(*at_ms, DECISION_LIMIT) {
+                        let (listen_id, attempt) = (turn.listen_id, turn.attempt);
+                        let timeout = Event::HostTimeout { listen_id, attempt };
+                        robot.event(timeout).unwrap_or_default();
+                    }
+                }
+                let stopped = |(_, turn): &(_, Turn)| turn.recording.interrupted();
+                if tested || asked.as_ref().is_some_and(stopped) {
+                    return Err(Error::Interrupted);
+                }
+                let fresh = asked.is_none();
+                asked = asked.or_else(|| Some((now_ms, robot.take_turn()?)));
                 let game = robot.next_slot().and_then(|slot| slot.active());
                 let game = game.filter(|_| robot.rehearsing() && !testing);
                 let capabilities = TargetCapabilities::full_robot();
-                game.map(|game| Recording::rehearsal(game, call.link, capabilities))
+                let rehearsal =
+                    game.map(|game| Recording::rehearsal(game, call.link, capabilities));
+                (rehearsal, fresh)
             };
             if let Some(rehearsal) = rehearsal {
                 let (action, recording) = rehearsal?;
                 link.send(action, "", &recording, stream)?;
                 testing = true;
+            }
+            if let Some((_, turn)) = asked.as_ref().filter(|_| fresh) {
+                link.send(turn.action, &turn.computed, &turn.recording, stream)?;
             }
             if waits(stream, &mut frame)? {
                 continue;
@@ -129,17 +158,19 @@ impl<B: Board> VoiceLine<B> {
             heard_ms = robot.board().now_ms();
             let handled = match heard {
                 Err(Error::Link) => return Err(Error::Link),
-                Err(error) => robot.host_failed(call.link, trouble(error)),
-                Ok(event) if matches!(event, Event::HostReady(_)) || !robot.rehearsing() => {
-                    robot.event(event)
-                }
-                Ok(answer) => {
+                Err(error) => robot.host_failed(call.link, error.into()),
+                Ok(ready @ Event::HostReady(_)) => robot.event(ready),
+                Ok(answer) if robot.rehearsing() => {
                     robot.rehearsed(match answer {
                         Event::HostProposal(_) => Ok(()),
                         Event::HostOutOfMemory { .. } => Err(HostTrouble::Memory),
                         _ => Err(HostTrouble::Models),
                     });
                     Ok(())
+                }
+                Ok(answer) => {
+                    asked = None;
+                    robot.event(answer)
                 }
             };
             handled.unwrap_or_default();

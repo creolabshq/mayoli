@@ -18,8 +18,8 @@ export default function Robots() {
         <Card>
           <Heading>Bienvenue</Heading>
           <Text>
-            Associez votre robot pour choisir ses jeux et les appareils autorisés. Ce téléphone ne
-            fait que configurer : il n’écoute jamais.
+            Associez votre robot pour choisir ses jeux et les appareils autorisés. Le micro de ce
+            téléphone ne sert jamais.
           </Text>
         </Card>
       )}

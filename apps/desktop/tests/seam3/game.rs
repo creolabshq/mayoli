@@ -13,9 +13,10 @@ use mayoli_core::{
 };
 use mayoli_desktop::ear::{Capture, Ear, Hearing};
 use mayoli_desktop::library::{GAME, Library, RECALLS};
-use mayoli_desktop::line::{Dial, Line, Place, Trouble};
+use mayoli_desktop::line::{Dial, Line, Trouble};
 use mayoli_desktop::target::{Change, Devices, INTEGRATED, Input, Target};
 use mayoli_host::Error;
+use mayoli_host::line::Place;
 use mayoli_host::link::{HostLink, PublicKey, Recording, StaticSecret, TargetLink};
 use mayoli_modules::{Package, Shelf, quiz};
 

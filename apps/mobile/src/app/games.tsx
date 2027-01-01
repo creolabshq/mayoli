@@ -1,21 +1,13 @@
-import { getDocumentAsync } from "expo-document-picker";
-import { Alert, Linking } from "react-native";
+import { Linking } from "react-native";
 
+import { pickFiles } from "../files";
 import { send, useMayoli } from "../native/core";
 import { Button, Row, Screen, Text } from "../ui";
-import { troubles } from "../words";
 
 const OFFICIAL_GAMES = "https://github.com/creolabshq/mayoli/tree/main/modules";
 
 const importFile = async () => {
-  try {
-    const { assets } = await getDocumentAsync({ copyToCacheDirectory: true });
-    for (const { uri } of assets ?? []) {
-      send({ type: "import", path: decodeURIComponent(uri.replace("file://", "")) });
-    }
-  } catch {
-    Alert.alert("Import impossible", troubles.file);
-  }
+  for (const path of await pickFiles(false)) send({ type: "import", path });
 };
 
 export default function Games() {

@@ -1,3 +1,9 @@
+#[cfg(feature = "embedded")]
+extern crate self as mayoli_host;
+
+#[cfg(feature = "embedded")]
+pub mod embedded;
+pub mod line;
 pub mod link;
 pub mod models;
 mod module;
@@ -12,7 +18,7 @@ use mayoli_core::{
 };
 use std::fmt::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -26,6 +32,7 @@ pub enum Error {
     Malformed,
     Link,
     Game,
+    Storage,
 }
 
 impl fmt::Display for Error {
@@ -40,6 +47,7 @@ impl fmt::Display for Error {
             Self::Malformed => "Décision illisible",
             Self::Link => "Échec de la liaison chiffrée",
             Self::Game => "L’hôte n’a pas le même jeu",
+            Self::Storage => "Enregistrement impossible",
         })
     }
 }
@@ -87,7 +95,7 @@ pub const MAX_TEXT: usize = 2048;
 
 #[derive(Default)]
 pub struct Cancel {
-    interrupted: AtomicBool,
+    interrupted: Arc<AtomicBool>,
     #[cfg(feature = "native")]
     process: Mutex<Option<native::Process>>,
 }
@@ -99,6 +107,10 @@ impl Cancel {
         if let Ok(mut process) = self.process.lock() {
             drop(process.take());
         }
+    }
+
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        self.interrupted.clone()
     }
 
     pub fn check(&self) -> Result<(), Error> {
@@ -162,6 +174,24 @@ pub trait Judge {
         choices: u8,
         cancel: &Cancel,
     ) -> Result<u8, Error>;
+}
+
+impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
+    fn french(&mut self, pcm: &[i16], cancel: &Cancel) -> Result<Transcript, Error> {
+        (**self).french(pcm, cancel)
+    }
+}
+
+impl<T: Judge + ?Sized> Judge for Box<T> {
+    fn choose(
+        &mut self,
+        instructions: &str,
+        words: &str,
+        choices: u8,
+        cancel: &Cancel,
+    ) -> Result<u8, Error> {
+        (**self).choose(instructions, words, choices, cancel)
+    }
 }
 
 impl<S: Transcriber, J: Judge> Game<'_, S, J> {

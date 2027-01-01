@@ -135,7 +135,11 @@ impl Recording {
     }
 
     pub fn handle(&self, step: &StepOutput) {
-        if step.actions.iter().any(|action| match action {
+        self.follow(&step.actions);
+    }
+
+    pub fn follow<'a>(&self, actions: impl IntoIterator<Item = &'a Action>) {
+        if actions.into_iter().any(|action| match action {
             Action::StopSending => true,
             Action::ClearExchange { listen_id } => listen_id.is_none_or(|id| id == self.listen_id),
             _ => false,
@@ -146,6 +150,10 @@ impl Recording {
                 .unwrap_or_else(PoisonError::into_inner)
                 .zeroize();
         }
+    }
+
+    pub fn interrupted(&self) -> bool {
+        self.cancel.check().is_err()
     }
 
     fn samples(&self) -> Result<MutexGuard<'_, Zeroizing<Vec<i16>>>, Error> {

@@ -1,32 +1,18 @@
 use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use mayoli_host::{Error, Model};
+use mayoli_host::Error;
 use zeroize::Zeroizing;
 
-pub struct Verified {
-    _file: File,
-    pub path: PathBuf,
-}
+pub const THREADS: i32 = 6;
 
-pub fn model(expected: &Model) -> Result<Verified, Error> {
-    let dir = std::env::args_os().nth(1).ok_or(Error::InvalidModel)?;
-    let path = PathBuf::from(dir).join(expected.name);
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
-    let mut file = options.open(&path).map_err(|_| Error::InvalidModel)?;
-    expected.verify(&mut file)?;
-    file.rewind().map_err(|_| Error::InvalidModel)?;
-    #[cfg(unix)]
-    let path = PathBuf::from(format!(
-        "/dev/fd/{}",
-        std::os::fd::AsRawFd::as_raw_fd(&file)
-    ));
-    Ok(Verified { _file: file, path })
+pub fn models() -> Result<PathBuf, Error> {
+    std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .ok_or(Error::InvalidModel)
 }
 
 #[cfg(unix)]

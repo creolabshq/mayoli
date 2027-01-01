@@ -1,3 +1,4 @@
+import { useKeepAwake } from "expo-keep-awake";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useEffect } from "react";
@@ -6,6 +7,11 @@ import { StyleSheet, View } from "react-native";
 import { open, useCore } from "../native/core";
 import { colors, fonts } from "../theme";
 import { Alert, Button, useReducedMotion } from "../ui";
+
+const KeepAwake = () => {
+  useKeepAwake();
+  return null;
+};
 
 export default function Layout() {
   const state = useCore();
@@ -22,6 +28,7 @@ export default function Layout() {
   return (
     <>
       <StatusBar style="dark" />
+      {state.awake && <KeepAwake />}
       <Stack
         screenOptions={{
           animation: reduced ? "none" : "default",

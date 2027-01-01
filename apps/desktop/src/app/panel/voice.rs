@@ -4,7 +4,8 @@ use rune::{El, FileDialogOptions, LiveRegion, el, row};
 use super::super::palette::{EDGE, INK};
 use super::super::{BLOCKED, Mayoli, Progress, button, paragraph, quiet_button};
 use super::{line, section};
-use crate::engines::Source;
+use crate::engines::{self, Source};
+use crate::robot::sentence;
 
 pub(super) fn amount(bytes: u64) -> String {
     let (unit, name) = match bytes {
@@ -28,7 +29,8 @@ impl Mayoli {
         let (progress, done) = (self.app.clone(), self.app.clone());
         let models = self.outside.models.clone();
         let total = models.missing().iter().map(|model| model.size).sum();
-        let work = models.prepare(
+        let work = engines::prepare(
+            models,
             source,
             move |ready| {
                 progress.update_if(move |s, _| match &mut s.preparation {
@@ -52,10 +54,7 @@ impl Mayoli {
                 self.load_engines();
                 self.tell("Les modèles sont vérifiés.");
             }
-            Err(Error::InvalidModel) => {
-                self.tell("Un modèle est absent, incomplet ou différent de l’original.");
-            }
-            Err(_) => self.tell("Le téléchargement a échoué. Vérifiez la connexion et réessayez."),
+            Err(error) => self.tell(sentence(error.into())),
         }
     }
 

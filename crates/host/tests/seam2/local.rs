@@ -1,6 +1,9 @@
 use super::*;
 use mayoli_core::{ASK_BABY_NAME, ASK_WHICH_NAME};
+#[cfg(not(feature = "native"))]
+use mayoli_host::embedded::{Luth, Whisper};
 use mayoli_host::link::Recording;
+#[cfg(feature = "native")]
 use mayoli_host::native::{Luth, Whisper};
 use std::cell::Cell;
 use std::path::Path;
@@ -10,12 +13,24 @@ fn models() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/models"))
 }
 
+#[cfg(feature = "native")]
 pub(super) fn judge() -> Luth {
     Luth::load(env!("CARGO_BIN_EXE_mayoli-luth"), models()).unwrap()
 }
 
+#[cfg(feature = "native")]
 fn speech(vad: bool) -> Whisper {
     Whisper::load(env!("CARGO_BIN_EXE_mayoli-whisper"), models(), vad).unwrap()
+}
+
+#[cfg(not(feature = "native"))]
+pub(super) fn judge() -> Luth {
+    Luth::load(models(), 4, &Cancel::default()).unwrap()
+}
+
+#[cfg(not(feature = "native"))]
+fn speech(vad: bool) -> Whisper {
+    Whisper::load(models(), vad, 4).unwrap()
 }
 
 #[test]

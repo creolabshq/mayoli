@@ -1,6 +1,7 @@
 use std::fmt;
 use std::net::IpAddr;
 
+use mayoli_host::line::{Place, route_of};
 use mayoli_host::link::{PublicKey, StaticSecret};
 use mayoli_modules::Hex;
 pub use mayoli_setup::Network;
@@ -8,7 +9,7 @@ use rune::credentials::{CredentialError, Credentials};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::line::{Dial, Place, route_of};
+use crate::line::Dial;
 use crate::target::remote;
 
 const SERVICE: &str = "mayoli";

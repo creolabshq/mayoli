@@ -11,8 +11,9 @@ use mayoli_core::{
     PhaseKind, QUESTION_CAT, QUESTION_DOG, Route, TurnStageKind, VoiceLink,
 };
 use mayoli_desktop::library::GAME;
-use mayoli_desktop::line::{Dial, Door, Line, OpenDoor, Place, Service, Trouble, route_of};
+use mayoli_desktop::line::{Dial, Door, Line, OpenDoor, Trouble};
 use mayoli_desktop::target::{Change, INTEGRATED, Input, remote};
+use mayoli_host::line::{Place, Service, route_of};
 use mayoli_host::link::{HostLink, PublicKey, StaticSecret};
 use mayoli_host::{Cancel, Error, Host, Judge, Transcriber, Transcript};
 use mayoli_modules::Package;

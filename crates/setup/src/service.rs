@@ -1,10 +1,10 @@
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
+use mayoli_host::line::{POLL, lock};
 use mayoli_modules::Hex;
 
 use crate::Trouble;
@@ -12,7 +12,6 @@ use crate::channel::{Channel, Line, Purpose};
 use crate::robot::{Board, Entry, Robot};
 use crate::wire::{Answer, Envelope, Welcome};
 
-const POLL: Duration = Duration::from_millis(50);
 const VISITORS: usize = 8;
 
 struct Visitor {
@@ -38,10 +37,6 @@ impl Drop for Service {
             drop(porter.join());
         }
     }
-}
-
-pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Service {

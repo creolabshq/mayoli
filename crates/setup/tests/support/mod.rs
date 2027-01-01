@@ -1,16 +1,18 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mayoli_core::{
-    Action, ActionFailure, DrawStrategy, Event, HostTurnRequest, TargetCapabilities,
+    Action, ActionFailure, DrawStrategy, Event, HostTurnRequest, SpokenPrompt, TargetCapabilities,
 };
+use mayoli_host::line::hang_up;
+use mayoli_k151::robot::VoiceLine;
 use mayoli_modules::{Error, Package};
-use mayoli_setup::robot::{Board, File, Profile, Robot, Stored};
+use mayoli_setup::robot::{Board, File, Heard, Profile, Robot, Stored};
 use mayoli_setup::{Service, Trouble};
 
 pub const WIFI_PASSWORD: &str = "wifi-de-la-maison";
@@ -40,6 +42,9 @@ pub struct Bench {
     pub hushed: bool,
     pub moved: bool,
     pub turn: Option<HostTurnRequest>,
+    pub heard: Option<Heard>,
+    pub voiced: bool,
+    pub said: Vec<SpokenPrompt>,
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -124,9 +129,11 @@ pub fn settle(robot: &mut Robot<Bench>) -> Result<(), Trouble> {
                     reason: ActionFailure::SpeechPlayback,
                 })?;
             }
-            Action::Speak { action_id, .. }
-            | Action::SetIndicator { action_id, .. }
-            | Action::OpenMic { action_id, .. } => {
+            Action::Speak { action_id, prompt } => {
+                robot.board().said.push(prompt);
+                robot.event(Event::ActionCompleted { action_id })?;
+            }
+            Action::SetIndicator { action_id, .. } | Action::OpenMic { action_id, .. } => {
                 robot.event(Event::ActionCompleted { action_id })?;
             }
             Action::HeadMotion { action_id, .. } => {
@@ -134,6 +141,12 @@ pub fn settle(robot: &mut Robot<Bench>) -> Result<(), Trouble> {
                 robot.event(Event::ActionCompleted { action_id })?;
             }
             Action::Express(_) => robot.board().moved = true,
+            Action::RequestHostTurn(_) | Action::RequestPauseCommand { .. }
+                if robot.board().voiced =>
+            {
+                let heard = robot.board().heard.take();
+                robot.ask(action, heard)?;
+            }
             Action::RequestHostTurn(turn) => robot.board().turn = Some(turn),
             Action::CloseMic {
                 listen_id: Some(id),
@@ -142,6 +155,18 @@ pub fn settle(robot: &mut Robot<Bench>) -> Result<(), Trouble> {
         }
     }
     Ok(())
+}
+
+pub fn say(robot: &mut Robot<Bench>, samples: Vec<i16>) -> Result<(), Trouble> {
+    let slot = robot.playing_slot().ok_or(Trouble::Launch)?;
+    let listen_id = slot.snapshot().active_listen_id.ok_or(Trouble::Launch)?;
+    robot.board().voiced = true;
+    robot.board().heard = Some(Heard {
+        samples: samples.into(),
+        clipped: false,
+    });
+    robot.event(Event::SpeechCaptured { listen_id })?;
+    settle(robot)
 }
 
 pub struct Toy {
@@ -197,6 +222,9 @@ impl Toy {
             hushed: false,
             moved: false,
             turn: None,
+            heard: None,
+            voiced: false,
+            said: Vec::new(),
         };
         let robot = Arc::new(Mutex::new(Robot::open(bench, profile, stored)?));
         let awake = Arc::new(AtomicBool::new(true));
@@ -223,5 +251,64 @@ impl Toy {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
         Ok((Service::start(listener, self.robot.clone())?, address))
+    }
+}
+
+pub struct Radio {
+    pub streams: Mutex<Option<Vec<Weak<TcpStream>>>>,
+    pub visits: AtomicUsize,
+    closed: AtomicBool,
+}
+
+pub struct VoiceDoor {
+    pub address: SocketAddr,
+    pub radio: Arc<Radio>,
+    porter: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl Drop for VoiceDoor {
+    fn drop(&mut self) {
+        self.radio.closed.store(true, Ordering::Release);
+        self.cut();
+        drop(TcpStream::connect(self.address));
+        self.porter.take().map(JoinHandle::join);
+    }
+}
+
+impl VoiceDoor {
+    pub fn open(robot: Arc<Mutex<Robot<Bench>>>, listener: TcpListener) -> io::Result<Self> {
+        let address = listener.local_addr()?;
+        let radio = Arc::new(Radio {
+            streams: Mutex::new(Some(Vec::new())),
+            visits: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        });
+        let (line, waves) = (Arc::new(VoiceLine::new(robot)), radio.clone());
+        let porter = Some(thread::spawn(move || {
+            for stream in listener.incoming() {
+                if waves.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let stream = Arc::new(stream?);
+                if let Some(streams) = &mut *lock(&waves.streams) {
+                    streams.push(Arc::downgrade(&stream));
+                    waves.visits.fetch_add(1, Ordering::AcqRel);
+                    let line = line.clone();
+                    thread::spawn(move || line.serve(&stream));
+                }
+            }
+            Ok(())
+        }));
+        Ok(Self {
+            address,
+            radio,
+            porter,
+        })
+    }
+
+    pub fn cut(&self) {
+        let streams = lock(&self.radio.streams).take();
+        let streams = streams.iter().flatten().filter_map(Weak::upgrade);
+        streams.for_each(|stream| hang_up(&stream));
     }
 }

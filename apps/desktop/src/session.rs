@@ -4,6 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mayoli_core::{Action, ActionId, CoreSnapshot, ListenId, ListeningIndicator, StepOutput};
+use mayoli_host::line::Games;
 use mayoli_host::link::Recording;
 use mayoli_modules::{Error, Shelf};
 use mayoli_setup::Installed;

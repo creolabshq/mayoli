@@ -8,7 +8,7 @@ use mayoli_core::{
     Event, GameVisibility, LinkFailure, ListenId, ListeningIndicator, PhaseKind, Reauthenticated,
     RequestAttempt, Route, SpokenPrompt, StepNotice, StepOutput, VoiceLink,
 };
-use mayoli_host::link::Recording;
+use mayoli_host::link::{DECISION_LIMIT, Recording};
 use mayoli_modules::quiz::Settings;
 use mayoli_modules::{Error, Gesture, Package, Shelf, Slot};
 
@@ -21,7 +21,6 @@ pub const INTEGRATED: VoiceLink = VoiceLink {
     host: THIS_COMPUTER,
     route: Route::Lan,
 };
-const DECISION_LIMIT_MS: u64 = 60_000;
 const LAUNCH_STEP_LIMIT_MS: u64 = 20_000;
 
 pub fn remote(route: Route) -> VoiceLink {
@@ -369,7 +368,7 @@ impl<D: Devices> Target<D> {
             listen_id,
             attempt,
         }) = self.asked.as_ref()
-            && now_ms.saturating_sub(at_ms) >= DECISION_LIMIT_MS
+            && Duration::from_millis(now_ms.saturating_sub(at_ms)) >= DECISION_LIMIT
         {
             self.advance(Event::HostTimeout { listen_id, attempt });
         }

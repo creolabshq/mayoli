@@ -13,4 +13,12 @@ for voice in Jacques Thomas; do
     synthesize "$voice" non "Non"
     synthesize "$voice" chaton "Un chaton"
     synthesize "$voice" negation "Pas un chaton"
+    for baby in chaton chiot veau poulain agneau; do
+        synthesize "$voice" "phrase-$baby" "Je crois que c’est un $baby."
+    done
+    synthesize "$voice" ignore "Je ne sais pas."
+    synthesize "$voice" passe "Passe à la suivante."
+    synthesize "$voice" attends "Attends, je réfléchis."
+    synthesize "$voice" reprends "Reprends."
+    synthesize "$voice" arrete "Arrête."
 done

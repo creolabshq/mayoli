@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use mayoli_core::{DrawStrategy, QuizConfig, TargetCapabilities};
+use mayoli_host::line::Games;
+use mayoli_host::models::Models;
 use mayoli_modules::quiz::Settings;
 use mayoli_modules::{
     Error, Game, Hex, Limits, MAX_FILE_BYTES, MAX_NOTICES_BYTES, Package, Registry, Shelf, Target,
@@ -86,6 +88,16 @@ fn is_damaged(error: &io::Error) -> bool {
     matches!(error.kind(), InvalidData | UnexpectedEof)
 }
 
+impl Games for Library {
+    fn find(&self, game: &[u8; 32]) -> Option<Arc<Package<'static>>> {
+        let games = self.games.read().unwrap_or_else(PoisonError::into_inner);
+        games
+            .iter()
+            .find(|package| package.fingerprint() == *game)
+            .cloned()
+    }
+}
+
 impl Library {
     pub fn open(folder: PathBuf, recalls: Recalls) -> Result<Self, Error> {
         fs::create_dir_all(&folder).map_err(|_| Error::Space)?;
@@ -142,6 +154,7 @@ impl Library {
             mayoli_key: self.key,
             game: GAME,
             notices: Some(self.notices.clone()),
+            models: Models::default(),
         }
     }
 
@@ -167,14 +180,6 @@ impl Library {
 
     pub fn keep_robots(&self, robots: &[u8]) -> io::Result<()> {
         replace(&self.folder.join(ROBOTS), robots)
-    }
-
-    pub fn find(&self, game: &[u8; 32]) -> Option<Arc<Package<'static>>> {
-        let games = self.games.read().unwrap_or_else(PoisonError::into_inner);
-        games
-            .iter()
-            .find(|package| package.fingerprint() == *game)
-            .cloned()
     }
 
     pub fn add(&self, package: Arc<Package<'static>>) -> io::Result<()> {

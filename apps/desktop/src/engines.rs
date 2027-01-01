@@ -1,14 +1,15 @@
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mayoli_host::{Error, Host, Model};
-
-use crate::line::lock;
+use mayoli_host::line::lock;
+use mayoli_host::models::{Models, size};
+use mayoli_host::{Error, Host};
 
 #[cfg(feature = "native")]
 pub type Engines = Host<mayoli_host::native::Whisper, mayoli_host::native::Luth>;
@@ -25,127 +26,67 @@ pub enum Source {
     Folder(PathBuf),
 }
 
-#[derive(Clone)]
-pub struct Models {
-    pub folder: PathBuf,
-    pub needed: &'static [Model],
-}
-
-#[derive(Default)]
 struct Work {
-    stopped: bool,
-    download: Option<Child>,
+    wanted: AtomicBool,
+    download: Mutex<Option<Child>>,
 }
 
-#[derive(Default)]
-pub struct Preparation(Arc<Mutex<Work>>);
+pub struct Preparation(Arc<Work>);
 
 impl Drop for Preparation {
     fn drop(&mut self) {
-        let mut work = lock(&self.0);
-        work.stopped = true;
-        if let Some(mut download) = work.download.take() {
+        self.0.wanted.store(false, Ordering::Release);
+        if let Some(mut download) = lock(&self.0.download).take() {
             drop(download.kill());
             drop(download.wait());
         }
     }
 }
 
-fn size(path: &Path) -> u64 {
-    fs::metadata(path).map_or(0, |file| file.len())
-}
-
-impl Models {
-    pub fn missing(&self) -> Vec<&'static Model> {
-        self.needed
-            .iter()
-            .filter(|model| size(&self.folder.join(model.name)) != model.size)
-            .collect()
-    }
-
-    pub fn discard_damaged(&self) {
-        for model in self.needed {
-            let path = self.folder.join(model.name);
-            let damaged = size(&path) == model.size
-                && File::open(&path).is_ok_and(|file| model.verify(file).is_err());
-            if damaged {
-                drop(fs::remove_file(path));
-            }
-        }
-    }
-
-    pub fn prepare(
-        self,
-        source: Source,
-        progress: impl Fn(u64) + Send + 'static,
-        done: impl FnOnce(Result<(), Error>) + Send + 'static,
-    ) -> Preparation {
-        let preparation = Preparation::default();
-        let work = preparation.0.clone();
-        thread::spawn(move || {
-            let _alone = lock(&STAGING);
-            let result = self.missing().into_iter().try_fold(0, |ready, model| {
-                self.fetch(model, &source, &work, &|size| progress(ready + size))?;
-                Ok(ready + model.size)
-            });
-            if !lock(&work).stopped {
-                done(result.map(drop));
-            }
+pub fn prepare(
+    models: Models,
+    source: Source,
+    progress: impl Fn(u64) + Send + 'static,
+    done: impl FnOnce(Result<(), Error>) + Send + 'static,
+) -> Preparation {
+    let work = Arc::new(Work {
+        wanted: AtomicBool::new(true),
+        download: Mutex::default(),
+    });
+    let preparation = Preparation(work.clone());
+    thread::spawn(move || {
+        let _alone = lock(&STAGING);
+        let result = models.missing().into_iter().try_fold(0, |ready, model| {
+            models.store(model, &work.wanted, |part| match &source {
+                Source::Folder(folder) => copy(&folder.join(model.name), part, &work.wanted),
+                Source::Internet if size(part) >= model.size => Ok(()),
+                Source::Internet => download(model.url, part, &work, || {
+                    progress(ready + models.received(model));
+                }),
+            })?;
+            progress(ready + model.size);
+            Ok(ready + model.size)
         });
-        preparation
-    }
-
-    fn fetch(
-        &self,
-        model: &Model,
-        source: &Source,
-        work: &Mutex<Work>,
-        progress: &impl Fn(u64),
-    ) -> Result<(), Error> {
-        let failed = |_| Error::InvalidModel;
-        if lock(work).stopped {
-            return Err(Error::Interrupted);
+        if work.wanted.load(Ordering::Acquire) {
+            done(result.map(drop));
         }
-        fs::create_dir_all(&self.folder).map_err(failed)?;
-        let part = self.folder.join(format!("{}.part", model.name));
-        match source {
-            Source::Folder(folder) => {
-                let source = File::open(folder.join(model.name)).map_err(failed)?;
-                let mut copy = File::create(&part).map_err(failed)?;
-                while io::copy(&mut (&source).take(CHUNK), &mut copy).map_err(failed)? > 0 {
-                    if lock(work).stopped {
-                        return Err(Error::Interrupted);
-                    }
-                }
-            }
-            Source::Internet if size(&part) == model.size => {}
-            Source::Internet => download(model.url, &part, work, progress)?,
-        }
-        if lock(work).stopped {
-            return Err(Error::Interrupted);
-        }
-        let verified = File::options()
-            .read(true)
-            .write(true)
-            .open(&part)
-            .map_err(failed)
-            .and_then(|file| model.verify(&file).and(file.sync_all().map_err(failed)));
-        if verified.is_err() {
-            fs::remove_file(&part).map_err(failed)?;
-        }
-        verified?;
-        fs::rename(&part, self.folder.join(model.name)).map_err(failed)?;
-        progress(model.size);
-        Ok(())
-    }
+    });
+    preparation
 }
 
-fn download(
-    url: &str,
-    part: &Path,
-    work: &Mutex<Work>,
-    progress: &impl Fn(u64),
-) -> Result<(), Error> {
+fn copy(source: &Path, part: &Path, wanted: &AtomicBool) -> Result<(), Error> {
+    let source = File::open(source).map_err(|_| Error::InvalidModel)?;
+    let failed = |_| Error::Storage;
+    let mut copy = File::create(part).map_err(failed)?;
+    while io::copy(&mut (&source).take(CHUNK), &mut copy).map_err(failed)? > 0 {
+        if !wanted.load(Ordering::Acquire) {
+            return Err(Error::Interrupted);
+        }
+    }
+    Ok(())
+}
+
+fn download(url: &str, part: &Path, work: &Work, progress: impl Fn()) -> Result<(), Error> {
     let mut command = Command::new("curl");
     command
         .args(["--fail", "--location", "--silent"])
@@ -159,19 +100,19 @@ fn download(
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     {
-        let mut work = lock(work);
-        if work.stopped {
+        let mut download = lock(&work.download);
+        if !work.wanted.load(Ordering::Acquire) {
             return Err(Error::Interrupted);
         }
-        work.download = Some(command.spawn().map_err(|_| Error::Engine)?);
+        *download = Some(command.spawn().map_err(|_| Error::Engine)?);
     }
     loop {
         thread::sleep(POLL);
-        progress(size(part));
-        let mut work = lock(work);
-        let download = work.download.as_mut().ok_or(Error::Interrupted)?;
+        progress();
+        let mut running = lock(&work.download);
+        let download = running.as_mut().ok_or(Error::Interrupted)?;
         if let Some(status) = download.try_wait().map_err(|_| Error::Engine)? {
-            work.download = None;
+            *running = None;
             return status.success().then_some(()).ok_or(Error::Link);
         }
     }

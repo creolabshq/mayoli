@@ -2,12 +2,12 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use mayoli_core::Route;
+use mayoli_host::Error;
+use mayoli_host::line::{Attendance, Contact};
 use mayoli_setup::adult::{Adult, Command, Pairing, Plan, Reach, RobotView, State, join_as_host};
 use mayoli_setup::{Network, Status, Trouble, hostname};
 
 use super::Mayoli;
-use crate::line::{Attendance, Contact};
 use crate::robot::{Desk, sentence};
 use crate::settings::{Address, Identity, Loan};
 
@@ -134,33 +134,7 @@ impl Mayoli {
                 routes: vec![loan.network.into()],
             });
         }
-        let robot = self.companion.robot()?;
-        let status = robot.status.as_ref()?;
-        let host = robot.me.filter(|me| status.host == Some(*me))?;
-        let open = |network: &Network| {
-            let withdrawal = Plan::Revoke {
-                host,
-                network: *network,
-            };
-            status.routes.allows(*network) && !plans(robot, |plan| *plan == withdrawal)
-        };
-        let routes: Vec<Route> = [Network::Lan, Network::Tailscale]
-            .into_iter()
-            .filter(open)
-            .map(Route::from)
-            .collect();
-        let mut places: Vec<_> = status
-            .address
-            .iter()
-            .map(|address| place(address))
-            .collect();
-        places.extend([place(&robot.address), place(&hostname(&robot.key))]);
-        places.dedup();
-        (robot.reach != Reach::Removed && !routes.is_empty()).then_some(Contact {
-            robot: robot.key,
-            places,
-            routes,
-        })
+        self.companion.robot()?.voice_contact(place)
     }
 
     fn attend(&mut self) {
@@ -173,7 +147,8 @@ impl Mayoli {
         self.companion.attendance = None;
         self.companion.attendance = contact.clone().map(|contact| {
             let app = self.app.clone();
-            let heard = move |attended| {
+            let heard = move |health| {
+                let attended = health != Err(Error::Link);
                 app.update_if(move |s, _| {
                     s.companion.visit == visit
                         && s.companion.attended.replace(attended) != Some(attended)

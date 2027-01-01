@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use mayoli_core::{ActionId, DrawStrategy, GameVisibility, ListeningIndicator, Route};
 use mayoli_desktop::app::{Answer, Mayoli, Outside, app, palette};
-use mayoli_desktop::engines::Models;
-use mayoli_desktop::line::{Dial, Place, Service, attend};
+use mayoli_desktop::line::Dial;
 use mayoli_desktop::settings::{Address, Identity, Loan, Network, Peer, Settings};
 use mayoli_desktop::target::{Change, INTEGRATED, Input, remote};
+use mayoli_host::line::{Place, Service, attend};
+use mayoli_host::models::Models;
 use mayoli_host::{Cancel, Error, Host, Judge, Model};
 use mayoli_modules::Hex;
 use mayoli_setup::{Candidate, Device, Installed, Limits, Routes, Status};

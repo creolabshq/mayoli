@@ -15,7 +15,7 @@ fn quiz() -> Result<Package<'static>> {
     )?)?)
 }
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "embedded"))]
 #[test]
 fn the_local_judge_plays_the_signed_quiz() -> Result {
     let quiz = quiz()?;
@@ -23,7 +23,7 @@ fn the_local_judge_plays_the_signed_quiz() -> Result {
     Ok(())
 }
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "embedded"))]
 #[test]
 fn the_local_judge_plays_both_signed_variants() -> Result {
     let host = Host::new(NoSpeech, super::local::judge());

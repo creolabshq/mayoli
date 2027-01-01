@@ -50,11 +50,13 @@ export const useRobot = (key: string) => useMayoli().robots.find((robot) => robo
 export const send = (command: Command) => core.send(JSON.stringify(command));
 
 export type { Change } from "./generated/Change";
+export type { HostTrouble } from "./generated/HostTrouble";
 export type { Network } from "./generated/Network";
 export type { Offer } from "./generated/Offer";
 export type { RobotView } from "./generated/RobotView";
 export type { Sheet } from "./generated/Sheet";
 export type { Status } from "./generated/Status";
 export type { Trouble } from "./generated/Trouble";
+export type { Voice } from "./generated/Voice";
 export type { Settings } from "./settings";
 export type { Command, State };

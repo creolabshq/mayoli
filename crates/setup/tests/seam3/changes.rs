@@ -59,7 +59,7 @@ fn remove(home: &Home, game: &str) -> Command {
     }
 }
 
-fn import(phone: &Phone, file: &[u8]) -> Result<Hex> {
+pub fn import(phone: &Phone, file: &[u8]) -> Result<Hex> {
     let path = phone.write("fichier-reçu.mayoli", file)?;
     let state = phone.ask(Command::Import { path })?;
     assert_eq!(state.trouble, None);

@@ -35,13 +35,14 @@ authentifié relèvent de [#57](https://github.com/creolabshq/mayoli/issues/57).
 [`mayoli-setup`](../../crates/setup/README.md) tient les droits, le code affiché, l’hôte et les jeux du robot. Son `Service` répond aux
 appareils de l’adulte sur le port 47152. L’option `link` ajoute `src/robot.rs`, la [liaison vocale](../../crates/host/README.md#voice-line-of-the-robot)
 du même robot sur le port 47151. Créez un seul `VoiceLine` et appelez `serve` pour chaque connexion. Il accepte un hôte à la fois,
-raccroche à la fin de la partie ou après six secondes de silence, et transmet l’essai de la voix.
-La [mini-app](../desktop/README.md) utilise les deux dans ses tests avec le vrai chiffrement. Le firmware ne les active pas encore.
+raccroche à la fin de la partie ou après six secondes de silence, et transmet les tours de `Robot::ask` et l’essai de la voix.
+Une interruption raccroche aussi, pour que l’hôte arrête son calcul. Il rappelle aussitôt. Un tour sans réponse s’arrête après 60 secondes.
+La [mini-app](../desktop/README.md), l’app mobile et le robot simulé de `pnpm robot` utilisent les deux avec le vrai chiffrement. Le firmware ne les active pas encore.
 
 [#57](https://github.com/creolabshq/mayoli/issues/57) doit encore ajouter :
 
 - un `Board` pour l’écran, le Wi-Fi, le son et l’enregistrement en mémoire flash ;
-- la capture du micro vers l’hôte ;
+- la capture du micro, à donner à `Robot::ask` ;
 - la vérification du trajet. Le robot croit aujourd’hui le trajet qu’annonce l’hôte authentifié, car une passerelle Tailscale masque l’adresse d’origine ;
 - le point d’accès Wi-Fi temporaire, son mot de passe et l’affichage du code.
 

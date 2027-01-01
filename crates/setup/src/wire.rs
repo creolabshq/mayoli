@@ -38,6 +38,9 @@ pub enum Trouble {
     Launch,
     Planned,
     Host,
+    Models,
+    Download,
+    Processor,
 }
 
 impl fmt::Display for Trouble {
@@ -47,6 +50,16 @@ impl fmt::Display for Trouble {
 }
 
 impl std::error::Error for Trouble {}
+
+impl From<mayoli_host::Error> for Trouble {
+    fn from(error: mayoli_host::Error) -> Self {
+        match error {
+            mayoli_host::Error::Storage => Self::Storage,
+            mayoli_host::Error::InvalidModel => Self::Models,
+            _ => Self::Download,
+        }
+    }
+}
 
 impl From<Error> for Trouble {
     fn from(error: Error) -> Self {
@@ -81,6 +94,8 @@ pub enum Network {
     Tailscale,
 }
 
+pub(crate) const NETWORKS: [Network; 2] = [Network::Lan, Network::Tailscale];
+
 impl From<Network> for Route {
     fn from(network: Network) -> Self {
         match network {
@@ -108,6 +123,17 @@ pub enum HostTrouble {
     Models,
     Game,
     Silent,
+}
+
+impl From<mayoli_host::Error> for HostTrouble {
+    fn from(error: mayoli_host::Error) -> Self {
+        match error {
+            mayoli_host::Error::Busy => Self::Busy,
+            mayoli_host::Error::OutOfMemory => Self::Memory,
+            mayoli_host::Error::Game => Self::Game,
+            _ => Self::Models,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

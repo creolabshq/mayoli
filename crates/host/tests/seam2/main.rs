@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use mayoli_host::{Error, Host, Model};
+use mayoli_host::models::Model;
+use mayoli_host::{Error, Host};
 
 #[test]
 fn only_one_game_can_hold_the_engines() {
@@ -249,7 +250,7 @@ fn an_interruption_during_inference_discards_even_a_valid_choice() {
     assert!(text.as_bytes().iter().all(|&b| b == 0));
 }
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", feature = "embedded"))]
 mod local;
 
 mod link;

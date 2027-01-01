@@ -81,6 +81,9 @@ pub(crate) fn sentence(trouble: Trouble) -> &'static str {
         Trouble::Launch => "Le jeu n’a pas pu démarrer. Les jeux installés n’ont pas changé.",
         Trouble::Planned => "Annulez d’abord l’installation prévue.",
         Trouble::Host => "Aucun hôte relié. L’essai demande un hôte qui répond.",
+        Trouble::Models => "Un modèle est absent, incomplet ou différent de l’original.",
+        Trouble::Download => "Le téléchargement a échoué. Vérifiez la connexion et réessayez.",
+        Trouble::Processor => "Cet ordinateur ne peut pas comprendre la voix.",
     }
 }
 

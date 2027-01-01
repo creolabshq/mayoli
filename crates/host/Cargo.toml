@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [features]
+embedded = ["dep:llama-cpp-2", "dep:whisper-rs"]
 native = ["dep:llama-cpp-2", "dep:whisper-rs"]
 
 [dependencies]

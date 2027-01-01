@@ -1,6 +1,7 @@
 package ch.creolabs.mayoli
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -16,7 +17,10 @@ import androidx.biometric.BiometricPrompt
 import androidx.fragment.app.FragmentActivity
 import ch.creolabs.mayoli.core.Failure
 import ch.creolabs.mayoli.core.Phone
+import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -33,6 +37,7 @@ private const val CIPHER = "AES/GCM/NoPadding"
 private const val NONCE_BYTES = 12
 private const val TAG_BITS = 128
 private const val WIFI_TIMEOUT_MS = 60_000
+private const val DOWNLOAD_TIMEOUT_MS = 30_000
 
 class Handset(
   context: Context,
@@ -42,7 +47,9 @@ class Handset(
   private val vault = context.noBackupFilesDir.toPath().resolve("settings")
   private val connectivity =
     context.applicationContext.getSystemService(ConnectivityManager::class.java)
+  private val activities = context.getSystemService(ActivityManager::class.java)
   private var robotWifi: ConnectivityManager.NetworkCallback? = null
+  @Volatile private var download: HttpURLConnection? = null
 
   override fun load(): ByteArray? = guarded {
     val sealed = try {
@@ -154,5 +161,28 @@ class Handset(
 
   override fun changed(state: String) {
     runCatching { publish(state) }
+  }
+
+  override fun download(url: String, file: String): Boolean = runCatching {
+    val part = File(file)
+    val connection = URL(url).openConnection() as HttpURLConnection
+    connection.connectTimeout = DOWNLOAD_TIMEOUT_MS
+    connection.readTimeout = DOWNLOAD_TIMEOUT_MS
+    if (part.length() > 0) connection.setRequestProperty("Range", "bytes=${part.length()}-")
+    download = connection
+    val resumes = connection.responseCode == HttpURLConnection.HTTP_PARTIAL
+    check(resumes || connection.responseCode == HttpURLConnection.HTTP_OK)
+    connection.inputStream.use { input ->
+      FileOutputStream(part, resumes).use { input.copyTo(it) }
+    }
+  }.also { download = null }.isSuccess
+
+  override fun stopDownload() {
+    download?.disconnect()
+  }
+
+  override fun freeMemory(): ULong {
+    val memory = ActivityManager.MemoryInfo().also(activities::getMemoryInfo)
+    return (memory.availMem - memory.threshold).coerceAtLeast(0).toULong()
   }
 }
