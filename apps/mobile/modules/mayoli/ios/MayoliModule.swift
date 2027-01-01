@@ -43,7 +43,7 @@ public final class MayoliModule: Module {
       self.pressure = NotificationCenter.default.addObserver(
         forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
       ) { [weak self] _ in
-        try? self?.mayoli?.runOutOfMemory()
+        self?.visibility.async { try? self?.mayoli?.runOutOfMemory() }
       }
     }
 
@@ -61,7 +61,7 @@ public final class MayoliModule: Module {
 
     OnDestroy {
       self.pressure.map(NotificationCenter.default.removeObserver)
-      self.mayoli = nil
+      self.visibility.async { self.mayoli = nil }
     }
   }
 

@@ -5,8 +5,7 @@ final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private let received: UInt64
   private let finished = DispatchSemaphore(value: 0)
   private var succeeded = false
-  private lazy var session = URLSession(
-    configuration: .ephemeral, delegate: self, delegateQueue: nil)
+  private var session: URLSession!
 
   init(file path: String) throws {
     if !FileManager.default.fileExists(atPath: path) {
@@ -14,6 +13,8 @@ final class Download: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     }
     file = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
     received = try file.seekToEnd()
+    super.init()
+    session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
   }
 
   func run(_ url: URL) -> Bool {

@@ -335,12 +335,11 @@ pub(super) fn addresses(
 impl RobotView {
     pub(super) fn is_host(&self) -> bool {
         let host = self.status.as_ref().and_then(|status| status.host);
-        host.is_some() && host == self.me
+        self.reach != Reach::Removed && host.is_some() && host == self.me
     }
 
     pub fn voice_contact(&self, place: impl Fn(&str) -> Place) -> Option<Contact> {
-        let status = self.status.as_ref();
-        let status = status.filter(|_| self.is_host() && self.reach != Reach::Removed)?;
+        let status = self.status.as_ref().filter(|_| self.is_host())?;
         let host = status.host?;
         let open = |network: &Network| {
             let withdrawal = Plan::Revoke {

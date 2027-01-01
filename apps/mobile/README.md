@@ -1,6 +1,6 @@
 # Application mobile Mayoli
 
-L’application Expo configure un robot K151 depuis iOS ou Android : association, Wi-Fi, appareils autorisés, voix, jeux signés et rappels. Le téléphone peut aussi comprendre la voix pour le robot. L’application n’utilise pas le micro du téléphone, ne lance aucun jeu et ne fait rien en arrière-plan.
+L’application Expo configure un robot K151 depuis iOS ou Android : association, Wi-Fi, appareils autorisés, voix, jeux signés et rappels. Le téléphone peut aussi comprendre la voix pour le robot. L’application n’utilise pas le micro du téléphone, ne lance aucun jeu et n’héberge aucune partie en arrière-plan.
 
 ## Organisation
 
@@ -53,7 +53,7 @@ Les dossiers `ios/` et `android/` sont régénérés à partir de `app.json`. Re
 
 ### Jouer une partie sans robot
 
-Produisez d’abord les [voix synthétiques](../../crates/host/README.md#desktop-engines-and-tests) sur macOS, puis choisissez le téléphone comme hôte et installez le jeu sur le robot simulé. Dans son terminal, tapez `jouer`, puis `dire Thomas-oui`, `dire Thomas-negation` (« Pas un chaton »), `dire Thomas-attends`, `dire Thomas-reprends`, `dire Thomas-phrase-chaton`, `dire Thomas-passe` ou `dire Thomas-arrete`. Le robot affiche la réponse attendue, ce qu’il dit et chaque changement d’état. `sh crates/host/tests/seam2/fixtures.sh` liste les autres phrases.
+Depuis la racine du dépôt, sur macOS, produisez d’abord les [voix synthétiques](../../crates/host/README.md#desktop-engines-and-tests) avec `sh crates/host/tests/seam2/fixtures.sh`, puis choisissez le téléphone comme hôte et installez le jeu sur le robot simulé. Dans son terminal, tapez `jouer`, puis `dire Thomas-oui`, `dire Thomas-negation` (« Pas un chaton »), `dire Thomas-attends`, `dire Thomas-reprends`, `dire Thomas-phrase-chaton`, `dire Thomas-passe` ou `dire Thomas-arrete`. Le robot affiche la réponse attendue, ce qu’il dit et chaque changement d’état. Le script `fixtures.sh` contient les autres phrases.
 
 Le simulateur iOS calcule beaucoup plus lentement qu’un Mac. Ses durées ne disent rien d’un vrai téléphone.
 

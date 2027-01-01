@@ -8,7 +8,7 @@ use mayoli_core::{CoreSnapshot, Event, HOST_DISCONNECTED, MicState, PhaseKind, S
 use mayoli_host::models::Model;
 use mayoli_host::{Cancel, Error, Judge, Transcriber, Transcript};
 use mayoli_modules::Hex;
-use mayoli_setup::adult::{Command, Engines, Stage};
+use mayoli_setup::adult::{Command, Engines, Reach, Stage};
 use mayoli_setup::{HostTrouble, Network, Status, Trial, Trouble};
 use sha2::{Digest, Sha256};
 
@@ -342,12 +342,24 @@ fn withdrawing_one_route_cuts_the_turn_that_uses_it_at_once() -> Result {
 fn a_robot_that_no_longer_uses_this_phone_stops_its_download() -> Result {
     let (home, phone) = (Home::new()?, Phone::new()?);
     hosted_without_voice(&phone, &home)?;
+    let other = Phone::new()?;
+    other.pair(&home, &home.gesture()?)?;
+    let status = phone.status(&home, |status| status.candidate.is_some())?;
+    phone.ask(Command::Approve {
+        robot: home.key(),
+        key: status.candidate.ok_or(Trouble::Outdated)?.key,
+    })?;
+    other.online(&home)?;
     let mut internet = lock(&phone.vault.internet);
     internet.extend([FILES[1].2, &FILES[0].2[4..], &FILES[0].2[..4]]);
     phone.send(Command::PrepareVoice)?;
     phone.wait(|state| state.voice.stage == Stage::Preparing)?;
-    phone.send(Command::Forget { robot: home.key() })?;
-    phone.wait(|state| state.robots.is_empty())?;
+    let me = phone.state()?.robots[0].me;
+    other.ask(Command::RemoveDevice {
+        robot: home.key(),
+        device: me.ok_or(Trouble::Access)?,
+    })?;
+    phone.robot(&home, |robot| robot.reach == Reach::Removed)?;
     drop(internet);
     let stopped = phone.wait(|state| state.voice.stage == Stage::Missing)?;
     assert_eq!((stopped.voice.received, stopped.awake), (4, false));
