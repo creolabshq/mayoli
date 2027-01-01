@@ -6,10 +6,8 @@ use mayoli_core::Event;
 use mayoli_setup::adult::{Command, Pairing, Reach};
 use mayoli_setup::{Network, Trouble};
 
-use crate::Result;
-use crate::phone::{Home, Phone, QUIZ, home_wifi, set_wifi};
-use crate::support::lock;
-use crate::{changes, host};
+use crate::home::{Home, home_wifi};
+use crate::phone::{House, Phone, QUIZ, Result, authorize, install, lock, set_wifi};
 
 fn failure(phone: &Phone) -> Result<Trouble> {
     let state = phone.wait(|state| matches!(state.pairing, Some(Pairing::Failed(_))))?;
@@ -100,8 +98,8 @@ fn another_device_waits_for_an_approval_without_disturbing_the_game() -> Result 
     let home = Home::new()?;
     let (first, second) = (Phone::new()?, Phone::new()?);
     home.joined_by(&first)?;
-    let link = host::authorize(&first, &home, Network::Lan)?;
-    first.ask(changes::install(&home, QUIZ)?)?;
+    let link = authorize(&first, &home, Network::Lan)?;
+    first.ask(install(&home, QUIZ)?)?;
     first.installed(&home, "bebes-animaux")?;
     home.play(link)?;
     first.status(&home, |status| status.listening)?;
@@ -197,7 +195,7 @@ fn pairing_again_keeps_the_withdrawal_that_was_waiting() -> Result {
     let mut home = Home::new()?;
     let phone = Phone::new()?;
     home.joined_by(&phone)?;
-    let link = host::authorize(&phone, &home, Network::Lan)?;
+    let link = authorize(&phone, &home, Network::Lan)?;
     home.switch_off();
     phone.robot(&home, |robot| robot.reach == Reach::Offline)?;
     phone.ask(Command::Revoke {

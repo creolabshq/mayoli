@@ -1,6 +1,6 @@
 # Mayoli sur ordinateur
 
-Cette mini-app joue au quiz [Les bébés animaux](../../modules/bebes-animaux/README.md) sans robot. Elle sert aussi à régler un robot Mayoli. Elle utilise le même cœur Rust et le même fichier signé que le [banc K151](../k151/README.md).
+Cette mini-app joue au quiz [Les bébés animaux](../../modules/bebes-animaux/README.md) sans robot. Elle sert aussi à régler un robot Mayoli. Elle utilise le même cœur Rust et le même fichier signé que le [robot K151](../k151/README.md).
 
 ## Jouer
 

@@ -1,5 +1,6 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -34,7 +35,7 @@ impl Purpose {
     }
 }
 
-pub(crate) struct Line(TcpStream);
+pub(crate) struct Line(Arc<TcpStream>);
 
 impl Drop for Line {
     fn drop(&mut self) {
@@ -43,7 +44,7 @@ impl Drop for Line {
 }
 
 impl Line {
-    pub fn new(stream: TcpStream) -> Result<Self, Trouble> {
+    pub fn new(stream: Arc<TcpStream>) -> Result<Self, Trouble> {
         let line = Self(stream);
         line.0.set_nodelay(true).map_err(offline)?;
         line.0.set_write_timeout(Some(PATIENCE)).map_err(offline)?;
@@ -66,19 +67,21 @@ impl Line {
 
     fn write(&mut self, frame: &[u8]) -> Result<(), Trouble> {
         let size = u16::try_from(frame.len()).map_err(offline)?.to_be_bytes();
-        self.0.write_all(&size).map_err(offline)?;
-        self.0.write_all(frame).map_err(offline)
+        let mut stream = self.0.as_ref();
+        stream.write_all(&size).map_err(offline)?;
+        stream.write_all(frame).map_err(offline)
     }
 
     fn read(&mut self) -> Result<Vec<u8>, Trouble> {
+        let mut stream = self.0.as_ref();
         let mut size = [0; 2];
-        self.0.read_exact(&mut size).map_err(offline)?;
+        stream.read_exact(&mut size).map_err(offline)?;
         let size = usize::from(u16::from_be_bytes(size));
         if size > FRAME + TAG {
             return Err(Trouble::Unreachable);
         }
         let mut frame = vec![0; size];
-        self.0.read_exact(&mut frame).map_err(offline)?;
+        stream.read_exact(&mut frame).map_err(offline)?;
         Ok(frame)
     }
 
@@ -256,8 +259,8 @@ impl Channel {
         self.line.stays_quiet(patience)
     }
 
-    pub fn handle(&self) -> Option<Line> {
-        self.line.0.try_clone().ok().map(Line)
+    pub fn handle(&self) -> Line {
+        Line(self.line.0.clone())
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), Trouble> {

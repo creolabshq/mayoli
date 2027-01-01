@@ -1,9 +1,24 @@
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+mod computer;
+mod gestures;
+mod house;
+mod journey;
+#[path = "../../../../crates/setup/tests/support/mind.rs"]
+pub mod mind;
+#[path = "../../../../crates/setup/tests/support/phone.rs"]
+pub mod phone;
+mod protection;
+mod vault;
+
 use mayoli_core::{
     ActionFailure, Command, CriticalIncident, HOST_DISCONNECTED, HOST_NOT_READY, HeadMotion,
     LinkFailure, ListeningIndicator, MicState, PhaseKind, RESUME_ACK, RESUME_GESTURE, Route,
     SpokenPrompt, TurnStageKind, VoiceLink,
 };
-use mayoli_k151::{Bench, Board, Fault};
+use mayoli_k151::gestures::Controls;
+use mayoli_k151::{Bench, Board, FRAMES, Fault};
+use zeroize::Zeroizing;
 
 #[derive(Default)]
 struct Rig {
@@ -48,6 +63,13 @@ impl Board for Rig {
         self.now
     }
 
+    fn controls(&mut self) -> Result<Controls, Fault> {
+        Ok(Controls {
+            head: false,
+            screen: self.withdraw_during_setup,
+        })
+    }
+
     fn show(&mut self, indicator: ListeningIndicator) -> Result<(), Fault> {
         assert!(indicator != ListeningIndicator::MicOff || !self.mic);
         assert!(!self.moving || self.fail_disarm);
@@ -76,9 +98,6 @@ impl Board for Rig {
 
     fn prepare_mic(&mut self) -> Result<(), Fault> {
         self.now += self.setup_ms;
-        if self.withdraw_during_setup {
-            return Err(Fault::Withdrawn);
-        }
         Ok(())
     }
 
@@ -96,9 +115,9 @@ impl Board for Rig {
         Ok(())
     }
 
-    fn sample(&mut self) -> Result<(), Fault> {
+    fn sample(&mut self) -> Result<Zeroizing<[i16; FRAMES]>, Fault> {
         assert!(self.mic);
-        Ok(())
+        Ok(Zeroizing::new([0; FRAMES]))
     }
 
     fn stop_audio(&mut self) -> Result<(), Fault> {
@@ -616,10 +635,10 @@ fn motion_requires_two_plausible_factory_zeros_and_safe_feedback() {
 }
 
 #[test]
-fn separate_heap_minima_and_flash_space_bound_two_packages() {
+fn separate_heap_minima_bound_wasm() {
     use mayoli_k151::{Heap, Sample, Trial};
     let mut trial = Trial::default();
-    assert_eq!(trial.budget(4 << 20).wasm_ms, 0);
+    assert_eq!(trial.budget().wasm_ms, 0);
     let heap = |min_free, largest| Heap { min_free, largest };
     trial.record(Sample {
         internal: heap(64_000, 32_000),
@@ -634,11 +653,7 @@ fn separate_heap_minima_and_flash_space_bound_two_packages() {
     assert_eq!(trial.low.internal, heap(60_000, 32_000));
     assert_eq!(trial.low.dma, heap(40_000, 12_000));
     assert_eq!(trial.low.psram, heap(750_000, 600_000));
-    assert_eq!(trial.budget(0).package_bytes, 0);
-    assert_eq!(trial.budget(1_000_000).package_bytes, 0);
-    assert_eq!(trial.budget(2 << 20).package_bytes, 384 * 1024);
-    let budget = trial.budget(4 << 20);
-    assert_eq!(budget.package_bytes, 1024 * 1024);
+    let budget = trial.budget();
     assert_eq!(
         (budget.wasm_bytes, budget.wasm_ms, budget.output_bytes),
         (65_536, 5, 1024)
@@ -647,7 +662,7 @@ fn separate_heap_minima_and_flash_space_bound_two_packages() {
         dma: heap(32_768, 8191),
         ..trial.low
     });
-    assert_eq!(trial.budget(4 << 20).wasm_bytes, 0);
+    assert_eq!(trial.budget().wasm_bytes, 0);
 }
 
 #[test]

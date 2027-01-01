@@ -1,25 +1,9 @@
-use mayoli_modules::{Hex, sign_notices};
+use mayoli_modules::Hex;
 use mayoli_setup::Trouble;
 use mayoli_setup::adult::{Command, Reach, RobotView};
-use serde_json::json;
 
-use crate::Result;
-use crate::changes::{echo, fingerprint, install};
-use crate::phone::{Home, Phone, QUIZ, home_wifi, mayoli};
-use crate::support::lock;
-
-fn recall(revision: u32, file: Hex) -> Result<Vec<u8>> {
-    recalls(revision, &[file])
-}
-
-fn recalls(revision: u32, files: &[Hex]) -> Result<Vec<u8>> {
-    let recalls: Vec<_> = files
-        .iter()
-        .map(|file| json!({"fingerprint": file, "reason": "Consigne dangereuse"}))
-        .collect();
-    let list = json!({"revision": revision, "recalls": recalls, "incompatibilities": []});
-    Ok(sign_notices(&mayoli(), &list.to_string())?)
-}
+use crate::home::{Home, home_wifi};
+use crate::phone::{House, Phone, QUIZ, Result, echo, fingerprint, install, lock, recall, recalls};
 
 #[test]
 fn no_other_list_lifts_the_recall_of_a_list_the_robot_could_not_store() -> Result {

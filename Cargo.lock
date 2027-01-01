@@ -1323,9 +1323,17 @@ dependencies = [
 name = "mayoli-k151"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.2.17",
  "mayoli-core",
  "mayoli-host",
+ "mayoli-modules",
  "mayoli-setup",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "wat",
+ "zeroize",
 ]
 
 [[package]]

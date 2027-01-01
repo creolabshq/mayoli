@@ -1,6 +1,6 @@
 #include "drivers.h"
 #include <stdatomic.h>
-#include <string.h>
+#include <stdlib.h>
 #include "mbedtls/platform_util.h"
 #include "bsp/m5stack_core_s3.h"
 #include "esp_codec_dev_defaults.h"
@@ -76,28 +76,31 @@ esp_err_t k151_audio_init(void) {
     return mic->mute_mic(mic, true);
 }
 
-esp_err_t k151_audio_read(uint16_t *peak) {
+esp_err_t k151_audio_read(int16_t *pcm, uint16_t *peak) {
     int16_t block[FRAMES * 2];
     size_t read = 0;
     esp_err_t status = i2s_channel_read(rx, block, sizeof block, &read, 25);
-    if (peak && status == ESP_OK && read == BLOCK) {
-        for (size_t i = 0; i < FRAMES * 2; ++i) {
-            int level = block[i] < 0 ? -block[i] : block[i];
-            if (level > *peak) *peak = level;
-        }
+    bool complete = status == ESP_OK && read == BLOCK;
+    for (size_t i = 0; complete && i < FRAMES; ++i) {
+        int16_t left = block[2 * i], right = block[2 * i + 1];
+        pcm[i] = abs(left) >= INT16_MAX ? left : abs(right) >= INT16_MAX ? right : (left + right) / 2;
+        int level = abs(pcm[i]);
+        if (level > *peak) *peak = level;
     }
     mbedtls_platform_zeroize(block, sizeof block);
-    if (status != ESP_OK || read != BLOCK) {
+    if (!complete) {
         atomic_fetch_add(&rx_lost, 1);
         return ESP_FAIL;
     }
     return ESP_OK;
 }
 
-static esp_err_t check_withdrawal(void) {
-    bool head, withdraw;
-    CHECK(k151_controls(&head, &withdraw));
-    return withdraw ? ESP_ERR_NOT_ALLOWED : ESP_OK;
+static esp_err_t discard_block(void) {
+    int16_t pcm[FRAMES];
+    uint16_t peak = 0;
+    esp_err_t status = k151_audio_read(pcm, &peak);
+    mbedtls_platform_zeroize(pcm, sizeof pcm);
+    return status;
 }
 
 esp_err_t k151_audio_start(bool capture) {
@@ -117,11 +120,9 @@ esp_err_t k151_audio_start(bool capture) {
     CHECK(i2s_channel_enable(rx));
     rx_on = true;
     for (unsigned i = 0; i < DESCRIPTORS && atomic_load(&seen) < DESCRIPTORS; ++i) {
-        CHECK(check_withdrawal());
-        CHECK(k151_audio_read(NULL));
+        CHECK(discard_block());
     }
     if (atomic_load(&seen) != DESCRIPTORS) return ESP_FAIL;
-    CHECK(check_withdrawal());
     mic_pending = true;
     CHECK(mic->enable(mic, true));
     return mic->set_mic_gain(mic, 18);
@@ -129,17 +130,13 @@ esp_err_t k151_audio_start(bool capture) {
 
 esp_err_t k151_audio_unmute(void) {
     if (!rx_on || !mic_pending) return ESP_ERR_INVALID_STATE;
-    CHECK(check_withdrawal());
     return mic->mute_mic(mic, false);
 }
 
-esp_err_t k151_audio_write(const uint8_t *pcm, size_t bytes) {
-    if (!atomic_load(&playing) || bytes > FRAMES * 2 || bytes % 2) return ESP_ERR_INVALID_ARG;
+esp_err_t k151_audio_write(const int16_t *pcm, size_t frames) {
+    if (!atomic_load(&playing) || frames > FRAMES) return ESP_ERR_INVALID_ARG;
     int16_t stereo[FRAMES * 2] = {0};
-    for (size_t i = 0; i < bytes; i += 2) {
-        memcpy(&stereo[i], pcm + i, 2);
-        stereo[i + 1] = stereo[i];
-    }
+    for (size_t i = 0; i < frames; ++i) stereo[2 * i] = stereo[2 * i + 1] = pcm[i];
     size_t written = 0;
     esp_err_t status = i2s_channel_write(tx, stereo, sizeof stereo, &written, 25);
     if (status != ESP_OK || written != BLOCK) {

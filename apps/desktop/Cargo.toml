@@ -26,7 +26,7 @@ zeroize = { workspace = true, features = ["serde", "std"] }
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
-mayoli-k151 = { workspace = true, features = ["link"] }
+mayoli-k151.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 

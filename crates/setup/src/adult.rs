@@ -73,7 +73,7 @@ pub struct Catalog {
 enum Message {
     Command(Command),
     Visible(bool),
-    Waiting(u32, Option<Line>),
+    Waiting(u32, Line),
     Joined(u32, Result<(Hex, String), Trouble>),
     Linked(Hex, Result<Channel, Trouble>),
     Prepared(Result<(), Error>),
@@ -274,7 +274,7 @@ pub(crate) fn dial(address: &str) -> Result<Line, Trouble> {
         .map_err(|_| Trouble::Unreachable)?
         .find_map(|address| TcpStream::connect_timeout(&address, DIAL).ok())
         .ok_or(Trouble::Unreachable)?;
-    Line::new(stream)
+    Line::new(stream.into())
 }
 
 fn join(
@@ -515,7 +515,7 @@ impl Worker {
                 self.follow_pairing(attempt, Pairing::Failed(trouble), None);
             }
             Message::Waiting(attempt, line) => {
-                self.follow_pairing(attempt, Pairing::Waiting, line);
+                self.follow_pairing(attempt, Pairing::Waiting, Some(line));
             }
             Message::Linked(..) | Message::Prepared(_) | Message::Voice | Message::Close => {}
         }

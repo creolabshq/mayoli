@@ -9,11 +9,12 @@ use mayoli_core::{
     RequestAttempt, Route, SpokenPrompt, StepNotice, StepOutput, VoiceLink,
 };
 use mayoli_host::link::{DECISION_LIMIT, Recording};
+use mayoli_host::sound::{Hearing, Speech};
 use mayoli_modules::quiz::Settings;
 use mayoli_modules::{Error, Gesture, Package, Shelf, Slot};
 
-use crate::ear::{Capture, Hearing};
 use crate::line::Dial;
+use crate::sound::for_host;
 
 const THIS_COMPUTER: DeviceId = DeviceId(1);
 const OTHER_COMPUTER: DeviceId = DeviceId(2);
@@ -64,7 +65,7 @@ pub trait Devices {
     fn spoken(&mut self, action_id: ActionId);
     fn open_mic(&mut self, action_id: ActionId, listen_id: ListenId) -> bool;
     fn lose_mic(&mut self);
-    fn close_mic(&mut self) -> Option<Capture>;
+    fn close_mic(&mut self) -> Option<Speech>;
     fn leave_host(&mut self);
     fn dial(&mut self, dial: Dial, game: [u8; 32]);
     fn rehearse(&mut self, dial: Option<(Dial, [u8; 32])>);
@@ -89,7 +90,7 @@ pub struct Target<D> {
     last_code: u32,
     chosen: Option<Dial>,
     dialled: Option<[u8; 32]>,
-    capture: Option<Capture>,
+    capture: Option<Speech>,
     recording: Option<Arc<Recording>>,
     asked: Option<Asked>,
     host_engaged: bool,
@@ -456,11 +457,13 @@ impl<D: Devices> Target<D> {
         listen_id: ListenId,
         attempt: RequestAttempt,
     ) {
-        if let Some((samples, clipped)) = self.capture.take().and_then(Capture::for_host) {
+        if let Some(speech) = self.capture.take().and_then(for_host) {
             self.recording = self
                 .slot()
                 .active_core()
-                .and_then(|core| Recording::new(core, listen_id, samples, clipped).ok())
+                .and_then(|core| {
+                    Recording::new(core, listen_id, speech.samples, speech.clipped).ok()
+                })
                 .map(Arc::new);
         }
         let Some(recording) = &self.recording else {

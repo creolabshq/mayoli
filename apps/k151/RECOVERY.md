@@ -87,7 +87,8 @@ cat table.csv
 Comparer **la table lue** à la [table M5Stack de référence](https://github.com/m5stack/StackChan/blob/0ba4c6ba3aa3d910c2240466132fadfcd0b8a7f5/firmware/partitions.csv).
 La suite suppose exactement cette disposition, notamment `nvs` à 0x9000 sur
 0x4000 octets, `otadata` à 0xd000, deux applications de 0x4f0000 à 0x20000
-et 0x510000 et `assets` de 4 Mio à 0xa00000, de sous-type `spiffs`.
+et 0x510000, `assets` de 4 Mio à 0xa00000, de sous-type `spiffs`, et
+`coredump` de 0x10000 à 0xe00000, sans rien après.
 Rester en mode téléchargement jusqu’à la fin de la relecture NVS.
 
 ```bash
@@ -152,9 +153,27 @@ with open("original.bin", "rb") as image:
 PY
 ```
 
-Consigner les deux nombres pour les comparer ensuite au banc. En cas d’écart
-ou de format différent, arrêter et identifier la version constructeur.
-Les octets hors du conteneur restent réservés au constructeur.
+Consigner les deux nombres. En cas de format différent, arrêter et identifier la
+version constructeur. Mayoli ne lit et n’écrit jamais cette partition.
+
+## Vérifier la zone de stockage de Mayoli
+
+Mayoli enregistre ses réglages et ses jeux de `0xE10000` à la fin de la flash, hors de toute
+partition. Le premier démarrage formate cette zone seulement si elle est vierge.
+
+```bash
+tail -c +$((0xE10000 + 1)) original.bin | LC_ALL=C tr -d '\377' | wc -c
+```
+
+Le résultat doit être `0`. Sinon, la zone contient des données inconnues. Arrêter et les identifier.
+Après une coupure pendant le premier formatage, Mayoli refuse aussi de démarrer. Le
+seul remède est alors `"${robot[@]}" erase-region 0xE10000 0x1F0000`, avec une autorisation et
+seulement si la copie initiale montre cette zone vierge. Cette commande efface aussi les appareils associés,
+le Wi-Fi, les jeux importés et les rappels connus du robot.
+
+Après usage, cette zone contient la clé du robot et le mot de passe du Wi-Fi en clair. La
+restauration intégrale l’efface. Le secours de M5Burner peut la laisser en place. Avant de
+donner un robot, faire la remise à zéro locale puis la restauration intégrale.
 
 ## Décider et contrôler le retour
 
@@ -171,8 +190,8 @@ Les octets hors du conteneur restent réservés au constructeur.
   applicative dans le slot actif vérifié. Contrôler `esptool image-info`, taille
   arrondie au secteur comprise, et les adresses. Préserver le chargeur, la
   table, l’autre slot, les données OTA, NVS et les ressources. Aucun effacement
-  global ou flash automatique d’un projet ESP-IDF. Les réglages de banc peuvent
-  ensuite modifier la NVS. Vérifier les zéros après chaque essai.
+  global ou flash automatique d’un projet ESP-IDF. Mayoli écrit ensuite
+  le réglage `mayoli/reduce` en NVS et la zone de stockage ci-dessus. Vérifier les zéros après chaque essai.
 - Pour revenir exactement à l’état initial avec autorisation, reprendre le
   même robot en mode téléchargement, recontrôler identité, protections et
   empreintes. Restaurer la copie intégrale `original.bin` du même appareil à

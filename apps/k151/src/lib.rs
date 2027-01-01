@@ -1,20 +1,27 @@
 #![forbid(unsafe_code)]
 
+pub mod body;
 mod budget;
 pub mod display;
+pub mod gestures;
 mod host;
-#[cfg(feature = "link")]
 pub mod robot;
 mod servo;
+pub mod vault;
 
 pub use budget::{Budget, Heap, Sample, Trial};
 pub use servo::Calibration;
+
+use gestures::{Controls, Gesture, Gestures};
 
 use mayoli_core::{
     Access, AccessEvent, Action, ActionFailure, ActionId, Command, Core, CoreSnapshot,
     CriticalIncident, DrawStrategy, Event, FixedList, HeadMotion, ListenId, ListenMode,
     ListeningIndicator, MAX_STEP_ACTIONS, QuizConfig, SpokenPrompt, StepNotice, TargetCapabilities,
 };
+use zeroize::Zeroizing;
+
+pub const FRAMES: usize = 160;
 
 type Actions = FixedList<Action, MAX_STEP_ACTIONS>;
 
@@ -31,45 +38,19 @@ pub enum Fault {
 
 pub trait Board {
     fn now_ms(&self) -> u64;
+    fn controls(&mut self) -> Result<Controls, Fault>;
     fn show(&mut self, indicator: ListeningIndicator) -> Result<(), Fault>;
     fn play(&mut self, prompt: SpokenPrompt) -> Result<(), Fault>;
     fn playback_finished(&mut self) -> Result<bool, Fault>;
     fn prepare_mic(&mut self) -> Result<(), Fault>;
     fn open_mic(&mut self) -> Result<(), Fault>;
-    fn sample(&mut self) -> Result<(), Fault>;
+    fn sample(&mut self) -> Result<Zeroizing<[i16; FRAMES]>, Fault>;
     fn stop_audio(&mut self) -> Result<(), Fault>;
     fn revoke(&mut self) -> Result<(), Fault>;
     fn alert_adult(&mut self, incident: CriticalIncident);
     fn start_motion(&mut self, motion: HeadMotion) -> Result<(), Fault>;
     fn motion_finished(&mut self) -> Result<bool, Fault>;
     fn disarm(&mut self) -> Result<(), Fault>;
-}
-
-#[derive(Default)]
-enum Touch {
-    #[default]
-    Up,
-    Down(u64),
-    Held,
-}
-
-impl Touch {
-    fn update(&mut self, now: u64, down: bool) -> Option<Event> {
-        match *self {
-            Self::Up if down => *self = Self::Down(now),
-            Self::Down(start) if now.saturating_sub(start) >= 1_000 => {
-                *self = if down { Self::Held } else { Self::Up };
-                return Some(Event::StopGesture);
-            }
-            Self::Down(start) if !down => {
-                *self = Self::Up;
-                return (now.saturating_sub(start) >= 40).then_some(Event::WakeGesture);
-            }
-            Self::Held if !down => *self = Self::Up,
-            _ => {}
-        }
-        None
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -87,7 +68,7 @@ pub struct Bench {
     audio: Audio,
     pending_command: Option<(ListenId, Command)>,
     motion: Option<ActionId>,
-    touch: Touch,
+    gestures: Gestures,
     outcome: Option<Result<(), Fault>>,
 }
 
@@ -107,7 +88,7 @@ impl Bench {
             audio: Audio::Idle,
             pending_command: None,
             motion: None,
-            touch: Touch::Up,
+            gestures: Gestures::default(),
             outcome: None,
         };
         bench.input(board, Event::Ready)?;
@@ -140,9 +121,13 @@ impl Bench {
         } else if head && self.motion.is_some() {
             Err(Fault::HeadContact)
         } else {
-            match self.touch.update(board.now_ms(), head) {
-                Some(Event::StopGesture) => Err(Fault::HeadContact),
-                Some(event) => self.dispatch(board, Some(event)),
+            let controls = Controls {
+                head,
+                screen: false,
+            };
+            match self.gestures.update(board.now_ms(), controls) {
+                Some(Gesture::Wake) => self.dispatch(board, Some(Event::WakeGesture)),
+                Some(_) => Err(Fault::HeadContact),
                 None => self.poll(board),
             }
         };
@@ -307,7 +292,14 @@ impl Bench {
                     let result = match failure {
                         Some(fault) => Err(fault),
                         None if !self.can_send_to(destination) => Err(Fault::Protocol),
-                        None => board.prepare_mic(),
+                        None => board.prepare_mic().and_then(|()| {
+                            let touched = board.controls()?.screen;
+                            if touched {
+                                Err(Fault::Withdrawn)
+                            } else {
+                                Ok(())
+                            }
+                        }),
                     };
                     let result = if result.is_ok() {
                         self.enqueue(board, None, &mut actions)?;

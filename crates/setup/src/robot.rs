@@ -1,12 +1,14 @@
 mod voice;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 
 use mayoli_core::{
     Access, AccessEvent, Action, CODE_LIFETIME_MS, CodeId, Configuration, Core, CriticalIncident,
     DeviceId, DrawStrategy, Event, HeadMotion, LinkFailure, ListenId, MicState, PhaseKind,
-    QuizConfig, Reauthenticated, Route, StepNotice, StepOutput, TargetCapabilities, VoiceLink,
+    QuizConfig, Reauthenticated, Route, StepNotice, StepOutput, TargetCapabilities, TurnStageKind,
+    VoiceLink,
 };
 use mayoli_modules::{Block, Error, Hex, Package, Registry, Slot, Target, quiz::Settings};
 use serde::{Deserialize, Serialize};
@@ -60,7 +62,7 @@ pub struct Profile {
 pub struct Stored {
     pub record: Option<Vec<u8>>,
     pub notices: Option<Vec<u8>>,
-    pub games: Vec<Vec<u8>>,
+    pub games: Vec<Cow<'static, [u8]>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,6 +97,7 @@ struct Window {
 struct Shelf {
     id: String,
     slot: Slot<'static>,
+    supplied: bool,
 }
 
 trait Gate {
@@ -217,7 +220,7 @@ fn playing(slot: &Slot<'_>) -> bool {
 }
 
 fn at_rest(slot: &Slot<'_>) -> bool {
-    !playing(slot) && slot.active_core().is_some()
+    !playing(slot) && slot.snapshot().stage == TurnStageKind::Idle && slot.active_core().is_some()
 }
 
 fn only_stops(action: &Action) -> bool {
@@ -270,6 +273,7 @@ pub struct Robot<B> {
     trial_ms: u64,
     tried: Setup,
     shelves: Vec<Shelf>,
+    supplied: usize,
     unfinished: Option<Slot<'static>>,
     current: Option<String>,
     actions: VecDeque<Action>,
@@ -319,6 +323,7 @@ impl<B: Board> Robot<B> {
             trial_ms: 0,
             tried: Setup::default(),
             shelves: Vec::new(),
+            supplied: 0,
             unfinished: None,
             current: None,
             actions: VecDeque::new(),
@@ -326,6 +331,11 @@ impl<B: Board> Robot<B> {
         };
         align(&mut robot.gate, &robot.record, &mut robot.codes);
         for game in stored.games {
+            let supplied = match game {
+                Cow::Borrowed(bytes) => bytes.len(),
+                Cow::Owned(_) => 0,
+            };
+            robot.supplied += supplied;
             let restored = Slot::restore(
                 game,
                 profile.capabilities,
@@ -334,7 +344,7 @@ impl<B: Board> Robot<B> {
                 robot.registry.clone(),
             );
             if let Ok(slot) = restored {
-                robot.shelve(slot)?;
+                robot.shelve(slot, supplied > 0)?;
             }
         }
         robot.keep_next();
@@ -432,7 +442,7 @@ impl<B: Board> Robot<B> {
         }
     }
 
-    fn shelve(&mut self, mut slot: Slot<'static>) -> Result<(), Trouble> {
+    fn shelve(&mut self, mut slot: Slot<'static>, supplied: bool) -> Result<(), Trouble> {
         let (id, author) = slot
             .active()
             .map(|game| (game.manifest().id.clone(), Hex(game.author_key())))
@@ -444,8 +454,8 @@ impl<B: Board> Robot<B> {
             slot.configure(QuizConfig::try_from(*settings)?);
         }
         match self.shelves.iter_mut().find(|shelf| shelf.id == id) {
-            Some(shelf) => shelf.slot = slot,
-            None => self.shelves.push(Shelf { id, slot }),
+            Some(shelf) => (shelf.slot, shelf.supplied) = (slot, supplied),
+            None => self.shelves.push(Shelf { id, slot, supplied }),
         }
         Ok(())
     }
@@ -489,6 +499,10 @@ impl<B: Board> Robot<B> {
 
     pub fn is_playing(&self) -> bool {
         self.playing_slot().is_some_and(playing)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.unfinished.is_none() && self.shelves.iter().all(|shelf| at_rest(&shelf.slot))
     }
 
     fn tick(&mut self) {
@@ -551,7 +565,7 @@ impl<B: Board> Robot<B> {
                 self.tell_gate(event);
                 return self.follow_gate();
             }
-            Event::WakeGesture if self.shelves.iter().all(|shelf| at_rest(&shelf.slot)) => {
+            Event::WakeGesture if self.is_idle() => {
                 self.current.clone_from(&self.record.next);
                 self.trial = self.trial.filter(|trial| *trial != Trial::Running);
             }
@@ -855,11 +869,9 @@ impl<B: Board> Robot<B> {
     }
 
     fn occupied(&self) -> usize {
-        self.shelves
-            .iter()
-            .filter_map(|shelf| shelf.slot.active())
-            .map(|game| game.bytes().len())
-            .sum()
+        let imported = self.shelves.iter().filter(|shelf| !shelf.supplied);
+        let games = imported.filter_map(|shelf| shelf.slot.active());
+        self.supplied + games.map(|game| game.bytes().len()).sum::<usize>()
     }
 
     fn check_install(&self, install: &Install) -> Result<(), Trouble> {
@@ -1034,10 +1046,10 @@ impl<B: Board> Robot<B> {
         if *self.record.authors.get(id).unwrap_or(&author) != author {
             return Err(Trouble::Author);
         }
+        self.stop_games()?;
         self.board
             .store(File::Staged(id), &file)
             .map_err(|_| Trouble::Storage)?;
-        self.stop_games()?;
         self.brief(&mut slot);
         let by = Reauthenticated(DeviceId(by));
         let launched = slot.install(by, file, |game, action| self.board.perform(game, action));
@@ -1048,7 +1060,7 @@ impl<B: Board> Robot<B> {
         }
         alerted?;
         self.board.promote(id).map_err(|_| Trouble::Storage)?;
-        self.shelve(slot)?;
+        self.shelve(slot, false)?;
         self.keep_next();
         self.save()
     }

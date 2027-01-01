@@ -5,10 +5,12 @@ use super::{
 };
 use ed25519_dalek::SigningKey;
 use mayoli_core::{MicState, QuestionId, RequestAttempt, TurnContext};
-use mayoli_modules::{Answer, Error, MAX_COMPUTED_BYTES, Package, pack};
+use mayoli_modules::{Answer, Error, MAX_COMPUTED_BYTES, Package, calibrate, pack};
 use serde_json::json;
+use std::cell::Cell;
 
 const TOUR: &str = include_str!("../../examples/tour.wat");
+const SLOWEST: &str = include_str!("../../src/slowest.wat");
 
 fn program(data: &str, other: &str, body: &str) -> String {
     format!(
@@ -147,6 +149,36 @@ fn fuel_and_output_stop_exactly_at_their_ceilings() -> Result {
     assert!(enough > 0);
     assert_eq!(package.compute(&context, enough)?.len(), MAX_COMPUTED_BYTES);
     assert_eq!(package.compute(&context, enough - 1), Err(Error::Compute));
+    Ok(())
+}
+
+#[test]
+fn calibration_finds_the_fuel_of_the_longest_call_from_loops_that_never_trap() -> Result {
+    assert_eq!(
+        wat::parse_str(SLOWEST)?,
+        include_bytes!("../../src/slowest.wasm")
+    );
+    let once = SLOWEST
+        .replace("(br $again)", "(return (i64.const 1))")
+        .replace(" 1)\n", " 1) (data (i32.const 0) \"a\")\n");
+    let package = Package::verify(computing(&manifest(), &once)?)?;
+    let mut slot = slot()?;
+    slot.install(ADULT, signed(1, 1, 800)?, |_, _| Ok(()))?;
+    listen(&mut slot)?;
+    let mut context = capture(&mut slot)?.context;
+    for question_index in 0..5 {
+        context.question_index = question_index;
+        assert!(
+            package.compute(&context, 10_000).is_ok(),
+            "{question_index}"
+        );
+    }
+    let (clock, readings) = (Cell::new(0), Cell::new(0));
+    let fuel = calibrate(|| {
+        let slow = readings.replace(readings.get() + 1) < 10;
+        clock.replace(clock.get() + if slow { 20_000 } else { 4_000 })
+    })?;
+    assert_eq!((fuel, readings.get()), (225_000, 20));
     Ok(())
 }
 

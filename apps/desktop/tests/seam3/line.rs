@@ -402,7 +402,8 @@ fn call(
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let (waiting, hello) = HostLink::initiate(host, &PublicKey::from(target), INTEGRATED).unwrap();
+    let (robot, here) = (PublicKey::from(target), stream.local_addr().unwrap());
+    let (waiting, hello) = HostLink::initiate(host, &robot, INTEGRATED, here).unwrap();
     stream.write_all(&hello).unwrap();
     let mut answer = [0; 80];
     stream.read_exact(&mut answer).unwrap();

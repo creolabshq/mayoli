@@ -5,12 +5,48 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, ErrorKind, FromSample, I24, SampleFormat, SizedSample, Stream, StreamConfig};
 use mayoli_core::{ActionFailure, ActionId, ListenId};
+use mayoli_host::MAX_SAMPLES;
+use mayoli_host::sound::{Ear, RATE, Speech};
+use rubato::audioadapter_buffers::owned::InterleavedOwned;
+use rubato::{Fft, FixedSync, Resampler};
+use zeroize::Zeroizing;
 
-use crate::ear::{Capture, Ear, resample};
 use crate::target::Input;
 
 const CLIP_RATE: usize = 8_000;
 const LOUDEST: f32 = 1.0 - f32::EPSILON;
+
+fn resample(samples: Vec<f32>, from: usize, to: usize) -> Option<Vec<f32>> {
+    if from == to || samples.is_empty() {
+        return Some(samples);
+    }
+    let length = samples.len();
+    let input = InterleavedOwned::new_from(samples, 1, length).ok()?;
+    let output = Fft::<f32>::new(from, to, 1024, 1, FixedSync::Both)
+        .ok()
+        .and_then(|mut resampler| resampler.process_all(&input, length, None).ok());
+    drop(Zeroizing::new(input.take_data()));
+    Some(output?.take_data())
+}
+
+fn whole(level: f32) -> i16 {
+    (level.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
+}
+
+pub fn for_host(speech: Speech) -> Option<Speech> {
+    if speech.rate == RATE {
+        return Some(speech);
+    }
+    let levels = speech.samples.iter();
+    let levels = levels.map(|&sample| f32::from(sample) / f32::from(i16::MAX));
+    let resampled = Zeroizing::new(resample(levels.collect(), speech.rate, RATE)?);
+    let samples = resampled.iter().take(MAX_SAMPLES).copied().map(whole);
+    Some(Speech {
+        samples: Zeroizing::new(samples.collect()),
+        rate: RATE,
+        clipped: speech.clipped,
+    })
+}
 
 pub struct Voice {
     samples: Vec<f32>,
@@ -182,7 +218,8 @@ impl Sound {
         f32: FromSample<T>,
     {
         let channels = usize::from(config.channels);
-        let ear = Arc::new(Mutex::new(Some(Ear::new(config.sample_rate as usize))));
+        let ear = Ear::new(config.sample_rate as usize).ok()?;
+        let ear = Arc::new(Mutex::new(Some(ear)));
         let (hearing, heard, failed) = (ear.clone(), self.inputs.clone(), self.inputs.clone());
         let stream = device
             .build_input_stream(
@@ -190,7 +227,7 @@ impl Sound {
                 move |input: &[T], _| {
                     let mono = input.chunks_exact(channels).map(|frame| {
                         let levels = frame.iter().map(|&level| f32::from_sample_(level));
-                        levels.sum::<f32>() / channels as f32
+                        whole(levels.sum::<f32>() / channels as f32)
                     });
                     let mut ear = hearing.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(result) = ear.as_mut().and_then(|ear| ear.hear(mono)) {
@@ -209,10 +246,10 @@ impl Sound {
         Some(Listening { stream, ear })
     }
 
-    pub fn close_mic(&mut self) -> Option<Capture> {
+    pub fn close_mic(&mut self) -> Option<Speech> {
         let Listening { stream, ear } = self.mic.take()?;
         drop(stream);
         let ear = ear.lock().unwrap_or_else(PoisonError::into_inner).take();
-        ear.map(Ear::into_capture)
+        ear.map(Ear::into_speech)
     }
 }

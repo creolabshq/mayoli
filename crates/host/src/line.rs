@@ -11,7 +11,7 @@ use mayoli_core::{Action, DeviceId, HostProposal, Route, VoiceLink};
 use mayoli_modules::{Hex, Package};
 
 use crate::link::{
-    Capture, FRAME, HostLink, PORT, PRESENCE_LIMIT, PublicKey, StaticSecret, TRANSFER_LIMIT,
+    Capture, FRAME, HELLO, HostLink, PORT, PRESENCE_LIMIT, PublicKey, StaticSecret, TRANSFER_LIMIT,
     TargetLink, announce, deadlines,
 };
 use crate::{Cancel, Error, Game, Host, Judge, Module, Transcriber};
@@ -198,7 +198,8 @@ pub fn greet(
 ) -> Option<HostLink> {
     stream.set_nonblocking(false).ok()?;
     deadlines(stream, TRANSFER_LIMIT).ok()?;
-    let (waiting, hello) = HostLink::initiate(secret, target, link).ok()?;
+    let here = stream.local_addr().ok()?;
+    let (waiting, hello) = HostLink::initiate(secret, target, link, here).ok()?;
     stream.write_all(&hello).ok()?;
     let mut answer = [0; 80];
     stream.read_exact(&mut answer).ok()?;
@@ -215,9 +216,10 @@ pub fn accept(
     game: [u8; 32],
 ) -> io::Result<Result<TargetLink, Error>> {
     deadlines(stream, PRESENCE_LIMIT)?;
-    let mut hello = [0; 48];
+    let there = stream.peer_addr()?;
+    let mut hello = [0; HELLO];
     stream.read_exact(&mut hello)?;
-    let (waiting, answer) = match TargetLink::accept(secret, host, link, game, &hello) {
+    let (waiting, answer) = match TargetLink::accept(secret, host, link, there, game, &hello) {
         Ok(accepted) => accepted,
         Err(error) => return Ok(Err(error)),
     };

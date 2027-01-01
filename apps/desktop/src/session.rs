@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 use mayoli_core::{Action, ActionId, CoreSnapshot, ListenId, ListeningIndicator, StepOutput};
 use mayoli_host::line::Games;
 use mayoli_host::link::Recording;
+use mayoli_host::sound::Speech;
 use mayoli_modules::{Error, Shelf};
 use mayoli_setup::Installed;
 use rune::AppHandle;
 use rune::privacy::{Permission, PermissionStatus, status};
 
 use crate::app::Mayoli;
-use crate::ear::Capture;
 use crate::library::Library;
 use crate::line::{Dial, Line, Trouble};
 use crate::sound::Sound;
@@ -77,7 +77,7 @@ impl Devices for Computer {
         self.app.update_if(|s, _| s.mic_opened(false));
     }
 
-    fn close_mic(&mut self) -> Option<Capture> {
+    fn close_mic(&mut self) -> Option<Speech> {
         self.sound.close_mic()
     }
 

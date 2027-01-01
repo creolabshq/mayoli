@@ -3,54 +3,15 @@ use mayoli_core::{
     Action, Difficulty, Effect, EffectBatch, Event, HeadMotion, HostProposal, Reaction,
     TurnStageKind, Verdict,
 };
-use mayoli_modules::quiz::{DIALOGUE_REPLIES, Settings};
-use mayoli_modules::{Hex, Package, Part, pack};
+use mayoli_modules::quiz::Settings;
+use mayoli_modules::{Hex, Package, pack};
 use mayoli_setup::adult::{Change, Command, Offer, Plan, Reach, RobotView};
 use mayoli_setup::robot::{Board, Robot};
 use mayoli_setup::{Network, Trouble};
-use serde_json::json;
 
-use crate::Result;
-use crate::host::authorize;
-use crate::phone::{Home, Phone, QUIZ, home_wifi};
-use crate::support::{Bench, lock, settle};
-
-pub fn echo(version: u32, author: u8, computes: bool) -> Result<Vec<u8>> {
-    let mut replies = vec![json!({"id": 30, "text": "Bonjour !"})];
-    for id in DIALOGUE_REPLIES {
-        replies.push(json!({"id": id.raw(), "text": "Annonce"}));
-    }
-    let manifest = json!({
-        "contract": if computes { 2 } else { 1 },
-        "id": "echo", "version": version, "title": "Écho", "author": "Camille",
-        "changes": "Nouveaux mots", "minimum_age": 5, "language": "fr", "reading_required": false,
-        "hardware": "Micro, haut-parleur, repère d’écoute et hôte local",
-        "rules": "Répète le mot.",
-        "capabilities": {"voice_input": "required", "voice_output": "required",
-            "listening_indicator": "required", "head_motion": "voice"},
-        "game": {"dialogue": {"words": ["bonjour"], "turns": [{"prompt": 30, "next": [null]}]}},
-        "replies": replies
-    });
-    let program = wat::parse_str(include_str!("../../../modules/examples/tour.wat"))?;
-    let key = SigningKey::from_bytes(&[author; 32]);
-    Ok(pack(&key, &manifest.to_string(), |part| {
-        Ok(match part {
-            Part::Compute => program.clone(),
-            Part::Reply(_) => vec![20; 40_000],
-        })
-    })?)
-}
-
-pub fn fingerprint(file: &[u8]) -> Result<Hex> {
-    Ok(Hex(Package::verify(file)?.fingerprint()))
-}
-
-pub fn install(home: &Home, file: &[u8]) -> Result<Command> {
-    Ok(Command::Install {
-        robot: home.key(),
-        fingerprint: fingerprint(file)?,
-    })
-}
+use crate::home::{Home, home_wifi};
+use crate::phone::{House, Phone, QUIZ, Result, authorize, echo, fingerprint, install, lock};
+use crate::support::{Bench, settle};
 
 fn remove(home: &Home, game: &str) -> Command {
     Command::RemoveGame {
