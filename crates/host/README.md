@@ -13,7 +13,7 @@ Use one `Host` per service. Load both engines before reporting readiness. Hold t
 
 `src/line.rs` holds the connection that the desktop app, the phone app and the robot share. `greet` and `accept` are the two ends of the handshake. `Service` holds the engines and finds each game through `Games`. `attend` calls a robot, keeps its line open and serves its turns until the `Attendance` is dropped. It calls again at once after a game. `host` serves one open stream and is the only host loop.
 
-`sound::Ear` finds the start and the end of an answer in the samples of a microphone. `sound::voiced` turns a signed 8 kHz clip into 16 kHz samples.
+`sound::Ear` finds the start and the end of an answer in the samples of a microphone. `sound::voiced` turns the unsigned 8-bit, 8 kHz clip of a signed game into 16 kHz samples.
 
 Feed every subsequent `StepOutput` to `Recording::handle`, or its actions to `Recording::follow`, before queuing work. Share the recording with the writer so the event loop can interrupt it. `StopSending` or a matching `ClearExchange` erases the samples and blocks further writes, including queued retries. Use a reliable stream with deadlines. The adapter must close the stream to unblock a pending system call. Discard the transport after a failed or interrupted write. Report transport loss separately with `LinkLost`, `target_link.voice_link()` and the observed cause.
 

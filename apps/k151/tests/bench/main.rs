@@ -16,6 +16,7 @@ use mayoli_core::{
     LinkFailure, ListeningIndicator, MicState, PhaseKind, RESUME_ACK, RESUME_GESTURE, Route,
     SpokenPrompt, TurnStageKind, VoiceLink,
 };
+use mayoli_k151::gestures::Controls;
 use mayoli_k151::{Bench, Board, FRAMES, Fault};
 use zeroize::Zeroizing;
 
@@ -62,6 +63,13 @@ impl Board for Rig {
         self.now
     }
 
+    fn controls(&mut self) -> Result<Controls, Fault> {
+        Ok(Controls {
+            head: false,
+            screen: self.withdraw_during_setup,
+        })
+    }
+
     fn show(&mut self, indicator: ListeningIndicator) -> Result<(), Fault> {
         assert!(indicator != ListeningIndicator::MicOff || !self.mic);
         assert!(!self.moving || self.fail_disarm);
@@ -90,9 +98,6 @@ impl Board for Rig {
 
     fn prepare_mic(&mut self) -> Result<(), Fault> {
         self.now += self.setup_ms;
-        if self.withdraw_during_setup {
-            return Err(Fault::Withdrawn);
-        }
         Ok(())
     }
 

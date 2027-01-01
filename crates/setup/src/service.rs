@@ -81,12 +81,14 @@ impl Service {
                 });
                 present.push(visitor.clone());
                 drop(present);
-                let receive = receive.clone();
+                let (receive, stream) = (receive.clone(), visitor.stream.clone());
                 let guide = move || {
                     receive(visitor.stream.clone(), &visitor.known);
                     hang_up(&visitor.stream);
                 };
-                drop(thread::Builder::new().spawn(guide));
+                if thread::Builder::new().spawn(guide).is_err() {
+                    hang_up(&stream);
+                }
             }
         })?;
         Ok(Self {

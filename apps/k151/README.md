@@ -63,12 +63,13 @@ chiffrent et authentifient chaque appareil. Le robot annonce son nom sur le rés
 ## Stockage
 
 Le firmware utilise les 2 031 616 octets de `0xE10000` à la fin de la flash, hors de la
-table de partitions de M5Stack. Il y monte LittleFS. Il formate cette zone une seule fois
-et seulement si elle est entièrement vierge. Dans tous les autres cas, il refuse de démarrer.
+table de partitions de M5Stack. Il y monte LittleFS. Si le montage échoue, il formate cette
+zone seulement si elle est entièrement vierge. Sinon, il refuse de démarrer et ne la modifie pas.
 Il ne touche ni aux ressources du constructeur, ni à la table, ni à l’autre application.
 
-- Chaque fichier est écrit à côté puis renommé. Une coupure de courant garde l’ancien. Un
-  nouveau jeu remplace l’ancien après un premier lancement réussi.
+- Les droits, les rappels et le Wi-Fi sont écrits à côté puis renommés. Une coupure de courant
+  garde l’ancien fichier. Un nouveau jeu remplace l’ancien après un premier lancement réussi. Une
+  coupure avant ce moment efface le nouveau jeu et garde l’ancien.
 - Les jeux importés partagent 1 700 000 octets, candidat compris. Le quiz est dans le
   firmware. Sa mise à jour (environ 3 Mo) n’y tient pas et demande un nouveau firmware. Le
   robot retrouve le quiz fourni au redémarrage si un adulte l’a retiré.
@@ -152,9 +153,9 @@ sur la carte.
 | Élément | Octets |
 | --- | ---: |
 | Quiz signé embarqué | 2 980 653 |
-| **`mayoli.bin`** | **5 035 568** |
+| **`mayoli.bin`** | **5 037 152** |
 | Place dans un slot (`0x4f0000`) | 5 177 344 |
-| Reste | 141 776 |
+| Reste | 140 192 |
 
 La place manque vite. Garder `opt-level = "z"`, `lto = "fat"` et le quiz dans un `static`.
 Un `const` le copierait à chaque emploi.
@@ -333,8 +334,8 @@ fermeture tout de suite et un silence après six secondes au plus.
 ### 7. Mesurer les calculs
 
 1. Envoyer `w` trois fois au repos, puis trois fois pendant une réplique avec le Wi-Fi actif. Garder la
-   plus petite valeur. `Err(Compute)` signifie que la création de la mémoire prend déjà plus de
-   5 ms. Garder alors `FUEL` à zéro et publier le résultat.
+   plus petite valeur. Si une mesure renvoie `Err(Compute)`, le calibrage a échoué. Garder alors
+   `FUEL` à zéro et publier le résultat.
 2. Sinon, écrire la valeur dans `FUEL` de `crates/modules/src/compute.rs`. Lancer les tests du dépôt et le
    [contrôle 32 bits](../../AGENTS.md#32-bit-check). Reconstruire le firmware et Rune avec la même valeur.
 3. Après une nouvelle autorisation, écrire ce firmware. Signer A avec

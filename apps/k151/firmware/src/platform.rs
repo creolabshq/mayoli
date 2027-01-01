@@ -149,6 +149,10 @@ impl Board for StackChan {
         now_ms()
     }
 
+    fn controls(&mut self) -> Result<Controls, Fault> {
+        controls()
+    }
+
     fn show(&mut self, indicator: ListeningIndicator) -> Result<(), Fault> {
         show_rows(|y, row| display::render_row(indicator, y, row))
     }
@@ -284,10 +288,6 @@ fn words(first: &str, second: &str) -> Result<(CString, CString), Fault> {
 }
 
 impl Hardware for StackChan {
-    fn controls(&mut self) -> Result<Controls, Fault> {
-        controls()
-    }
-
     fn rest(&mut self) {
         thread::sleep(Duration::from_millis(1));
     }

@@ -79,7 +79,7 @@ impl Gestures {
                 self.touch = Touch::Up;
                 None
             }
-            Touch::Both { since, .. } if held(since) >= ASK_RESET_MS => {
+            Touch::Both { since, .. } if head && screen && held(since) >= ASK_RESET_MS => {
                 self.question_until = Some(now + QUESTION_MS);
                 self.spend(Gesture::AskReset)
             }

@@ -38,6 +38,7 @@ pub enum Fault {
 
 pub trait Board {
     fn now_ms(&self) -> u64;
+    fn controls(&mut self) -> Result<Controls, Fault>;
     fn show(&mut self, indicator: ListeningIndicator) -> Result<(), Fault>;
     fn play(&mut self, prompt: SpokenPrompt) -> Result<(), Fault>;
     fn playback_finished(&mut self) -> Result<bool, Fault>;
@@ -291,7 +292,14 @@ impl Bench {
                     let result = match failure {
                         Some(fault) => Err(fault),
                         None if !self.can_send_to(destination) => Err(Fault::Protocol),
-                        None => board.prepare_mic(),
+                        None => board.prepare_mic().and_then(|()| {
+                            let touched = board.controls()?.screen;
+                            if touched {
+                                Err(Fault::Withdrawn)
+                            } else {
+                                Ok(())
+                            }
+                        }),
                     };
                     let result = if result.is_ok() {
                         self.enqueue(board, None, &mut actions)?;

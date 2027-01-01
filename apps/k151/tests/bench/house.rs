@@ -50,9 +50,11 @@ pub struct Room {
     pub wifi: Option<Wifi>,
     pub home: Option<SocketAddr>,
     pub mic: bool,
+    pub mic_setup_ms: u64,
     pub jammed_mic: bool,
     pub voice: usize,
     pub speaking: bool,
+    pub long_speech: bool,
     pub said: Vec<Vec<u8>>,
     pub motion: Option<HeadMotion>,
     pub incidents: Vec<CriticalIncident>,
@@ -68,6 +70,11 @@ impl Board for Toy {
         self.clock.load(Ordering::Acquire)
     }
 
+    fn controls(&mut self) -> Result<Controls, Fault> {
+        let room = lock(&self.room);
+        (!room.blind).then_some(room.touched).ok_or(Fault::Hardware)
+    }
+
     fn show(&mut self, indicator: ListeningIndicator) -> Result<(), Fault> {
         let mut room = lock(&self.room);
         assert!(indicator != ListeningIndicator::MicOff || !room.mic);
@@ -80,10 +87,12 @@ impl Board for Toy {
     }
 
     fn playback_finished(&mut self) -> Result<bool, Fault> {
-        Ok(true)
+        Ok(!lock(&self.room).long_speech)
     }
 
     fn prepare_mic(&mut self) -> Result<(), Fault> {
+        let setup_ms = lock(&self.room).mic_setup_ms;
+        self.clock.fetch_add(setup_ms, Ordering::AcqRel);
         Ok(())
     }
 
@@ -136,11 +145,6 @@ impl Board for Toy {
 }
 
 impl Hardware for Toy {
-    fn controls(&mut self) -> Result<Controls, Fault> {
-        let room = lock(&self.room);
-        (!room.blind).then_some(room.touched).ok_or(Fault::Hardware)
-    }
-
     fn rest(&mut self) {
         self.clock.fetch_add(STEP_MS, Ordering::AcqRel);
     }

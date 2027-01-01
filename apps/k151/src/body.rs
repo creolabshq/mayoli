@@ -15,7 +15,7 @@ use mayoli_setup::robot::{self, File, Heard, Profile, Robot, Stored};
 use mayoli_setup::{Service, Trouble};
 
 use crate::display::{Page, Place};
-use crate::gestures::{Controls, Gesture, Gestures};
+use crate::gestures::{Gesture, Gestures};
 use crate::robot::VoiceLine;
 use crate::vault::{Vault, Wifi};
 use crate::{Board, Fault, feedback};
@@ -28,7 +28,6 @@ const FAREWELL_MS: u64 = 30_000;
 const WITHDRAWN_MS: u64 = 5_000;
 
 pub trait Hardware: Board + Send + 'static {
-    fn controls(&mut self) -> Result<Controls, Fault>;
     fn rest(&mut self);
     fn say(&mut self, clip: Vec<u8>) -> Result<(), Fault>;
     fn show_page(&mut self, page: &Page) -> Result<(), Fault>;
@@ -459,11 +458,7 @@ impl<H: Hardware> Mayoli<H> {
     pub fn beat(&self) {
         let mut robot = self.robot();
         let now_ms = robot.board().hardware.now_ms();
-        robot.board().watch();
-        while let Some(gesture) = robot.board().waiting.pop_front() {
-            obey(&mut robot, gesture).unwrap_or_default();
-            settle(&mut robot);
-        }
+        heed(&mut robot);
         let board = robot.board();
         let news = [board.turn_head(), board.sound()];
         let clock = Event::TimeAdvanced { now_ms };
@@ -481,6 +476,14 @@ impl<H: Hardware> Mayoli<H> {
         }
         robot.board().close_old_page();
         robot.board().close_old_hotspot();
+    }
+}
+
+fn heed<H: Hardware>(robot: &mut Robot<Body<H>>) {
+    robot.board().watch();
+    while let Some(gesture) = robot.board().waiting.pop_front() {
+        obey(robot, gesture).unwrap_or_default();
+        settle(robot);
     }
 }
 
@@ -599,6 +602,7 @@ fn open_mic<H: Hardware>(
     destination: VoiceLink,
 ) -> Result<(), Fault> {
     robot.board().hardware.prepare_mic()?;
+    heed(robot);
     let now_ms = robot.board().hardware.now_ms();
     robot
         .event(Event::TimeAdvanced { now_ms })

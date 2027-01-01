@@ -1,4 +1,5 @@
-use mayoli_k151::display::{HEIGHT, Page, Place, WIDTH, render_page_row};
+use mayoli_core::ListeningIndicator;
+use mayoli_k151::display::{HEIGHT, Page, Place, WIDTH, render_page_row, render_row};
 use mayoli_k151::gestures::{
     Controls,
     Gesture::{self, *},
@@ -59,17 +60,18 @@ fn each_gesture_has_one_meaning_whatever_finger_comes_first() {
 }
 
 #[test]
-fn a_finger_lifted_while_nobody_looked_never_withdraws_the_voice() {
-    let mut gestures = Gestures::default();
-    assert_eq!(gestures.update(0, SCREEN), None);
-    assert_eq!(gestures.update(2_500, NONE), None);
+fn a_finger_lifted_while_nobody_looked_never_withdraws_the_voice_or_asks_for_a_reset() {
+    for (touched, milliseconds, expected) in [(SCREEN, 2_500, None), (BOTH, 10_500, Some(Stop))] {
+        let mut gestures = Gestures::default();
+        assert_eq!(gestures.update(0, touched), None);
+        assert_eq!(gestures.update(milliseconds, NONE), expected);
+    }
 }
 
-fn drawn(page: &Page) -> Vec<[u16; WIDTH]> {
-    let lines = page.lines();
+fn drawn(render: impl Fn(usize, &mut [u16; WIDTH])) -> Vec<[u16; WIDTH]> {
     let row = |y| {
         let mut row = [0; WIDTH];
-        render_page_row(&lines, y, &mut row);
+        render(y, &mut row);
         row
     };
     (0..HEIGHT).map(row).collect()
@@ -96,15 +98,18 @@ fn every_page_is_readable_and_keeps_the_sign_of_a_closed_microphone() {
         Page::Withdrawn,
         Page::Reset,
     ];
-    let pictures: Vec<_> = pages.iter().map(drawn).collect();
+    let sign = drawn(|y, row| render_row(ListeningIndicator::MicOff, y, row));
+    let pictures: Vec<_> = pages
+        .iter()
+        .map(|page| {
+            let lines = page.lines();
+            drawn(|y, row| render_page_row(&lines, y, row))
+        })
+        .collect();
     for (index, picture) in pictures.iter().enumerate() {
-        let sign = |picture: &[[u16; WIDTH]]| -> Vec<u16> {
-            picture[..68]
-                .iter()
-                .flat_map(|row| row[240..].to_vec())
-                .collect()
-        };
-        assert_eq!(sign(picture), sign(&pictures[0]));
+        for (small, full) in picture[2..62].iter().zip(sign.iter().step_by(4)) {
+            assert!(full[16..].iter().step_by(4).eq(&small[240..316]));
+        }
         assert!(pictures[index + 1..].iter().all(|other| other != picture));
     }
 }

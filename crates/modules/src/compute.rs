@@ -1,9 +1,12 @@
 use alloc::string::String;
 use mayoli_core::{PhaseKind, TargetCapabilities, TurnContext};
 use wasmi::{
-    Config, EnforcedLimits, Engine, ExternType, Linker, Module, StackLimits, Store,
-    StoreLimitsBuilder,
-    core::ValType::{I32, I64},
+    Config, EnforcedLimits, Engine, ExternType, Instance, Linker, Module, StackLimits, Store,
+    StoreLimits, StoreLimitsBuilder,
+    core::{
+        TrapCode,
+        ValType::{I32, I64},
+    },
 };
 use wasmparser::{BinaryReaderError, DataKind, Operator, Parser, Payload};
 
@@ -70,7 +73,11 @@ impl Compute {
         Ok(Self(module))
     }
 
-    pub fn run(&self, context: &TurnContext, fuel: u64) -> Result<String, Error> {
+    fn call(
+        &self,
+        context: &TurnContext,
+        fuel: u64,
+    ) -> Result<(Store<StoreLimits>, Instance, u64), wasmi::Error> {
         let engine = self.0.engine();
         let limits = StoreLimitsBuilder::new()
             .memory_size(PAGE_BYTES)
@@ -98,7 +105,12 @@ impl Compute {
         );
         let output = instance
             .get_typed_func::<State, i64>(&store, "compute")?
-            .call(&mut store, state)? as u64;
+            .call(&mut store, state)?;
+        Ok((store, instance, output as u64))
+    }
+
+    pub fn run(&self, context: &TurnContext, fuel: u64) -> Result<String, Error> {
+        let (store, instance, output) = self.call(context, fuel)?;
         let (start, len) = ((output >> 32) as usize, output as u32 as usize);
         let memory = instance
             .get_memory(&store, "memory")
@@ -136,13 +148,17 @@ pub fn calibrate(now_us: impl Fn() -> u64) -> Result<u64, Error> {
             capabilities: TargetCapabilities::full_robot(),
         };
         let started = now_us();
-        slowest.run(&context, fuel).unwrap_or_default();
-        now_us().saturating_sub(started)
+        let ended = slowest.call(&context, fuel);
+        let elapsed = now_us().saturating_sub(started);
+        match ended {
+            Err(error) if error.as_trap_code() == Some(TrapCode::OutOfFuel) => Ok(elapsed),
+            _ => Err(Error::Compute),
+        }
     };
     let mut fuel = FIRST_FUEL;
     for _ in 0..CALIBRATION_ROUNDS {
-        let longest = (0..SLOWEST_LOOPS).map(|index| duration(index, fuel)).max();
-        let longest = longest.unwrap_or(0);
+        let mut durations = (0..SLOWEST_LOOPS).map(|index| duration(index, fuel));
+        let longest = durations.try_fold(0, |longest, next| next.map(|next| longest.max(next)))?;
         if longest <= LONGEST_CALL_US {
             return Ok(fuel);
         }

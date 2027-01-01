@@ -126,6 +126,23 @@ fn the_child_stops_and_the_adult_withdraws_the_voice_without_any_network() -> Re
 }
 
 #[test]
+fn a_withdrawal_during_the_microphone_setup_keeps_it_closed() -> Result {
+    let (house, _phone, _computer) = with_voice(Network::Lan)?;
+    house.room().long_speech = true;
+    house.wave();
+    house.room().touched = SCREEN;
+    house.beat();
+    house.room().long_speech = false;
+    house.room().mic_setup_ms = 2_000;
+    house.beat();
+    assert!(!house.room().mic);
+    assert_eq!(house.room().page, Some(Page::Withdrawn));
+    assert_eq!(house.state().phase, PhaseKind::Resting);
+    assert!(house.room().incidents.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_local_reset_needs_a_confirmation_then_forgets_every_device_and_the_wifi() -> Result {
     let (mut house, phone, computer) = with_voice(Network::Lan)?;
     house.hold(BOTH, 10_100);
