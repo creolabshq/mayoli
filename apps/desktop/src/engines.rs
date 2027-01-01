@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use mayoli_host::line::lock;
-use mayoli_host::models::Models;
+use mayoli_host::models::{Models, size};
 use mayoli_host::{Error, Host};
 
 #[cfg(feature = "native")]
@@ -59,6 +59,7 @@ pub fn prepare(
         let result = models.missing().into_iter().try_fold(0, |ready, model| {
             models.store(model, &work.wanted, |part| match &source {
                 Source::Folder(folder) => copy(&folder.join(model.name), part, &work.wanted),
+                Source::Internet if size(part) >= model.size => Ok(()),
                 Source::Internet => download(model.url, part, &work, || {
                     progress(ready + models.received(model));
                 }),

@@ -7,7 +7,7 @@ use std::thread;
 
 use mayoli_host::Error;
 use mayoli_host::line::POLL;
-use mayoli_host::models::{Model, Models};
+use mayoli_host::models::{Model, Models, size};
 
 use super::{Message, Platform};
 use crate::Trouble;
@@ -36,10 +36,10 @@ fn fetch(platform: &dyn Platform, models: &Models, wanted: &AtomicBool) -> Resul
     models.discard_damaged();
     models.missing().into_iter().try_for_each(|model| {
         models.store(model, wanted, |part| {
-            let mut received = models.received(model);
+            let mut received = size(part);
             while received < model.size && wanted.load(Ordering::Acquire) {
                 platform.download(model.url, part)?;
-                let more = models.received(model);
+                let more = size(part);
                 if more <= received {
                     return Err(Error::Link);
                 }
@@ -52,9 +52,9 @@ fn fetch(platform: &dyn Platform, models: &Models, wanted: &AtomicBool) -> Resul
 
 fn take_in(copies: &Copies, models: &Models, wanted: &AtomicBool) -> Result<(), Error> {
     copies.0.iter().try_for_each(|copy| {
-        let size = fs::metadata(copy).map_or(0, |file| file.len());
         let same = |model: &&Model| {
-            model.size == size && File::open(copy).is_ok_and(|file| model.verify(file).is_ok())
+            model.size == size(copy)
+                && File::open(copy).is_ok_and(|file| model.verify(file).is_ok())
         };
         let model = models.needed.iter().find(same).ok_or(Error::InvalidModel)?;
         models.store(model, wanted, |part| {

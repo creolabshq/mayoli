@@ -64,7 +64,7 @@ pub struct Models {
     pub needed: &'static [Model],
 }
 
-fn size(path: &Path) -> u64 {
+pub fn size(path: &Path) -> u64 {
     fs::metadata(path).map_or(0, |file| file.len())
 }
 
@@ -109,10 +109,8 @@ impl Models {
         still_wanted()?;
         fs::create_dir_all(&self.folder).map_err(|_| Error::Storage)?;
         let part = self.part(model);
-        if size(&part) != model.size {
-            bring(&part)?;
-            still_wanted()?;
-        }
+        bring(&part)?;
+        still_wanted()?;
         let file = File::options().read(true).write(true).open(&part);
         let file = file.map_err(|_| Error::Storage)?;
         if let Err(error) = model.verify(&file) {

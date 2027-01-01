@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -255,7 +255,7 @@ impl Toy {
 }
 
 pub struct Radio {
-    pub streams: Mutex<Option<Vec<TcpStream>>>,
+    pub streams: Mutex<Option<Vec<Weak<TcpStream>>>>,
     pub visits: AtomicUsize,
     closed: AtomicBool,
 }
@@ -289,9 +289,9 @@ impl VoiceDoor {
                 if waves.closed.load(Ordering::Acquire) {
                     break;
                 }
-                let stream = stream?;
+                let stream = Arc::new(stream?);
                 if let Some(streams) = &mut *lock(&waves.streams) {
-                    streams.push(stream.try_clone()?);
+                    streams.push(Arc::downgrade(&stream));
                     waves.visits.fetch_add(1, Ordering::AcqRel);
                     let line = line.clone();
                     thread::spawn(move || line.serve(&stream));
@@ -308,6 +308,7 @@ impl VoiceDoor {
 
     pub fn cut(&self) {
         let streams = lock(&self.radio.streams).take();
-        streams.iter().flatten().for_each(hang_up);
+        let streams = streams.iter().flatten().filter_map(Weak::upgrade);
+        streams.for_each(|stream| hang_up(&stream));
     }
 }

@@ -166,7 +166,9 @@ fn until(home: &Home, expected: impl Fn(&CoreSnapshot) -> bool) -> Result<CoreSn
 }
 
 fn listening(home: &Home) -> Result<CoreSnapshot> {
-    until(home, |state| state.mic == MicState::Open)
+    until(home, |state| {
+        state.mic == MicState::Open && state.active_listen_id.is_some()
+    })
 }
 
 fn answer(home: &Home, letters: &[&str]) -> Result<CoreSnapshot> {
@@ -486,6 +488,7 @@ fn a_phone_prepares_its_models_from_the_network_or_from_files() -> Result {
         (Stage::Missing, 4)
     );
 
+    phone.write("models/voix.bin", b"comprendre de travers")?;
     lock(&phone.vault.internet).extend([&b"juger une reponsf"[..], &FILES[0].2[4..]]);
     phone.ask(Command::PrepareVoice)?;
     let damaged = phone.wait(|state| state.trouble == Some(Trouble::Models))?;
@@ -499,6 +502,7 @@ fn a_phone_prepares_its_models_from_the_network_or_from_files() -> Result {
     })?;
     phone.wait(|state| state.trouble == Some(Trouble::Models))?;
     assert!(!paths.iter().any(|path| Path::new(path).exists()));
+    phone.write("models/jeu.bin.part", b"juger une reponsf")?;
     let file = phone.write("jeu.bin", FILES[1].2)?;
     phone.ask(Command::ImportVoice { paths: vec![file] })?;
     let stored = phone.wait(|state| state.voice.stage == Stage::Stored)?;

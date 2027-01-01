@@ -71,14 +71,17 @@ impl<B: Board> VoiceLine<B> {
             self.taken.store(false, Ordering::Release);
             return self.await_return(call.link, visit);
         }
-        self.lose(call.link, ended.unwrap_or(LinkFailure::Disconnected));
+        self.lose(call.link, visit, ended.unwrap_or(LinkFailure::Disconnected));
         self.taken.store(false, Ordering::Release);
         ended.map(drop)
     }
 
-    fn lose(&self, link: VoiceLink, cause: LinkFailure) {
-        let lost = Event::LinkLost { link, cause };
-        self.robot().event(lost).unwrap_or_default();
+    fn lose(&self, link: VoiceLink, visit: u64, cause: LinkFailure) {
+        let mut robot = self.robot();
+        if self.visits.load(Ordering::Acquire) == visit {
+            let lost = Event::LinkLost { link, cause };
+            robot.event(lost).unwrap_or_default();
+        }
     }
 
     fn await_return(&self, link: VoiceLink, visit: u64) -> Result<(), Error> {
@@ -88,7 +91,7 @@ impl<B: Board> VoiceLine<B> {
             }
             thread::sleep(POLL);
         }
-        self.lose(link, LinkFailure::PresenceExpired);
+        self.lose(link, visit, LinkFailure::PresenceExpired);
         Err(Error::Link)
     }
 
