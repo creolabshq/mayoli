@@ -1,22 +1,24 @@
 use std::fmt;
 use std::io::{self, Read};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use mayoli_core::{Action, CriticalIncident, Event, LinkFailure, Route, VoiceLink};
+use mayoli_core::{Action, CriticalIncident, Event, LinkFailure, TargetCapabilities, VoiceLink};
 use mayoli_host::line::{
-    POLL, RETRY, TRANSFER_LIMIT, accept, greet, hang_up, host, lock, timed_out,
+    HEARTBEAT, POLL, Place, RETRY, Service, accept, greet, hang_up, host, lock, route_of, timed_out,
 };
-pub use mayoli_host::line::{Service, route_of};
-use mayoli_host::link::{FRAME, PublicKey, Recording, StaticSecret, TargetLink};
+use mayoli_host::link::{
+    DECISION_LIMIT, FRAME, PRESENCE_LIMIT, PublicKey, Recording, StaticSecret, TRANSFER_LIMIT,
+    TargetLink,
+};
 use mayoli_host::{Error, Judge, Transcriber};
+use mayoli_modules::Package;
 
 use crate::target::Input;
 
-pub const PORT: u16 = 47_151;
 const CALLERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,47 +38,30 @@ impl fmt::Display for Trouble {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Place {
-    ThisComputer(SocketAddr),
-    Other(String),
-}
-
-impl Place {
-    fn connect(&self, route: Route) -> Option<TcpStream> {
-        let addresses = match self {
-            Self::ThisComputer(address) => vec![*address],
-            Self::Other(name) => (name.as_str(), PORT)
-                .to_socket_addrs()
-                .ok()?
-                .filter(|address| route_of(address.ip()) == Some(route))
-                .collect(),
-        };
-        addresses
-            .iter()
-            .find_map(|address| TcpStream::connect_timeout(address, TRANSFER_LIMIT).ok())
-    }
-}
-
 #[derive(Clone)]
 pub struct Dial {
     pub place: Place,
     pub link: VoiceLink,
     pub secret: StaticSecret,
     pub host: PublicKey,
-    pub game: [u8; 32],
 }
 
 impl Dial {
-    fn connect(&self) -> Result<Connection, Trouble> {
+    pub fn rehearse(&self, package: &Package<'_>) -> Result<(), Trouble> {
+        let connection = self.connect(package.fingerprint())?;
+        let result = connection.rehearse(self.link, package);
+        hang_up(&connection.stream);
+        result
+    }
+
+    fn connect(&self, game: [u8; 32]) -> Result<Connection, Trouble> {
         let stream = self
             .place
             .connect(self.link.route)
             .ok_or(Trouble::Unreachable)?;
-        let mut link = accept(&stream, &self.secret, &self.host, &[self.link])
+        let link = accept(&stream, &self.secret, &self.host, self.link, game)
             .map_err(|_| Trouble::Unreachable)?
             .map_err(|_| Trouble::Stranger)?;
-        link.select(self.game);
         Ok(Connection {
             stream: Arc::new(stream),
             link: Arc::new(Mutex::new(link)),
@@ -90,6 +75,41 @@ struct Connection {
     stream: Arc<TcpStream>,
     link: Arc<Mutex<TargetLink>>,
     confirmed: Arc<AtomicBool>,
+}
+
+impl Connection {
+    fn next(&self) -> Result<Event, Trouble> {
+        let mut frame = [0; FRAME];
+        (&*self.stream)
+            .read_exact(&mut frame)
+            .map_err(|_| Trouble::Unreachable)?;
+        lock(&self.link).result(&frame).map_err(Trouble::Host)
+    }
+
+    fn rehearse(&self, link: VoiceLink, package: &Package<'_>) -> Result<(), Trouble> {
+        let wait = |limit| {
+            let set = self.stream.set_read_timeout(Some(limit));
+            set.map_err(|_| Trouble::Unreachable)
+        };
+        wait(DECISION_LIMIT)?;
+        self.next()?;
+        wait(PRESENCE_LIMIT)?;
+        let capabilities = TargetCapabilities::desktop();
+        let (action, recording) =
+            Recording::rehearsal(package, link, capabilities).map_err(Trouble::Host)?;
+        lock(&self.link)
+            .send(action, "", &recording, &*self.stream)
+            .map_err(Trouble::Host)?;
+        for _ in 0..DECISION_LIMIT.as_secs() / HEARTBEAT.as_secs() {
+            match self.next()? {
+                Event::HostReady(_) => {}
+                Event::HostProposal(_) => return Ok(()),
+                Event::HostOutOfMemory { .. } => return Err(Trouble::Host(Error::OutOfMemory)),
+                _ => return Err(Trouble::Host(Error::Malformed)),
+            }
+        }
+        Err(Trouble::Unreachable)
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +139,7 @@ pub struct Line {
 impl Line {
     pub fn open(
         dial: Dial,
+        game: [u8; 32],
         inputs: Sender<Input>,
         health: impl Fn(Result<(), Trouble>) + Send + 'static,
     ) -> Self {
@@ -130,7 +151,7 @@ impl Line {
             link: dial.link,
             shared: shared.clone(),
         };
-        thread::spawn(move || keep_connected(&dial, &shared, &health));
+        thread::spawn(move || keep_connected(&dial, game, &shared, &health));
         line
     }
 
@@ -186,11 +207,16 @@ fn lost(link: VoiceLink, cause: LinkFailure) -> Input {
     Input::Host(Event::LinkLost { link, cause })
 }
 
-fn keep_connected(dial: &Dial, shared: &Shared, health: &impl Fn(Result<(), Trouble>)) {
+fn keep_connected(
+    dial: &Dial,
+    game: [u8; 32],
+    shared: &Shared,
+    health: &impl Fn(Result<(), Trouble>),
+) {
     let mut present = false;
     let mut recognized = false;
     loop {
-        let failure = match dial.connect() {
+        let failure = match dial.connect(game) {
             Ok(connection) => {
                 {
                     let mut current = lock(&shared.current);
@@ -376,7 +402,9 @@ impl Door {
                 thread::spawn(move || match greet(&stream, link, &secret, &target) {
                     Some(link) => {
                         if lock(&visitors).admit(&stream) {
-                            host(&stream, link, &service, &open).unwrap_or_default();
+                            host(&stream, link, &service, &open)
+                                .map(drop)
+                                .unwrap_or_default();
                         }
                     }
                     None => lock(&visitors).turn_away(&stream),

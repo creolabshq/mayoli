@@ -3,8 +3,7 @@ mod models;
 mod state;
 mod voice;
 
-use std::borrow::Cow;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -12,57 +11,63 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mayoli_core::QuizConfig;
-use mayoli_host::line::{DECISION_LIMIT, lock};
-use mayoli_host::models::Model;
+use mayoli_host::line::{lock, resolve};
+use mayoli_host::models::Models;
 use mayoli_host::{Cancel, Error};
-use mayoli_modules::{Hex, Package, Registry, Target};
+use mayoli_modules::{Hex, Registry, Target};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::PORT;
 use crate::channel::{Channel, Line, Purpose};
-use crate::wire::{Answer, Envelope, Install, Request, Status, Trouble, Welcome, voice_link};
-use crate::{PORT, hostname};
+use crate::wire::{Answer, Envelope, Install, Request, Status, Trouble, Welcome};
 use library::Library;
-use models::{Copies, Models};
+use models::{Copies, Preparation};
+use state::addresses;
 pub use state::{
-    Change, Command, Offer, Pairing, Plan, Reach, Rehearsal, RobotView, Sheet, Stage, State, Voice,
+    Change, Command, Offer, Pairing, Plan, Reach, RobotView, Sheet, Stage, State, Voice,
 };
-pub use voice::Engines;
-use voice::{Call, Desk};
+use voice::Desk;
+pub use voice::{Engines, voice_place};
 
 pub const ROBOT_WIFI: &str = "Mayoli-";
 pub const ROBOT_ADDRESS: &str = "192.168.4.1";
 const POLL: Duration = Duration::from_secs(2);
 const DIAL: Duration = Duration::from_secs(2);
-const SLOW: Duration = DECISION_LIMIT.saturating_add(Duration::from_secs(10));
+const SLOW: Duration = Duration::from_secs(60);
 const APPROVAL: Duration = Duration::from_secs(130);
 
 pub trait Platform: Send + Sync + 'static {
+    fn identity(&self) -> Option<StaticSecret> {
+        None
+    }
     fn load(&self) -> Result<Option<Vec<u8>>, Trouble>;
     fn save(&self, settings: &[u8]) -> Result<(), Trouble>;
     fn authenticate(&self, reason: &str) -> bool;
     fn join_wifi(&self, prefix: &str, password: &str) -> bool;
     fn leave_wifi(&self);
     fn changed(&self, state: &str);
-    fn download(&self, url: &str, file: &Path) -> Result<(), Trouble>;
-    fn stop_download(&self);
-    fn free_memory(&self) -> u64;
-    fn runs_engines(&self) -> bool;
-    fn engines(&self, models: &Path, cancel: &Cancel) -> Result<Engines, Error>;
+    fn runs_engines(&self) -> bool {
+        false
+    }
+    fn free_memory(&self) -> u64 {
+        0
+    }
+    fn download(&self, _url: &str, _file: &Path) -> Result<(), Error> {
+        Err(Error::Link)
+    }
+    fn stop_download(&self) {}
+    fn engines(&self, _models: &Path, _cancel: &Cancel) -> Result<Engines, Error> {
+        Err(Error::Engine)
+    }
 }
 
-pub struct Folders {
-    pub games: PathBuf,
-    pub models: PathBuf,
-}
-
-#[derive(Clone, Copy)]
 pub struct Catalog {
     pub mayoli_key: [u8; 32],
     pub game: &'static [u8],
-    pub notices: Option<&'static [u8]>,
-    pub models: &'static [Model],
+    pub notices: Option<Arc<[u8]>>,
+    pub models: Models,
 }
 
 enum Message {
@@ -71,8 +76,7 @@ enum Message {
     Waiting(u32, Option<Line>),
     Joined(u32, Result<(Hex, String), Trouble>),
     Linked(Hex, Result<Channel, Trouble>),
-    Prepared(Result<(), Trouble>),
-    Rehearsed(Hex, Setup, Result<Status, Trouble>),
+    Prepared(Result<(), Error>),
     Voice,
     Close,
 }
@@ -95,11 +99,11 @@ impl Adult {
     pub fn open(
         platform: Arc<dyn Platform>,
         catalog: Catalog,
-        folders: Folders,
+        folder: PathBuf,
     ) -> Result<Self, Trouble> {
         let (inbox, messages) = channel();
         let state = Arc::new(Mutex::new(String::new()));
-        let mut worker = Worker::open(platform, catalog, folders, inbox.clone(), state.clone())?;
+        let mut worker = Worker::open(platform, catalog, folder, inbox.clone(), state.clone())?;
         let desk = worker.desk.clone();
         desk.open();
         worker.publish();
@@ -150,7 +154,8 @@ impl Adult {
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
-    secret: [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<[u8; 32]>,
     robots: Vec<SavedRobot>,
     last_change: u32,
 }
@@ -169,28 +174,17 @@ struct SavedRobot {
     changes: Vec<Change>,
 }
 
-type Setup = (u64, Option<Hex>);
-
 struct Contact {
     robot: SavedRobot,
     reach: Reach,
     link: Option<Channel>,
     dialing: bool,
-    rehearsing: bool,
-    rehearsed: Option<Setup>,
 }
 
 impl SavedRobot {
-    fn addresses(&self) -> impl Iterator<Item = String> {
-        let known = self.status.as_ref().and_then(|s| s.address.clone());
-        [known, Some(self.address.clone()), Some(hostname(&self.key))]
-            .into_iter()
-            .flatten()
-    }
-
     fn call(&self, secret: &StaticSecret) -> Result<Channel, Trouble> {
         let robot = PublicKey::from(self.key.0);
-        self.addresses()
+        addresses(&self.key, &self.address, self.status.as_ref())
             .find_map(|address| Channel::call(dial(&address).ok()?, secret, &robot).ok())
             .ok_or(Trouble::Unreachable)
     }
@@ -203,8 +197,6 @@ impl Contact {
             reach: Reach::Searching,
             link: None,
             dialing: false,
-            rehearsing: false,
-            rehearsed: None,
         }
     }
 
@@ -263,14 +255,11 @@ impl Contact {
 }
 
 impl Status {
-    fn setup(&self) -> Setup {
-        (self.revision, self.voice_game)
-    }
-
     fn at_rest(self) -> Self {
         Self {
-            host_ready: false,
+            answering: None,
             host_trouble: None,
+            trial: None,
             listening: false,
             playing: false,
             candidate: None,
@@ -281,13 +270,7 @@ impl Status {
 }
 
 pub(crate) fn dial(address: &str) -> Result<Line, Trouble> {
-    let address = address.trim();
-    let named = if address.contains(':') {
-        address.to_socket_addrs()
-    } else {
-        (address, PORT).to_socket_addrs()
-    };
-    let stream = named
+    let stream = resolve(address.trim(), PORT)
         .map_err(|_| Trouble::Unreachable)?
         .find_map(|address| TcpStream::connect_timeout(&address, DIAL).ok())
         .ok_or(Trouble::Unreachable)?;
@@ -326,13 +309,14 @@ pub fn join_as_host(
 struct Worker {
     platform: Arc<dyn Platform>,
     secret: StaticSecret,
+    saves_secret: bool,
     last_change: u32,
     contacts: Vec<Contact>,
     library: Library,
-    models: Models,
+    preparation: Preparation,
     desk: Arc<Desk>,
     registry: Registry,
-    notices: Option<&'static [u8]>,
+    notices: Option<Arc<[u8]>>,
     saved: Zeroizing<Vec<u8>>,
     pairing: Option<Pairing>,
     attempt: u32,
@@ -349,44 +333,44 @@ impl Worker {
     fn open(
         platform: Arc<dyn Platform>,
         catalog: Catalog,
-        folders: Folders,
+        folder: PathBuf,
         outbox: Sender<Message>,
         published: Arc<Mutex<String>>,
     ) -> Result<Self, Trouble> {
         let mut registry = Registry::new(catalog.mayoli_key, Target::K151);
-        if let Some(notices) = catalog.notices {
+        if let Some(notices) = &catalog.notices {
             registry = registry.apply(notices)?;
         }
         let stored = platform.load()?.map(Zeroizing::new);
+        let identity = platform.identity();
+        let saves_secret = identity.is_none();
         let saved: Saved = match &stored {
             Some(bytes) => serde_json::from_slice(bytes).map_err(|_| Trouble::Storage)?,
             None => Saved {
-                secret: StaticSecret::random().to_bytes(),
+                secret: Some(StaticSecret::random().to_bytes()),
                 robots: Vec::new(),
                 last_change: 0,
             },
         };
-        let secret = StaticSecret::from(saved.secret);
-        let models = Models::open(
+        let secret = identity.or(saved.secret.map(StaticSecret::from));
+        let secret = secret.ok_or(Trouble::Storage)?;
+        let library = Library::open(folder, catalog.game)?;
+        let desk = Desk::new(
             platform.clone(),
-            folders.models,
-            catalog.models,
-            outbox.clone(),
-        )?;
-        let desk = Arc::new(Desk::new(
-            platform.clone(),
-            models.folder.clone(),
+            catalog.models.folder.clone(),
             secret.clone(),
             outbox.clone(),
-        ));
+            library.files.clone(),
+        );
         let mut worker = Self {
+            preparation: Preparation::new(platform.clone(), catalog.models, outbox.clone()),
+            desk: Arc::new(desk),
             platform,
             secret,
+            saves_secret,
             last_change: saved.last_change,
             contacts: saved.robots.iter().cloned().map(Contact::new).collect(),
-            library: Library::open(folders.games, catalog.game)?,
-            models,
-            desk,
+            library,
             registry,
             notices: catalog.notices,
             saved: stored.unwrap_or_default(),
@@ -413,12 +397,11 @@ impl Worker {
             };
             match message {
                 Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => {
-                    self.models.stop();
+                    self.preparation.stop();
                     return self.platform.leave_wifi();
                 }
                 Ok(Message::Linked(key, link)) => self.linked(key, link),
                 Ok(Message::Prepared(result)) => self.prepared(result),
-                Ok(Message::Rehearsed(key, setup, result)) => self.rehearsed(key, setup, result),
                 Ok(Message::Voice) => {}
                 Ok(message) => {
                     self.receive(message);
@@ -435,68 +418,30 @@ impl Worker {
         }
     }
 
-    fn prepared(&mut self, result: Result<(), Trouble>) {
-        match self.models.finish(result) {
+    fn prepared(&mut self, result: Result<(), Error>) {
+        match self.preparation.finish(result) {
             Err(trouble) => self.trouble = Some(trouble),
-            Ok(()) if self.desk.has_failed() => self.desk.retry(),
+            Ok(()) if matches!(self.desk.stage(), Stage::Failed(_)) => self.desk.retry(),
             Ok(()) => {}
         }
         if self.visible {
-            self.models.resume();
-        }
-    }
-
-    fn rehearsed(&mut self, key: Hex, setup: Setup, result: Result<Status, Trouble>) {
-        let Ok(index) = self.contact(key) else {
-            return;
-        };
-        let contact = &mut self.contacts[index];
-        contact.rehearsing = false;
-        match result {
-            Ok(status) => contact.rehearsed = Some(status.setup()).filter(|tried| *tried == setup),
-            Err(trouble) => self.trouble = Some(trouble),
+            self.preparation.resume();
         }
     }
 
     fn attend_robots(&mut self) {
-        let hosts = (0..self.contacts.len()).any(|index| self.is_host(index));
+        let robots = State::of(self).robots;
+        let hosts = robots.iter().any(RobotView::is_host);
         if self.hosts && !hosts {
-            self.models.stop();
+            self.preparation.stop();
         }
         self.hosts = hosts;
-        let mut calls = Vec::new();
-        if self.models.stored() {
-            let indices = 0..self.contacts.len();
-            calls.extend(indices.filter_map(|index| self.voice_call(index)));
-        }
-        self.desk.serve(calls, |game| {
-            let file = game.and_then(|game| self.library.read(game).ok());
-            Package::verify(file.map_or(self.library.bundled.into(), Cow::Owned)).ok()
-        });
-    }
-
-    fn is_host(&self, index: usize) -> bool {
-        let status = self.contacts[index].robot.status.as_ref();
-        let host = status.and_then(|status| status.host);
-        host.is_some() && host == self.own_id(index)
-    }
-
-    fn voice_call(&self, index: usize) -> Option<Call> {
-        let robot = &self.contacts[index].robot;
-        let status = robot.status.as_ref().filter(|_| self.is_host(index))?;
-        let mut links = status.voice_links();
-        for change in &robot.changes {
-            if let Plan::Revoke { host, network } = change.plan {
-                links.retain(|link| *link != voice_link(host, network));
-            }
-        }
-        let sheet = self.library.sheet(&status.voice_game?);
-        (!links.is_empty()).then_some(Call {
-            robot: robot.key,
-            addresses: robot.addresses().collect(),
-            links,
-            game: sheet.map(|sheet| sheet.fingerprint),
-        })
+        let robots = robots.iter().filter(|_| self.preparation.stored());
+        self.desk.serve(
+            robots
+                .filter_map(|robot| robot.voice_contact(voice_place))
+                .collect(),
+        );
     }
 
     fn poll(&mut self) {
@@ -548,11 +493,11 @@ impl Worker {
             }
             Message::Visible(visible) => {
                 self.visible = visible;
-                if !visible {
-                    self.hang_up();
-                    self.models.pause();
+                if visible {
+                    self.preparation.resume();
                 } else {
-                    self.models.resume();
+                    self.hang_up();
+                    self.preparation.pause();
                 }
             }
             Message::Joined(attempt, Ok((key, address))) => {
@@ -572,11 +517,7 @@ impl Worker {
             Message::Waiting(attempt, line) => {
                 self.follow_pairing(attempt, Pairing::Waiting, line);
             }
-            Message::Linked(..)
-            | Message::Prepared(_)
-            | Message::Rehearsed(..)
-            | Message::Voice
-            | Message::Close => {}
+            Message::Linked(..) | Message::Prepared(_) | Message::Voice | Message::Close => {}
         }
     }
 
@@ -602,7 +543,7 @@ impl Worker {
 
     fn persist(&mut self) -> Result<(), Trouble> {
         let saved = Saved {
-            secret: self.secret.to_bytes(),
+            secret: self.saves_secret.then(|| self.secret.to_bytes()),
             robots: self
                 .contacts
                 .iter()
@@ -667,10 +608,10 @@ impl Worker {
     fn relay_notices(&mut self, index: usize) {
         let status = self.contacts[index].robot.status.as_ref();
         let acknowledged = status.map(|status| status.notices);
-        if let Some(notices) = self.notices {
+        if let Some(notices) = self.notices.clone() {
             if acknowledged < Some(self.registry.revision()) {
                 let size = notices.len();
-                self.ask(index, Request::Notices { size }, false, notices)
+                self.ask(index, Request::Notices { size }, false, &notices)
                     .unwrap_or_default();
             }
         }
@@ -713,7 +654,8 @@ impl Worker {
                 if status.playing && !interrupt {
                     return Err(Trouble::Playing);
                 }
-                let file = self.library.read(fingerprint)?;
+                let package = self.library.files.read(fingerprint)?;
+                let file = package.bytes();
                 let request = Request::Install(Install {
                     id: game.clone(),
                     fingerprint: *fingerprint,
@@ -721,7 +663,7 @@ impl Worker {
                     expected: *expected,
                     interrupt,
                 });
-                self.ask(index, request, true, &file)
+                self.ask(index, request, true, file)
             }
             Plan::RemoveGame { game, expected, .. } => {
                 match status.game(game).map(|game| game.fingerprint) {
@@ -889,6 +831,14 @@ impl Worker {
                 self.plan(index, Plan::RemoveDevice { device, name });
                 Ok(())
             }
+            Command::Rehearse { robot } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::Rehearse, consent, &[])
+            }
+            Command::RestoreProtection { robot } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::RestoreProtection, consent, &[])
+            }
             Command::Import { path } => self.library.import(&PathBuf::from(path)),
             Command::Discard { fingerprint } => {
                 let planned = |change: &Change| matches!(&change.plan, Plan::Install { fingerprint: other, .. } if *other == fingerprint);
@@ -968,38 +918,17 @@ impl Worker {
                 let index = self.contact(robot)?;
                 self.ask(index, Request::Tune(game, settings), consent, &[])
             }
-            Command::PrepareVoice => self.models.prepare(),
+            Command::PrepareVoice => self.preparation.prepare(),
             Command::StopPreparing => {
-                self.models.stop();
+                self.preparation.stop();
                 Ok(())
             }
             Command::ImportVoice { paths } => {
                 let copies = Copies(paths.into_iter().map(PathBuf::from).collect());
-                self.models.import(copies)
+                self.preparation.import(copies)
             }
             Command::RetryVoice => {
                 self.desk.retry();
-                Ok(())
-            }
-            Command::Rehearse { robot } => {
-                let index = self.contact(robot)?;
-                let setup = self.status(index)?.setup();
-                let contact = &mut self.contacts[index];
-                if contact.rehearsing {
-                    return Err(Trouble::Busy);
-                }
-                contact.rehearsing = true;
-                contact.rehearsed = None;
-                let mut caller = Contact::new(contact.robot.clone());
-                let (secret, outbox) = (self.secret.clone(), self.outbox.clone());
-                let request = Request::Rehearse;
-                thread::spawn(move || {
-                    let envelope = Envelope { consent, request };
-                    let result = caller.exchange(&secret, &envelope, &[]);
-                    outbox
-                        .send(Message::Rehearsed(robot, setup, result))
-                        .is_ok()
-                });
                 Ok(())
             }
             Command::SetCalm { robot, calm } => {

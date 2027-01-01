@@ -4,7 +4,7 @@ import { useKeepAwake } from "expo-keep-awake";
 import { renderRouter } from "expo-router/testing-library";
 import { Alert, Linking } from "react-native";
 
-import type { RobotView, State, Status } from "../src/native/core";
+import type { State, Status } from "../src/native/core";
 import { colors } from "../src/theme";
 import { empty, publish, robot, sent, sheet, store, withRobot } from "./mayoli";
 
@@ -201,12 +201,8 @@ test("a game shows its facts before the transfer and never passes for a game che
 });
 
 test("an adult prepares the voice on this phone from the network or from files, then tries it", async () => {
-  const hosting = (
-    voice: State["voice"],
-    change: Partial<Status> = {},
-    rehearsal: RobotView["rehearsal"] = null,
-  ) => ({
-    ...withRobot({ rehearsal }, { host: 1, ...change }),
+  const hosting = (voice: State["voice"], change: Partial<Status> = {}) => ({
+    ...withRobot({}, { host: 1, ...change }),
     voice,
   });
   const { size } = empty.voice;
@@ -249,12 +245,12 @@ test("an adult prepares the voice on this phone from the network or from files, 
     { type: "authorize", robot: robot.key, host: 1, network: "lan", revision: 7 },
     { type: "rehearse", robot: robot.key },
   ]);
-  await publish(hosting(ready, { routes }, "running"));
+  await publish(hosting(ready, { routes, trial: "running" }));
   expect(screen.getByRole("button", { name: "Essai en cours…" })).toBeDisabled();
-  await publish(hosting(ready, { routes }, "passed"));
+  await publish(hosting(ready, { routes, trial: "passed" }));
   expect(screen.getByText(/Essai réussi/)).toBeOnTheScreen();
-  await publish(withRobot({}, { host: 2, routes }));
-  expect(screen.queryByRole("button", { name: "Tester" })).toBeNull();
+  await publish(hosting(ready, { routes, trial: { failed: "silent" } }));
+  expect(screen.getByRole("alert")).toHaveTextContent(/pas répondu à temps/);
 });
 
 test("a phone without enough memory guides the adult and keeps the robot settings", async () => {

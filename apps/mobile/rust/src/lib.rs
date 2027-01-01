@@ -2,10 +2,11 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use mayoli_host::{Cancel, Error, models};
+use mayoli_host::Error;
+use mayoli_host::models::{self, Models};
 use mayoli_modules::Package;
 use mayoli_setup::Trouble;
-use mayoli_setup::adult::{Adult, Catalog, Engines, Folders, Platform};
+use mayoli_setup::adult::{Adult, Catalog, Platform};
 
 uniffi::setup_scaffolding!();
 
@@ -80,10 +81,10 @@ impl Platform for Handset {
         self.0.changed(state.to_owned());
     }
 
-    fn download(&self, url: &str, file: &Path) -> Result<(), Trouble> {
-        let file = file.to_str().ok_or(Trouble::Storage)?.to_owned();
+    fn download(&self, url: &str, file: &Path) -> Result<(), Error> {
+        let file = file.to_str().ok_or(Error::Storage)?.to_owned();
         let downloaded = self.0.download(url.to_owned(), file);
-        downloaded.then_some(()).ok_or(Trouble::Download)
+        downloaded.then_some(()).ok_or(Error::Link)
     }
 
     fn stop_download(&self) {
@@ -99,20 +100,14 @@ impl Platform for Handset {
         mayoli_host::embedded::supported()
     }
 
-    #[cfg(not(feature = "voice"))]
-    fn runs_engines(&self) -> bool {
-        false
-    }
-
     #[cfg(feature = "voice")]
-    fn engines(&self, models: &Path, cancel: &Cancel) -> Result<Engines, Error> {
+    fn engines(
+        &self,
+        models: &Path,
+        cancel: &mayoli_host::Cancel,
+    ) -> Result<mayoli_setup::adult::Engines, Error> {
         let (speech, judge) = mayoli_host::embedded::load(models, cancel)?;
         Ok((Box::new(speech), Box::new(judge)))
-    }
-
-    #[cfg(not(feature = "voice"))]
-    fn engines(&self, _: &Path, _: &Cancel) -> Result<Engines, Error> {
-        Err(Error::Engine)
     }
 }
 
@@ -130,14 +125,13 @@ impl Mayoli {
         let catalog = Catalog {
             mayoli_key: Package::verify(QUIZ).map_err(Trouble::from)?.author_key(),
             game: QUIZ,
-            notices: NOTICES,
-            models: &models::ALL,
+            notices: NOTICES.map(Into::into),
+            models: Models {
+                folder: models.into(),
+                needed: models::ALL,
+            },
         };
-        let folders = Folders {
-            games: games.into(),
-            models: models.into(),
-        };
-        let adult = Adult::open(Arc::new(Handset(phone)), catalog, folders)?;
+        let adult = Adult::open(Arc::new(Handset(phone)), catalog, games.into())?;
         Ok(Arc::new(Self(adult)))
     }
 

@@ -12,7 +12,7 @@ const nativeModule = join(app, "modules/mayoli");
 const [command, ...options] = process.argv.slice(2);
 const offset = createHash("sha256").update(root).digest().readUInt16BE() % 1000;
 const metroPort = String(8100 + offset);
-const robotPort = String(47200 + offset);
+const robotPort = String(43201 + 2 * offset);
 const release = options.includes("--release");
 const profile = release ? "release" : "debug";
 

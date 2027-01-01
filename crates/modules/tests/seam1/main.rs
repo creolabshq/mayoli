@@ -5,6 +5,7 @@ mod continuity;
 mod proof;
 mod quiz;
 mod recalls;
+mod shelf;
 #[path = "../support/mod.rs"]
 pub mod support;
 #[path = "../../../core/tests/support/voice.rs"]

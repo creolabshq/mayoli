@@ -8,8 +8,8 @@ use mayoli_core::{CoreSnapshot, Event, HOST_DISCONNECTED, MicState, PhaseKind, S
 use mayoli_host::models::Model;
 use mayoli_host::{Cancel, Error, Judge, Transcriber, Transcript};
 use mayoli_modules::Hex;
-use mayoli_setup::adult::{Command, Engines, Rehearsal, RobotView, Stage};
-use mayoli_setup::{Network, Status, Trouble};
+use mayoli_setup::adult::{Command, Engines, Stage};
+use mayoli_setup::{HostTrouble, Network, Status, Trial, Trouble};
 use sha2::{Digest, Sha256};
 
 use crate::Result;
@@ -138,15 +138,15 @@ fn hosted_without_voice(phone: &Phone, home: &Home) -> Result {
 
 fn hosted(phone: &Phone, home: &Home) -> Result<Status> {
     hosted_without_voice(phone, home)?;
-    phone.status(home, |status| status.host_ready)
+    answers(phone, home)
 }
 
 fn rehearse(phone: &Phone, home: &Home) -> Result<Option<Trouble>> {
-    phone.ask(Command::Rehearse { robot: home.key() })?;
-    let robot = phone.robot(home, |robot| robot.rehearsal != Some(Rehearsal::Running))?;
-    let trouble = phone.state()?.trouble;
-    assert_eq!(robot.rehearsal.is_none(), trouble.is_some());
-    Ok(trouble)
+    Ok(phone.ask(Command::Rehearse { robot: home.key() })?.trouble)
+}
+
+fn answers(phone: &Phone, home: &Home) -> Result<Status> {
+    phone.status(home, |status| status.answering == Some(Network::Lan))
 }
 
 fn snapshot(home: &Home) -> Result<CoreSnapshot> {
@@ -211,7 +211,7 @@ fn a_phone_hosts_a_whole_quiz() -> Result {
     home.say("B")?;
     until(&home, |state| state.phase == PhaseKind::Resting)?;
     phone.wait(|state| !state.awake)?;
-    phone.status(&home, |status| status.host_ready)?;
+    answers(&phone, &home)?;
     Ok(())
 }
 
@@ -223,14 +223,13 @@ fn a_phone_hosts_one_game_at_a_time() -> Result {
     hosted(&phone, &bedroom)?;
     kitchen.event(Event::WakeGesture)?;
     answer(&kitchen, &[YES])?;
-    assert_eq!(rehearse(&phone, &bedroom)?, Some(Trouble::Busy));
     let status = phone.status(&bedroom, |status| status.host_trouble.is_some())?;
-    assert_eq!(status.host_trouble, Some(Trouble::Busy));
-    assert!(!status.host_ready);
-    assert_eq!(rehearse(&phone, &bedroom)?, Some(Trouble::Busy));
+    assert_eq!(status.host_trouble, Some(HostTrouble::Busy));
+    assert_eq!(status.answering, None);
+    assert_eq!(rehearse(&phone, &bedroom)?, Some(Trouble::Host));
 
     kitchen.event(Event::StopGesture)?;
-    let status = phone.status(&bedroom, |status| status.host_ready)?;
+    let status = answers(&phone, &bedroom)?;
     assert_eq!(status.host_trouble, None);
     Ok(())
 }
@@ -266,32 +265,12 @@ fn a_phone_without_the_game_hosts_it_once_the_adult_imports_it() -> Result {
     phone.ask(Command::Discard { fingerprint })?;
     let (robot, game) = (home.key(), "echo".to_owned());
     phone.ask(Command::ChooseNext { robot, game })?;
-    phone.status(&home, |status| status.host_trouble == Some(Trouble::Game))?;
+    phone.status(&home, |status| {
+        status.host_trouble == Some(HostTrouble::Game)
+    })?;
 
     import(&phone, &file)?;
-    phone.status(&home, |status| status.host_ready)?;
-    Ok(())
-}
-
-#[test]
-fn a_host_is_ready_only_for_the_game_it_confirmed() -> Result {
-    let (home, phone) = (Home::new()?, Phone::new()?);
-    home.joined_by(&phone)?;
-    let file = echo(1, 8, false)?;
-    import(&phone, &file)?;
-    for file in [QUIZ, &file] {
-        phone.ask(install(&home, file)?)?;
-    }
-    phone.installed(&home, "echo")?;
-    let link = authorize(&phone, &home, Network::Lan)?;
-    home.event(Event::HostReady(link))?;
-    phone.status(&home, |status| status.host_ready)?;
-
-    let (robot, game) = (home.key(), "echo".to_owned());
-    phone.ask(Command::ChooseNext { robot, game })?;
-    assert!(!phone.online(&home)?.host_ready);
-    home.event(Event::HostReady(link))?;
-    phone.status(&home, |status| status.host_ready)?;
+    answers(&phone, &home)?;
     Ok(())
 }
 
@@ -305,10 +284,10 @@ fn a_test_leaves_the_settings_free_and_only_vouches_for_the_setup_it_tried() -> 
     phone.ask(Command::Rehearse { robot })?;
     mind.begin_slow_work();
     let calm = phone.ask(Command::SetCalm { robot, calm: true })?;
-    assert!(calm.awake && calm.robots[0].rehearsal == Some(Rehearsal::Running));
+    assert!(calm.awake);
+    phone.status(&home, |status| status.trial == Some(Trial::Running))?;
     *lock(&mind.slow) = false;
-    let passed = |robot: &RobotView| robot.rehearsal == Some(Rehearsal::Passed);
-    phone.robot(&home, passed)?;
+    phone.status(&home, |status| status.trial == Some(Trial::Passed))?;
     phone.wait(|state| !state.awake)?;
     let host = phone.online(&home)?.host.ok_or(Trouble::Host)?;
     let network = Network::Lan;
@@ -319,15 +298,13 @@ fn a_test_leaves_the_settings_free_and_only_vouches_for_the_setup_it_tried() -> 
     })?;
     phone.status(&home, |status| !status.routes.lan)?;
     authorize(&phone, &home, network)?;
-    assert!(!passed(&phone.robot(&home, |_| true)?));
-    phone.status(&home, |status| status.host_ready)?;
+    assert_eq!(answers(&phone, &home)?.trial, None);
 
     *lock(&mind.slow) = true;
     phone.ask(Command::Rehearse { robot })?;
     mind.begin_slow_work();
     home.event(Event::WakeGesture)?;
-    let stopped = phone.wait(|state| state.trouble.is_some())?;
-    assert_eq!(stopped.trouble, Some(Trouble::Playing));
+    phone.status(&home, |status| status.playing && status.trial.is_none())?;
     *lock(&mind.slow) = false;
     assert_eq!(answer(&home, &[YES])?.phase, PhaseKind::InQuestion);
     Ok(())
@@ -339,7 +316,7 @@ fn withdrawing_one_route_cuts_the_turn_that_uses_it_at_once() -> Result {
     download(&phone)?;
     hosted(&phone, &home)?;
     authorize(&phone, &home, Network::Tailscale)?;
-    phone.status(&home, |status| status.host_ready)?;
+    answers(&phone, &home)?;
     home.event(Event::WakeGesture)?;
     answer(&home, &[YES])?;
     let mind = phone.vault.mind.clone();
@@ -421,19 +398,21 @@ fn a_phone_without_enough_memory_frees_the_voice_and_still_manages_the_robot() -
     *lock(&mind.free) = Some(1_400_000_000);
     download(&phone)?;
     hosted_without_voice(&phone, &home)?;
-    let full = Stage::Failed(Trouble::Memory);
+    let full = Stage::Failed(HostTrouble::Memory);
     phone.wait(|state| state.voice.stage == full)?;
-    phone.status(&home, |status| status.host_trouble == Some(Trouble::Memory))?;
+    let starved = |status: &Status| status.host_trouble == Some(HostTrouble::Memory);
+    phone.status(&home, starved)?;
     let robot = home.key();
-    assert_eq!(rehearse(&phone, &home)?, Some(Trouble::Memory));
+    assert_eq!(rehearse(&phone, &home)?, Some(Trouble::Host));
     phone.ask(Command::SetCalm { robot, calm: true })?;
     assert!(phone.online(&home)?.calm);
 
     *lock(&mind.free) = None;
     phone.ask(Command::RetryVoice)?;
-    phone.status(&home, |status| status.host_ready)?;
+    answers(&phone, &home)?;
     assert_eq!(rehearse(&phone, &home)?, None);
-    assert!(!phone.status(&home, |status| status.host_ready)?.playing);
+    phone.status(&home, |status| status.trial == Some(Trial::Passed))?;
+    assert!(!answers(&phone, &home)?.playing);
 
     home.event(Event::WakeGesture)?;
     answer(&home, &[YES])?;
@@ -456,7 +435,7 @@ fn a_phone_without_enough_memory_frees_the_voice_and_still_manages_the_robot() -
     home.say(RIGHT)?;
     phone.wait(|state| state.voice.stage == full)?;
     until(&home, |state| state.connected.is_none())?;
-    phone.status(&home, |status| status.host_trouble == Some(Trouble::Memory))?;
+    phone.status(&home, starved)?;
     Ok(())
 }
 
@@ -469,7 +448,7 @@ fn a_lack_of_memory_or_a_departure_interrupts_the_loading() -> Result {
     hosted_without_voice(&phone, &home)?;
     mind.begin_slow_work();
     *lock(&mind.free) = Some(0);
-    phone.wait(|state| state.voice.stage == Stage::Failed(Trouble::Memory))?;
+    phone.wait(|state| state.voice.stage == Stage::Failed(HostTrouble::Memory))?;
     mind.rests()?;
 
     *lock(&mind.free) = None;
@@ -479,7 +458,7 @@ fn a_lack_of_memory_or_a_departure_interrupts_the_loading() -> Result {
     assert_eq!((mind.working(), mind.loaded()), (0, 0));
     *lock(&mind.slow) = false;
     phone.set_visible(true)?;
-    phone.status(&home, |status| status.host_ready)?;
+    answers(&phone, &home)?;
     Ok(())
 }
 

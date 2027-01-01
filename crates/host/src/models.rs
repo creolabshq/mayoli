@@ -1,6 +1,7 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -57,6 +58,73 @@ impl Model {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct Models {
+    pub folder: PathBuf,
+    pub needed: &'static [Model],
+}
+
+fn size(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |file| file.len())
+}
+
+impl Models {
+    fn part(&self, model: &Model) -> PathBuf {
+        self.folder.join(format!("{}.part", model.name))
+    }
+
+    pub fn received(&self, model: &Model) -> u64 {
+        let stored = size(&self.folder.join(model.name));
+        stored.max(size(&self.part(model))).min(model.size)
+    }
+
+    pub fn missing(&self) -> Vec<&'static Model> {
+        self.needed
+            .iter()
+            .filter(|model| size(&self.folder.join(model.name)) != model.size)
+            .collect()
+    }
+
+    pub fn discard_damaged(&self) {
+        for model in self.needed {
+            let path = self.folder.join(model.name);
+            let damaged = size(&path) == model.size
+                && File::open(&path).is_ok_and(|file| model.verify(file).is_err());
+            if damaged {
+                drop(fs::remove_file(path));
+            }
+        }
+    }
+
+    pub fn store(
+        &self,
+        model: &Model,
+        wanted: &AtomicBool,
+        bring: impl FnOnce(&Path) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let still_wanted = || match wanted.load(Ordering::Acquire) {
+            true => Ok(()),
+            false => Err(Error::Interrupted),
+        };
+        still_wanted()?;
+        fs::create_dir_all(&self.folder).map_err(|_| Error::Storage)?;
+        let part = self.part(model);
+        if size(&part) != model.size {
+            bring(&part)?;
+            still_wanted()?;
+        }
+        let file = File::options().read(true).write(true).open(&part);
+        let file = file.map_err(|_| Error::Storage)?;
+        if let Err(error) = model.verify(&file) {
+            fs::remove_file(&part).map_err(|_| Error::Storage)?;
+            return Err(error);
+        }
+        file.sync_all().map_err(|_| Error::Storage)?;
+        still_wanted()?;
+        fs::rename(&part, self.folder.join(model.name)).map_err(|_| Error::Storage)
+    }
+}
+
 pub const WHISPER: Model = Model {
     name: "ggml-small.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.bin",
@@ -90,4 +158,4 @@ pub const LUTH: Model = Model {
     ],
 };
 
-pub const ALL: [Model; 3] = [WHISPER, SILERO, LUTH];
+pub const ALL: &[Model] = &[WHISPER, SILERO, LUTH];

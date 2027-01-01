@@ -1,7 +1,9 @@
 pub mod app;
 pub mod ear;
 pub mod engines;
+pub mod library;
 pub mod line;
+pub mod robot;
 pub mod session;
 pub mod settings;
 pub mod sound;

@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -8,16 +8,17 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use mayoli_core::{Event, VoiceLink};
+use mayoli_host::models::Models;
 use mayoli_host::{Cancel, Error};
 use mayoli_modules::Hex;
 use mayoli_setup::adult::{
-    Adult, Catalog, Command, Engines, Folders, Pairing, Platform, Reach, RobotView, State,
+    Adult, Catalog, Command, Engines, Pairing, Platform, Reach, RobotView, State,
 };
 use mayoli_setup::{Installed, Service, Status, Trouble};
 use tempfile::TempDir;
 
 use crate::Result;
-use crate::support::{Flash, Toy, WIFI_PASSWORD, lock, say};
+use crate::support::{Flash, Toy, VoiceDoor, WIFI_PASSWORD, lock, say};
 use crate::voice::{Mind, voice_models};
 
 pub const QUIZ: &[u8] = include_bytes!("../../../../modules/bebes-animaux/quiz.mayoli");
@@ -33,6 +34,7 @@ pub struct Home {
     pub toy: Toy,
     pub setup_wifi: Option<Service>,
     pub setup_address: SocketAddr,
+    voice: Option<VoiceDoor>,
     pub lan: Option<Service>,
     lan_address: SocketAddr,
 }
@@ -41,25 +43,31 @@ impl Home {
     pub fn new() -> Result<Self> {
         let (clock, flash) = (Arc::default(), Arc::<Mutex<Flash>>::default());
         let any = SocketAddr::from(([127, 0, 0, 1], 0));
-        let lan_address = std::net::TcpListener::bind(any)?.local_addr()?;
+        let lan = TcpListener::bind(any)?;
+        let lan_address = lan.local_addr()?;
+        let neighbours = || {
+            let voice = TcpListener::bind(any).ok()?;
+            let next = voice.local_addr().ok()?.port().checked_add(1)?;
+            let setup = TcpListener::bind((any.ip(), next)).ok()?;
+            Some((voice, setup))
+        };
+        let (voice, setup) = (0..50).find_map(|_| neighbours()).ok_or("ports")?;
         let toy = Toy::wake(
             Arc::clone(&clock),
             flash.clone(),
             lan_address,
             mayoli().verifying_key().to_bytes(),
         )?;
-        let mut home = Self {
+        Ok(Self {
             flash,
             clock,
-            toy,
-            setup_wifi: None,
-            setup_address: any,
-            lan: None,
+            setup_address: setup.local_addr()?,
+            setup_wifi: Some(Service::start(setup, toy.robot.clone())?),
+            voice: Some(VoiceDoor::open(toy.robot.clone(), voice)?),
+            lan: Some(Service::start(lan, toy.robot.clone())?),
             lan_address,
-        };
-        (home.setup_wifi, home.setup_address) = home.open_setup_wifi()?;
-        home.switch_on()?;
-        Ok(home)
+            toy,
+        })
     }
 
     pub fn restart(&mut self) -> Result {
@@ -75,6 +83,7 @@ impl Home {
 
     pub fn switch_off(&mut self) {
         self.setup_wifi = None;
+        self.voice = None;
         self.lan = None;
     }
 
@@ -173,24 +182,20 @@ impl Platform for Handset {
         drop(self.states.send(state.to_owned()));
     }
 
-    fn download(&self, url: &str, file: &Path) -> Result<(), Trouble> {
-        let received = std::fs::metadata(file).map_or(0, |file| file.len() as usize);
-        let part = lock(&self.vault.internet).pop().ok_or(Trouble::Download)?;
-        assert!(url.ends_with("voix.bin") || url.ends_with("jeu.bin"));
-        let mut bytes = std::fs::read(file).unwrap_or_default();
-        bytes.extend_from_slice(part);
-        assert_eq!(bytes.len(), received + part.len());
-        std::fs::write(file, bytes).map_err(|_| Trouble::Storage)
+    fn runs_engines(&self) -> bool {
+        !*lock(&self.vault.old)
     }
-
-    fn stop_download(&self) {}
 
     fn free_memory(&self) -> u64 {
         lock(&self.vault.mind.free).unwrap_or(u64::MAX)
     }
 
-    fn runs_engines(&self) -> bool {
-        !*lock(&self.vault.old)
+    fn download(&self, url: &str, file: &Path) -> Result<(), Error> {
+        let part = lock(&self.vault.internet).pop().ok_or(Error::Link)?;
+        assert!(url.ends_with("voix.bin") || url.ends_with("jeu.bin"));
+        let mut bytes = std::fs::read(file).unwrap_or_default();
+        bytes.extend_from_slice(part);
+        std::fs::write(file, bytes).map_err(|_| Error::Storage)
     }
 
     fn engines(&self, models: &Path, cancel: &Cancel) -> Result<Engines, Error> {
@@ -206,7 +211,7 @@ pub struct Phone {
     states: Receiver<String>,
     pub vault: Arc<Vault>,
     folder: Arc<TempDir>,
-    notices: Option<&'static [u8]>,
+    notices: Option<Arc<[u8]>>,
 }
 
 impl Phone {
@@ -215,15 +220,11 @@ impl Phone {
     }
 
     pub fn update(mut self, notices: Vec<u8>) -> Result<Self> {
-        self.notices = Some(Box::leak(notices.into_boxed_slice()));
+        self.notices = Some(notices.into());
         self.restart()
     }
 
-    fn open(
-        vault: Arc<Vault>,
-        folder: Arc<TempDir>,
-        notices: Option<&'static [u8]>,
-    ) -> Result<Self> {
+    fn open(vault: Arc<Vault>, folder: Arc<TempDir>, notices: Option<Arc<[u8]>>) -> Result<Self> {
         let (sender, states) = channel();
         let handset = Handset {
             vault: vault.clone(),
@@ -232,14 +233,13 @@ impl Phone {
         let catalog = Catalog {
             mayoli_key: mayoli().verifying_key().to_bytes(),
             game: QUIZ,
-            notices,
-            models: voice_models(),
+            notices: notices.clone(),
+            models: Models {
+                folder: folder.path().join("models"),
+                needed: voice_models(),
+            },
         };
-        let folders = Folders {
-            games: folder.path().join("games"),
-            models: folder.path().join("models"),
-        };
-        let adult = Adult::open(Arc::new(handset), catalog, folders)?;
+        let adult = Adult::open(Arc::new(handset), catalog, folder.path().join("games"))?;
         Ok(Self {
             adult: Some(adult),
             states,
@@ -253,7 +253,7 @@ impl Phone {
         if let Some(adult) = self.adult.take() {
             adult.close();
         }
-        Self::open(self.vault.clone(), self.folder.clone(), self.notices)
+        Self::open(self.vault.clone(), self.folder.clone(), self.notices.take())
     }
 
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<String> {

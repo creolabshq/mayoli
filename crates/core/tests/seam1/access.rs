@@ -1,7 +1,7 @@
 use mayoli_core::{
-    AccessEvent, Action, CodeId, Configuration, DeviceId, Event, HOST_NOT_READY, MicState,
-    OFFER_GAME, PhaseKind, Reauthenticated, Route, SpokenPrompt, StepNotice, TargetCapabilities,
-    VoiceLink,
+    AccessEvent, Action, CodeId, Configuration, DeviceId, Event, HOST_NOT_READY, HintPolicy,
+    MicState, OFFER_GAME, PhaseKind, QuizConfig, Reauthenticated, Route, SpokenPrompt, StepNotice,
+    TargetCapabilities, VoiceLink,
 };
 
 use crate::{CONTROLLER, LAN, SimulatedTarget, TAILSCALE, configure};
@@ -304,4 +304,30 @@ fn removing_a_device_ends_its_rights_and_its_game_but_keeps_the_others() {
     }));
     target.step(remove(SECOND));
     assert_eq!(target.core.access().host(), None);
+}
+
+#[test]
+fn another_game_takes_over_access_and_identifiers_only_at_rest() {
+    let mut target = SimulatedTarget::v1_robot();
+    let mut next = SimulatedTarget::unpaired(TargetCapabilities::full_robot());
+    target.boot_and_start_quiz();
+    let heard = target.active_listen_id();
+    assert!(!next.core.adopt(&mut target.core));
+    assert_eq!(target.active_listen_id(), heard);
+
+    target.step(Event::StopGesture);
+    target.settle_adapter();
+    let old = QuizConfig::v1_preset();
+    let config = QuizConfig::new(3, old.difficulty(), 1, 1, HintPolicy::Disabled).unwrap();
+    next.core.configure(config);
+    assert!(next.core.adopt(&mut target.core));
+    assert!(target.core.access().controllers().is_empty());
+    assert!(next.core.access().allows(LAN));
+    assert_eq!(next.snapshot().connected, None);
+    next.step(Event::HostReady(LAN));
+    next.boot_and_start_quiz();
+    assert!(next.active_listen_id() > heard);
+    assert_eq!(next.snapshot().total_questions, 3);
+    next.core.configure(old);
+    assert_eq!(next.core.config(), config);
 }

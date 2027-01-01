@@ -1,30 +1,37 @@
-use std::net::TcpStream;
+use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
-use mayoli_core::{Route, VoiceLink};
-use mayoli_host::line::{self, POLL, RETRY, greet, hang_up, host, lock, route_of};
-use mayoli_host::link::HostLink;
+use mayoli_host::line::{self, Attendance, Contact, Games, POLL, Place, attend, lock};
+use mayoli_host::link;
 use mayoli_host::{Cancel, Error, Host, Judge, Transcriber};
-use mayoli_modules::{Hex, Package};
 use x25519_dalek::StaticSecret;
 
-use super::{Message, Platform, dial};
-use crate::Trouble;
-use crate::channel::{Line, Purpose};
+use super::state::Stage;
+use super::{Message, Platform};
+use crate::PORT;
 
 type Ears = Box<dyn Transcriber + Send>;
 pub type Engines = (Ears, Box<dyn Judge + Send>);
-type Loaded = line::Engines<Ears, Mind>;
-type Service = line::Service<Ears, Mind>;
 
 const LOADED: u64 = 1_500_000_000;
 const RESERVE: u64 = 100_000_000;
 const ERASURE: Duration = Duration::from_secs(20);
+
+pub fn voice_place(address: &str) -> Place {
+    let Some((name, setup)) = address.rsplit_once(':') else {
+        return Place::Other(address.to_owned());
+    };
+    let port = setup.parse().unwrap_or(PORT);
+    let port = port.saturating_sub(PORT - link::PORT);
+    match name.parse::<IpAddr>() {
+        Ok(ip) if ip.is_loopback() => Place::ThisComputer((ip, port).into()),
+        _ => Place::Other(format!("{name}:{port}")),
+    }
+}
 
 struct Mind {
     judge: Box<dyn Judge + Send>,
@@ -43,134 +50,12 @@ impl Judge for Mind {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Call {
-    pub robot: Hex,
-    pub addresses: Vec<String>,
-    pub links: Vec<VoiceLink>,
-    pub game: Option<Hex>,
-}
-
-impl Call {
-    fn connect(&self, secret: &StaticSecret) -> Option<(Line, VoiceLink, HostLink)> {
-        self.addresses.iter().find_map(|address| {
-            let mut line = dial(address).ok()?;
-            let ip = line.stream().local_addr().ok()?.ip();
-            let route = match ip.is_loopback() {
-                true => Route::Lan,
-                false => route_of(ip)?,
-            };
-            let link = *self.links.iter().find(|link| link.route == route)?;
-            line.announce(Purpose::Voice).ok()?;
-            let host = greet(line.stream(), link, secret, &self.robot.0.into())?;
-            Some((line, link, host))
-        })
-    }
-}
-
-struct Wire {
-    open: AtomicBool,
-    call: Mutex<Call>,
-    held: Mutex<Option<(VoiceLink, TcpStream)>>,
-}
-
-impl Wire {
-    fn hold(&self, link: VoiceLink, stream: &TcpStream) -> bool {
-        let Ok(stream) = stream.try_clone() else {
-            return false;
-        };
-        *lock(&self.held) = Some((link, stream));
-        self.open.load(Ordering::Acquire) && lock(&self.call).links.contains(&link)
-    }
-
-    fn follow(&self, call: Call) {
-        let links = call.links.clone();
-        *lock(&self.call) = call;
-        self.cut(|link| !links.contains(link));
-    }
-
-    fn close(&self) {
-        self.open.store(false, Ordering::Release);
-        self.cut(|_| true);
-    }
-
-    fn cut(&self, unwanted: impl Fn(&VoiceLink) -> bool) {
-        if let Some((_, stream)) = lock(&self.held).take_if(|(link, _)| unwanted(link)) {
-            hang_up(&stream);
-        }
-    }
-
-    fn rest(&self) {
-        for _ in 0..RETRY.as_millis() / POLL.as_millis() {
-            if self.open.load(Ordering::Acquire) {
-                thread::sleep(POLL);
-            }
-        }
-    }
-}
-
-struct Seat {
-    robot: Hex,
-    game: Option<Hex>,
-    wire: Arc<Wire>,
-    service: Arc<Service>,
-}
-
-impl Drop for Seat {
-    fn drop(&mut self) {
-        self.wire.close();
-    }
-}
-
-impl Seat {
-    fn take(call: Call, service: Service, desk: Arc<Desk>) -> Self {
-        let seat = Self {
-            robot: call.robot,
-            game: call.game,
-            wire: Arc::new(Wire {
-                open: AtomicBool::new(true),
-                call: Mutex::new(call),
-                held: Mutex::default(),
-            }),
-            service: Arc::new(service),
-        };
-        let (wire, waiting) = (seat.wire.clone(), Arc::downgrade(&seat.service));
-        thread::spawn(move || {
-            while wire.open.load(Ordering::Acquire) {
-                let call = lock(&wire.call).clone();
-                if let Some((line, link, host_link)) = call.connect(&desk.secret) {
-                    let service = waiting.upgrade();
-                    if let Some(service) = service.filter(|_| wire.hold(link, line.stream())) {
-                        let ended = host(line.stream(), host_link, &service, &wire.open);
-                        if ended == Err(Error::OutOfMemory) {
-                            desk.run_out_of_memory();
-                            drop(desk.outbox.send(Message::Voice));
-                        }
-                    }
-                }
-                wire.rest();
-            }
-        });
-        seat
-    }
-}
-
 #[derive(Default)]
 struct Room {
     open: bool,
-    trouble: Option<Trouble>,
-    engines: Option<Arc<Loaded>>,
-    loading: Arc<Cancel>,
+    loading: Option<Arc<Cancel>>,
     memory: Weak<()>,
-    seats: Vec<Seat>,
-}
-
-impl Room {
-    fn clear(&mut self) {
-        self.seats.clear();
-        self.loading.interrupt();
-        self.engines = None;
-    }
+    visits: Vec<(Contact, Attendance)>,
 }
 
 pub(super) struct Erasure(Weak<()>);
@@ -184,19 +69,12 @@ impl Erasure {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Readiness {
-    Idle,
-    Loading,
-    Ready,
-    Failed(Trouble),
-}
-
 pub(super) struct Desk {
-    pub platform: Arc<dyn Platform>,
-    pub models: PathBuf,
-    pub secret: StaticSecret,
-    pub outbox: Sender<Message>,
+    platform: Arc<dyn Platform>,
+    models: PathBuf,
+    secret: StaticSecret,
+    outbox: Sender<Message>,
+    service: Arc<line::Service<Ears, Mind>>,
     room: Mutex<Room>,
 }
 
@@ -206,12 +84,14 @@ impl Desk {
         models: PathBuf,
         secret: StaticSecret,
         outbox: Sender<Message>,
+        games: Arc<dyn Games>,
     ) -> Self {
         Self {
             platform,
             models,
             secret,
             outbox,
+            service: Arc::new(line::Service::new(games)),
             room: Mutex::default(),
         }
     }
@@ -223,86 +103,87 @@ impl Desk {
     pub fn close(&self) -> Erasure {
         let mut room = lock(&self.room);
         room.open = false;
-        room.clear();
+        self.rest(&mut room);
         Erasure(room.memory.clone())
     }
 
     pub fn retry(&self) {
         let mut room = lock(&self.room);
-        room.clear();
-        room.trouble = None;
+        self.unload(&mut room, None);
     }
 
     pub fn run_out_of_memory(&self) {
         let mut room = lock(&self.room);
-        if room.engines.is_some() {
-            room.clear();
-            room.trouble = Some(Trouble::Memory);
+        if matches!(self.stage_in(&room), Stage::Loading | Stage::Ready) {
+            self.unload(&mut room, Some(Error::OutOfMemory));
         }
     }
 
-    pub fn has_failed(&self) -> bool {
-        matches!(self.readiness(), Readiness::Failed(_))
+    pub fn stage(&self) -> Stage {
+        self.stage_in(&lock(&self.room))
     }
 
-    pub fn readiness(&self) -> Readiness {
-        let room = lock(&self.room);
-        match (room.trouble, room.engines.as_deref().map(Loaded::get)) {
-            (Some(trouble), _) => Readiness::Failed(trouble),
-            (None, None) => Readiness::Idle,
-            (None, Some(None)) => Readiness::Loading,
-            (None, Some(Some(Ok(_)))) => Readiness::Ready,
-            (None, Some(Some(Err(error)))) => Readiness::Failed((*error).into()),
+    fn stage_in(&self, room: &Room) -> Stage {
+        match self.service.engines() {
+            None if room.loading.is_some() => Stage::Loading,
+            None => Stage::Stored,
+            Some(Ok(_)) => Stage::Ready,
+            Some(Err(error)) => Stage::Failed(error.into()),
         }
     }
 
-    pub fn serve(
-        self: &Arc<Self>,
-        calls: Vec<Call>,
-        game: impl Fn(Option<&Hex>) -> Option<Package<'static>>,
-    ) {
+    fn unload(&self, room: &mut Room, trouble: Option<Error>) {
+        room.visits.clear();
+        if let Some(loading) = room.loading.take() {
+            loading.interrupt();
+        }
+        self.service.replace(trouble.map(Err));
+    }
+
+    fn rest(&self, room: &mut Room) {
+        if matches!(self.stage_in(room), Stage::Failed(_)) {
+            room.visits.clear();
+        } else {
+            self.unload(room, None);
+        }
+    }
+
+    pub fn serve(self: &Arc<Self>, contacts: Vec<Contact>) {
         let mut room = lock(&self.room);
-        if calls.is_empty() {
-            return room.clear();
+        if contacts.is_empty() {
+            return self.rest(&mut room);
         }
-        if !room.open || room.trouble.is_some() {
+        if !room.open {
             return;
         }
-        let Some(engines) = room.engines.clone() else {
-            return self.load(&mut room);
-        };
-        match engines.get() {
-            Some(Err(_)) => {}
-            _ if self.platform.free_memory() < RESERVE => {
-                drop(room);
-                return self.run_out_of_memory();
+        match self.stage_in(&room) {
+            Stage::Stored => return self.load(&mut room),
+            Stage::Loading | Stage::Ready if self.platform.free_memory() < RESERVE => {
+                self.unload(&mut room, Some(Error::OutOfMemory));
             }
-            None => return,
-            Some(Ok(_)) => {}
+            Stage::Loading => return,
+            _ => {}
         }
-        room.seats.retain(|seat| {
-            let kept = |call: &Call| call.robot == seat.robot && call.game == seat.game;
-            calls.iter().any(kept)
-        });
-        for call in calls {
-            if let Some(seat) = room.seats.iter().find(|seat| seat.robot == call.robot) {
-                seat.wire.follow(call);
-            } else if let Some(game) = game(call.game.as_ref()) {
-                let service = Service {
-                    engines: engines.clone(),
-                    game,
-                };
-                room.seats.push(Seat::take(call, service, self.clone()));
+        room.visits.retain(|(known, _)| contacts.contains(known));
+        for contact in contacts {
+            if room.visits.iter().all(|(known, _)| *known != contact) {
+                let (secret, service) = (self.secret.clone(), self.service.clone());
+                let desk = self.clone();
+                let visit = attend(contact.clone(), secret, service, move |health| {
+                    if health == Err(Error::OutOfMemory) {
+                        desk.run_out_of_memory();
+                        drop(desk.outbox.send(Message::Voice));
+                    }
+                });
+                room.visits.push((contact, visit));
             }
         }
     }
 
     fn load(self: &Arc<Self>, room: &mut Room) {
-        let (engines, memory) = (Arc::new(Loaded::new()), Arc::new(()));
-        let loading = Arc::new(Cancel::default());
+        let (loading, memory) = (Arc::new(Cancel::default()), Arc::new(()));
         let previous = std::mem::replace(&mut room.memory, Arc::downgrade(&memory));
-        room.engines = Some(engines.clone());
-        room.loading = loading.clone();
+        room.loading = Some(loading.clone());
         let desk = self.clone();
         thread::spawn(move || {
             while previous.strong_count() > 0 {
@@ -319,8 +200,12 @@ impl Desk {
                 };
                 Host::new(speech, mind)
             });
-            drop(engines.set(host));
-            drop(engines);
+            let mut room = lock(&desk.room);
+            if loading.check().is_ok() {
+                room.loading = None;
+                desk.service.replace(Some(host));
+            }
+            drop(room);
             drop(desk.outbox.send(Message::Voice));
         });
     }

@@ -1,10 +1,12 @@
 use std::fmt;
 
 use mayoli_core::{DeviceId, Route, VoiceLink};
-use mayoli_modules::{Error, Hex, quiz::Settings};
+use mayoli_modules::{Block, Error, Hex, Slot, quiz::Settings};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use ts_rs::TS;
+
+const LONGEST_TITLE: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
@@ -36,11 +38,7 @@ pub enum Trouble {
     Launch,
     Planned,
     Host,
-    Busy,
-    Memory,
-    Engine,
     Models,
-    Game,
     Download,
     Processor,
 }
@@ -52,6 +50,16 @@ impl fmt::Display for Trouble {
 }
 
 impl std::error::Error for Trouble {}
+
+impl From<mayoli_host::Error> for Trouble {
+    fn from(error: mayoli_host::Error) -> Self {
+        match error {
+            mayoli_host::Error::Storage => Self::Storage,
+            mayoli_host::Error::InvalidModel => Self::Models,
+            _ => Self::Download,
+        }
+    }
+}
 
 impl From<Error> for Trouble {
     fn from(error: Error) -> Self {
@@ -76,25 +84,13 @@ impl From<Error> for Trouble {
     }
 }
 
-impl From<mayoli_host::Error> for Trouble {
-    fn from(error: mayoli_host::Error) -> Self {
-        use mayoli_host::Error::*;
-        match error {
-            Busy => Self::Busy,
-            OutOfMemory => Self::Memory,
-            InvalidModel => Self::Models,
-            Game => Self::Game,
-            Link => Self::Unreachable,
-            Engine | Interrupted | InvalidInput | Malformed => Self::Engine,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "camelCase")]
 pub enum Network {
+    #[serde(alias = "Lan")]
     Lan,
+    #[serde(alias = "Tailscale")]
     Tailscale,
 }
 
@@ -107,6 +103,46 @@ impl From<Network> for Route {
             Network::Tailscale => Self::Tailscale,
         }
     }
+}
+
+impl From<Route> for Network {
+    fn from(route: Route) -> Self {
+        match route {
+            Route::Lan => Self::Lan,
+            Route::Tailscale => Self::Tailscale,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "camelCase")]
+pub enum HostTrouble {
+    Busy,
+    Memory,
+    Models,
+    Game,
+    Silent,
+}
+
+impl From<mayoli_host::Error> for HostTrouble {
+    fn from(error: mayoli_host::Error) -> Self {
+        match error {
+            mayoli_host::Error::Busy => Self::Busy,
+            mayoli_host::Error::OutOfMemory => Self::Memory,
+            mayoli_host::Error::Game => Self::Game,
+            _ => Self::Models,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(rename_all = "camelCase")]
+pub enum Trial {
+    Running,
+    Passed,
+    Failed(HostTrouble),
 }
 
 pub(crate) fn voice_link(host: u16, network: Network) -> VoiceLink {
@@ -150,7 +186,7 @@ pub struct Routes {
 }
 
 impl Routes {
-    pub(crate) fn allows(self, network: Network) -> bool {
+    pub fn allows(self, network: Network) -> bool {
         match network {
             Network::Lan => self.lan,
             Network::Tailscale => self.tailscale,
@@ -175,6 +211,28 @@ pub struct Installed {
     pub blocked: Option<String>,
 }
 
+impl Installed {
+    pub fn of(slot: &Slot<'_>) -> Option<Self> {
+        let game = slot.active()?;
+        let manifest = game.manifest();
+        let short = |name: &str| name.chars().take(LONGEST_TITLE).collect();
+        Some(Self {
+            id: slot.id().to_owned(),
+            title: short(&manifest.title),
+            author: short(&manifest.author),
+            author_key: Hex(game.author_key()),
+            version: manifest.version,
+            fingerprint: Hex(game.fingerprint()),
+            settings: slot.settings().map(Settings::from),
+            blocked: slot.block().map(|block| match block {
+                Block::Recalled { reason } | Block::Incompatible { reason, .. } => {
+                    reason.to_owned()
+                }
+            }),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct Limits {
@@ -193,12 +251,9 @@ pub struct Status {
     pub routes: Routes,
     #[cfg_attr(test, ts(type = "number"))]
     pub revision: u64,
-    pub host_ready: bool,
-    #[serde(default)]
-    pub host_trouble: Option<Trouble>,
-    #[cfg_attr(test, ts(type = "string | null"))]
-    #[serde(default)]
-    pub voice_game: Option<Hex>,
+    pub answering: Option<Network>,
+    pub host_trouble: Option<HostTrouble>,
+    pub trial: Option<Trial>,
     pub listening: bool,
     pub playing: bool,
     pub alert: bool,
@@ -215,12 +270,6 @@ pub struct Status {
 impl Status {
     pub(crate) fn game(&self, id: &str) -> Option<&Installed> {
         self.games.iter().find(|game| game.id == id)
-    }
-
-    pub(crate) fn voice_links(&self) -> Vec<VoiceLink> {
-        let allowed = NETWORKS.into_iter().filter(|&n| self.routes.allows(n));
-        let link = |network| Some(voice_link(self.host?, network));
-        allowed.filter_map(link).collect()
     }
 }
 
@@ -245,6 +294,8 @@ pub(crate) enum Request {
         network: Network,
     },
     RemoveDevice(u16),
+    Rehearse,
+    RestoreProtection,
     Install(Install),
     RemoveGame {
         id: String,
@@ -257,7 +308,6 @@ pub(crate) enum Request {
     Notices {
         size: usize,
     },
-    Rehearse,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -276,11 +326,11 @@ impl Request {
             Self::Status
                 | Self::JoinWifi { .. }
                 | Self::Refuse(_)
+                | Self::Rehearse
                 | Self::Next(_)
                 | Self::Tune(..)
                 | Self::Calm(_)
                 | Self::Notices { .. }
-                | Self::Rehearse
         )
     }
 
@@ -291,7 +341,6 @@ impl Request {
                 | Self::Install(_)
                 | Self::RemoveGame { .. }
                 | Self::Notices { .. }
-                | Self::Rehearse
         )
     }
 }

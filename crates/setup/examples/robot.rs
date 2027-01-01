@@ -4,7 +4,7 @@ mod support;
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, stdin};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use mayoli_setup::adult::join_as_host;
 use mayoli_setup::robot::{Board, Robot};
 use mayoli_setup::{PORT, StaticSecret};
 
-use support::{Bench, Flash, Toy, WIFI_PASSWORD, lock, say};
+use support::{Bench, Flash, Toy, VoiceDoor, WIFI_PASSWORD, lock, say};
 
 const QUIZ: &[u8] = include_bytes!("../../../modules/bebes-animaux/quiz.mayoli");
 
@@ -81,7 +81,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let flash = Arc::new(Mutex::new(Flash::default()));
     let mut toy = Toy::wake(Arc::default(), flash.clone(), home, mayoli_key)?;
     let everywhere = SocketAddr::from(([0, 0, 0, 0], home.port()));
-    let mut service = Some(toy.listen(everywhere)?.0);
+    let voice = SocketAddr::from(([0, 0, 0, 0], home.port() - 1));
+    let open = |toy: &Toy| -> std::io::Result<_> {
+        let door = VoiceDoor::open(toy.robot.clone(), TcpListener::bind(voice)?)?;
+        Ok((toy.listen(everywhere)?.0, door))
+    };
+    let mut doors = Some(open(&toy)?);
     follow(&toy);
     println!("Robot simulé sur {home}. Mot de passe du Wi-Fi de la maison : {WIFI_PASSWORD}");
     println!(
@@ -113,13 +118,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             "silence" => robot.board().silent ^= true,
             "coupure" => {
                 drop(robot);
-                service = None;
+                doors = None;
             }
             "retour" => {
                 drop(robot);
-                drop(service.take());
+                drop(doors.take());
                 toy = Toy::wake(Arc::default(), flash.clone(), home, mayoli_key)?;
-                service = Some(toy.listen(everywhere)?.0);
+                doors = Some(open(&toy)?);
                 follow(&toy);
             }
             other => match other.split_once(' ') {

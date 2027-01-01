@@ -18,8 +18,9 @@ La clé privée, les robots et les changements prévus restent dans le trousseau
 Dans l’écran « Voix » d’un robot, l’adulte choisit ce téléphone, prépare la voix et l’IA, puis autorise un trajet.
 
 - **Préparer.** L’application affiche la taille des fichiers (1,76 Go), les télécharge ou les importe, puis vérifie leur SHA-256. Elle refuse avant le téléchargement un téléphone dont le processeur est trop ancien. Un téléchargement coupé reprend où il en était. Les fichiers restent hors des sauvegardes du système.
-- **Tester.** Le robot envoie une phrase synthétique par la liaison chiffrée, micro coupé. La voix et l’IA doivent répondre ensemble. L’essai existe seulement si un téléphone comprend la voix.
+- **Tester.** Le robot envoie une phrase synthétique par la liaison chiffrée, micro coupé. La voix et l’IA doivent répondre ensemble. L’essai sert aussi quand un ordinateur comprend la voix.
 - **Jouer.** L’application reste ouverte et garde l’écran allumé. Elle accepte une seule partie à la fois et répond « Hôte déjà occupé » aux autres robots.
+- **Joindre.** L’application appelle le robot sur son port voix, 47151. Le téléphone n’ouvre aucun port.
 - **Couper.** Verrouiller le téléphone ou quitter l’application coupe la liaison et efface le tour en cours. Le robot garde la partie. Au retour du même téléphone par le même trajet, elle reprend à la même question. Après 60 secondes, il faut un geste sur le robot.
 - **Mémoire.** Si la mémoire manque, l’application libère la voix et l’IA et guide l’adulte. Les réglages du robot restent disponibles.
 
@@ -43,7 +44,7 @@ pnpm android
 pnpm start
 ```
 
-- `pnpm robot` lance un robot simulé. Tapez `geste` pour obtenir un code, `ordinateur <code>` pour répondre à une invitation comme l’ordinateur du salon, ou `présence` puis `jouer` pour simuler une partie avec cet ordinateur. L’adresse affichée convient au simulateur iOS. Sur l’émulateur Android, remplacez `127.0.0.1` par `10.0.2.2`.
+- `pnpm robot` lance un robot simulé. Tapez `geste` pour obtenir un code, `ordinateur <code>` pour répondre à une invitation comme l’ordinateur du salon, ou `présence` puis `jouer` pour simuler une partie avec cet ordinateur. Il écoute la voix sur le port juste avant l’adresse affichée. Cette adresse convient au simulateur iOS. Sur l’émulateur Android, remplacez `127.0.0.1` par `10.0.2.2`.
 - `pnpm ios` produit `target/ios/Build/Products/Debug-iphonesimulator/Mayoli.app`.
 - `pnpm android` produit `apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk`.
 - `pnpm start` lance Metro au premier plan. L’application de développement (`expo-dev-client`) le trouve à l’ouverture. Arrêtez-le avec `Ctrl+C`, y compris sous Windows.

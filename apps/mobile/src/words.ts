@@ -1,4 +1,4 @@
-import type { Change, Network, RobotView, Status, Trouble } from "./native/core";
+import type { Change, HostTrouble, Network, RobotView, Status, Trouble } from "./native/core";
 
 export const troubles: Record<Trouble, string> = {
   unreachable: "Le robot ne répond pas. Vérifiez qu’il est allumé et sur le même Wi-Fi.",
@@ -28,16 +28,20 @@ export const troubles: Record<Trouble, string> = {
   launch: "Le jeu n’a pas démarré sur le robot. La version précédente reste en place.",
   planned: "Annulez d’abord l’installation prévue sur un robot.",
   host: "L’appareil qui comprend la voix ne répond pas. Ouvrez Mayoli dessus et gardez l’écran allumé.",
-  busy: "Hôte déjà occupé par une autre partie. Attendez la fin, puis réessayez.",
-  memory:
-    "L’appareil qui comprend la voix manque de mémoire. Fermez ses autres applications, puis réessayez. Sinon, choisissez un autre appareil. Vous pouvez toujours régler le robot.",
-  engine:
-    "La voix et l’IA n’ont pas démarré sur l’appareil choisi. Réessayez. Si cela recommence, choisissez un autre appareil.",
   models: "Un fichier de la voix ou de l’IA manque ou n’est pas le bon. Préparez-les à nouveau.",
-  game: "L’appareil qui comprend la voix n’a pas le même jeu que le robot. Importez-y ce jeu.",
   download: "Le téléchargement s’est arrêté. Vérifiez la connexion, puis reprenez.",
   processor:
     "Ce téléphone est trop ancien pour comprendre la voix. Choisissez un autre appareil. Vous pouvez toujours régler le robot.",
+};
+
+export const hostTroubles: Record<HostTrouble, string> = {
+  busy: "Hôte déjà occupé par une autre partie. Attendez la fin, puis réessayez.",
+  memory:
+    "L’appareil qui comprend la voix manque de mémoire. Fermez ses autres applications, puis réessayez. Sinon, choisissez un autre appareil. Vous pouvez toujours régler le robot.",
+  models:
+    "La voix et l’IA n’ont pas démarré sur l’appareil choisi. Préparez à nouveau ses fichiers. Si cela recommence, choisissez un autre appareil.",
+  game: "L’appareil qui comprend la voix n’a pas le même jeu que le robot. Importez-y ce jeu.",
+  silent: "L’appareil qui comprend la voix n’a pas répondu à temps. Réessayez.",
 };
 
 export const networks: Record<
@@ -71,7 +75,7 @@ export const reachText = ({ reach }: RobotView) =>
 export const voiceText = ({ alert, hostTrouble, listening, routes }: Status) => {
   if (alert) return "Voix coupée. Un adulte doit vérifier l’appareil qui comprend la voix.";
   if (listening) return "Mayoli écoute";
-  if (hostTrouble) return troubles[hostTrouble];
+  if (hostTrouble) return hostTroubles[hostTrouble];
   if (routes.lan || routes.tailscale)
     return "Micro autorisé. Il s’ouvre seulement quand Mayoli écoute.";
   return "Voix pas encore autorisée";

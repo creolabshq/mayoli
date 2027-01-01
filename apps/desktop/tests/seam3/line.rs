@@ -1,8 +1,8 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -10,15 +10,19 @@ use mayoli_core::{
     CoreSnapshot, CriticalIncident, DrawStrategy, GameVisibility, ListeningIndicator, MicState,
     PhaseKind, QUESTION_CAT, QUESTION_DOG, Route, TurnStageKind, VoiceLink,
 };
-use mayoli_desktop::line::{Dial, Door, Line, OpenDoor, Place, Service, Trouble, route_of};
-use mayoli_desktop::target::{GAME, INTEGRATED, Input, remote};
+use mayoli_desktop::library::GAME;
+use mayoli_desktop::line::{Dial, Door, Line, OpenDoor, Trouble};
+use mayoli_desktop::target::{Change, INTEGRATED, Input, remote};
+use mayoli_host::line::{Place, Service, route_of};
 use mayoli_host::link::{HostLink, PublicKey, StaticSecret};
 use mayoli_host::{Cancel, Error, Host, Judge, Transcriber, Transcript};
 use mayoli_modules::Package;
 
 use crate::game::Game;
+use crate::shelf::{Home, game as signed};
+use crate::ui::Agreeable;
 
-struct Ears;
+pub struct Ears;
 
 impl Transcriber for Ears {
     fn french(&mut self, pcm: &[i16], _: &Cancel) -> Result<Transcript, Error> {
@@ -30,9 +34,9 @@ impl Transcriber for Ears {
     }
 }
 
-struct Judgement {
-    asked: Sender<()>,
-    choices: Receiver<u8>,
+pub struct Judgement {
+    pub asked: Sender<()>,
+    pub choices: Receiver<u8>,
 }
 
 impl Judge for Judgement {
@@ -54,6 +58,7 @@ pub struct Computer<S, J> {
     host: StaticSecret,
     target: StaticSecret,
     door: Option<OpenDoor>,
+    home: Home,
 }
 
 fn package() -> Package<'static> {
@@ -67,16 +72,17 @@ fn listen(address: SocketAddr) -> TcpListener {
 impl<S: Transcriber + Send + 'static, J: Judge + Send + 'static> Computer<S, J> {
     pub fn new(link: VoiceLink, engines: Host<S, J>) -> Self {
         let listener = listen((Ipv4Addr::LOCALHOST, 0).into());
+        let home = Home::default();
+        let service = Service::new(home.library.clone());
+        service.load(|| Ok(engines)).unwrap();
         let mut computer = Self {
-            service: Arc::new(Service {
-                engines: Arc::new(OnceLock::from(Ok(engines))),
-                game: package(),
-            }),
+            service: Arc::new(service),
             address: listener.local_addr().unwrap(),
             link,
             host: StaticSecret::random(),
             target: StaticSecret::random(),
             door: None,
+            home,
         };
         computer.open(listener);
         computer
@@ -102,12 +108,11 @@ impl<S: Transcriber + Send + 'static, J: Judge + Send + 'static> Computer<S, J> 
             link: self.link,
             secret: self.target.clone(),
             host: PublicKey::from(&self.host),
-            game: package().fingerprint(),
         }
     }
 
-    fn engines(&self) -> &Host<S, J> {
-        self.service.engines.get().unwrap().as_ref().unwrap()
+    fn engines(&self) -> Arc<Host<S, J>> {
+        self.service.engines().unwrap().unwrap()
     }
 
     fn wait_until_free(&self) {
@@ -293,21 +298,55 @@ fn an_unknown_identity_route_or_game_is_refused() {
         },
         ..computer.dial()
     };
-    let other_game = Dial {
-        game: [0; 32],
-        ..computer.dial()
-    };
     for (dial, expected) in [
         (stranger, Trouble::Stranger),
         (detour, Trouble::Stranger),
-        (other_game, Trouble::Host(Error::Game)),
+        (computer.dial(), Trouble::Host(Error::Game)),
     ] {
         let mut game = visible();
+        if expected == Trouble::Host(Error::Game) {
+            game.send(Input::Manage(Change::Install(signed("autre", 1, 1))));
+            game.send(Input::Manage(Change::PlayNext("autre".to_owned())));
+        }
         let news = choose(&mut game, dial);
         assert_eq!(first_trouble(&news), expected);
         game.target.step(Duration::from_millis(50));
         assert_eq!(game.state().connected, None);
     }
+}
+
+#[test]
+fn a_test_phrase_checks_the_route_the_identity_and_both_engines() {
+    let computer = Scripted::new(INTEGRATED);
+    computer.choices.send(0).unwrap();
+    assert_eq!(computer.dial().rehearse(&package()), Ok(()));
+    let stranger = Dial {
+        host: PublicKey::from(&StaticSecret::random()),
+        ..computer.dial()
+    };
+    assert_eq!(stranger.rehearse(&package()), Err(Trouble::Stranger));
+    let unknown = Package::verify(signed("autre", 1, 1)).unwrap();
+    let refused = Err(Trouble::Host(Error::Game));
+    assert_eq!(computer.dial().rehearse(&unknown), refused);
+    let full = computer.service.load(|| Err(Error::OutOfMemory));
+    assert_eq!(full, Err(Error::OutOfMemory));
+    let refused = Err(Trouble::Host(Error::OutOfMemory));
+    assert_eq!(computer.dial().rehearse(&package()), refused);
+}
+
+#[test]
+fn a_host_serves_a_missing_game_as_soon_as_its_file_is_imported() {
+    let computer = Computer::new(INTEGRATED, Host::new(Ears, Agreeable));
+    let game = Package::verify(signed("autre", 1, 1)).unwrap();
+    let (inputs, _inbox) = channel();
+    let (health, news) = channel();
+    let _line = Line::open(computer.dial(), game.fingerprint(), inputs, move |state| {
+        health.send(state).unwrap_or_default();
+    });
+    let next = || news.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(next(), Err(Trouble::Host(Error::Game)));
+    computer.home.library.add(Arc::new(game)).unwrap();
+    assert!((0..5).any(|_| next().is_ok()));
 }
 
 #[test]
@@ -365,7 +404,7 @@ fn call(
         .unwrap();
     let (waiting, hello) = HostLink::initiate(host, &PublicKey::from(target), INTEGRATED).unwrap();
     stream.write_all(&hello).unwrap();
-    let mut answer = [0; 48];
+    let mut answer = [0; 80];
     stream.read_exact(&mut answer).unwrap();
     let (link, confirmation) = waiting.finish(&answer).unwrap();
     stream.write_all(&confirmation).unwrap();
@@ -381,14 +420,13 @@ fn a_voice_waits_until_the_host_confirms_its_game_again_after_a_release() {
         link: INTEGRATED,
         secret: target.clone(),
         host: PublicKey::from(&host),
-        game: package().fingerprint(),
     };
     let mut game = Game::open();
     game.start_quiz();
     game.say();
     let (action, recording) = game.target.devices().asked.pop().unwrap();
     let (inputs, inbox) = channel();
-    let line = Line::open(dial, inputs, |_| {});
+    let line = Line::open(dial, package().fingerprint(), inputs, |_| {});
     let (mut first, _) = call(&listener, &host, &target);
     assert!(matches!(
         inbox.recv_timeout(Duration::from_secs(5)),
@@ -403,7 +441,7 @@ fn a_voice_waits_until_the_host_confirms_its_game_again_after_a_release() {
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
     assert!(second.read(&mut [0]).is_err());
-    let presence = link.presence(Ok(package().fingerprint())).unwrap();
+    let presence = link.presence(Ok(())).unwrap();
     second.write_all(&presence).unwrap();
     assert_eq!(second.read(&mut [0]).unwrap(), 1);
 }
@@ -418,12 +456,11 @@ fn a_silent_host_loses_the_link_even_without_a_closed_connection() {
         link: INTEGRATED,
         secret: target.clone(),
         host: PublicKey::from(&host),
-        game: package().fingerprint(),
     };
     let mut game = visible();
     choose(&mut game, dial);
     let (mut stream, mut link) = call(&listener, &host, &target);
-    let presence = link.presence(Ok(package().fingerprint())).unwrap();
+    let presence = link.presence(Ok(())).unwrap();
     stream.write_all(&presence).unwrap();
     game.until(|state| state.connected == Some(INTEGRATED));
     game.until(|state| state.connected.is_none());

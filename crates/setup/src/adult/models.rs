@@ -1,73 +1,25 @@
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
 
+use mayoli_host::Error;
 use mayoli_host::line::POLL;
-use mayoli_host::models::Model;
+use mayoli_host::models::{Model, Models};
 
 use super::{Message, Platform};
 use crate::Trouble;
 
 const STOP_ATTEMPTS: u8 = 40;
 
-pub(super) struct Models {
+pub(super) struct Preparation {
     platform: Arc<dyn Platform>,
-    pub folder: PathBuf,
-    list: &'static [Model],
+    models: Models,
     outbox: Sender<Message>,
     job: Option<Arc<AtomicBool>>,
     wanted: bool,
-}
-
-fn length(path: &Path) -> u64 {
-    fs::metadata(path).map_or(0, |file| file.len())
-}
-
-fn verified(model: &Model, path: &Path) -> bool {
-    File::open(path).is_ok_and(|file| model.verify(file).is_ok())
-}
-
-fn draft(path: &Path) -> PathBuf {
-    path.with_extension("part")
-}
-
-fn keep(model: &Model, file: &Path, wanted: &AtomicBool) -> Result<(), Trouble> {
-    if !verified(model, &draft(file)) {
-        fs::remove_file(draft(file)).map_err(|_| Trouble::Storage)?;
-        return Err(Trouble::Models);
-    }
-    if !wanted.load(Ordering::Acquire) {
-        return Err(Trouble::Download);
-    }
-    fs::rename(draft(file), file).map_err(|_| Trouble::Storage)
-}
-
-fn fetch(
-    platform: &dyn Platform,
-    folder: &Path,
-    model: &Model,
-    wanted: &AtomicBool,
-) -> Result<(), Trouble> {
-    let file = folder.join(model.name);
-    if verified(model, &file) {
-        return Ok(());
-    }
-    let mut received = length(&draft(&file));
-    while received < model.size {
-        if !wanted.load(Ordering::Acquire) {
-            return Err(Trouble::Download);
-        }
-        platform.download(model.url, &draft(&file))?;
-        let more = length(&draft(&file));
-        if more <= received {
-            return Err(Trouble::Download);
-        }
-        received = more;
-    }
-    keep(model, &file, wanted)
 }
 
 pub(super) struct Copies(pub Vec<PathBuf>);
@@ -80,63 +32,79 @@ impl Drop for Copies {
     }
 }
 
-fn copy(list: &[Model], folder: &Path, source: &Path, wanted: &AtomicBool) -> Result<(), Trouble> {
-    let size = length(source);
-    let model = list
-        .iter()
-        .find(|model| model.size == size && verified(model, source))
-        .ok_or(Trouble::Models)?;
-    let file = folder.join(model.name);
-    if fs::rename(source, draft(&file)).is_err() {
-        fs::copy(source, draft(&file)).map_err(|_| Trouble::Storage)?;
-    }
-    keep(model, &file, wanted)
+fn fetch(platform: &dyn Platform, models: &Models, wanted: &AtomicBool) -> Result<(), Error> {
+    models.discard_damaged();
+    models.missing().into_iter().try_for_each(|model| {
+        models.store(model, wanted, |part| {
+            let mut received = models.received(model);
+            while received < model.size && wanted.load(Ordering::Acquire) {
+                platform.download(model.url, part)?;
+                let more = models.received(model);
+                if more <= received {
+                    return Err(Error::Link);
+                }
+                received = more;
+            }
+            Ok(())
+        })
+    })
 }
 
-impl Models {
-    pub fn open(
-        platform: Arc<dyn Platform>,
-        folder: PathBuf,
-        list: &'static [Model],
-        outbox: Sender<Message>,
-    ) -> Result<Self, Trouble> {
-        fs::create_dir_all(&folder).map_err(|_| Trouble::Storage)?;
-        Ok(Self {
+fn take_in(copies: &Copies, models: &Models, wanted: &AtomicBool) -> Result<(), Error> {
+    copies.0.iter().try_for_each(|copy| {
+        let size = fs::metadata(copy).map_or(0, |file| file.len());
+        let same = |model: &&Model| {
+            model.size == size && File::open(copy).is_ok_and(|file| model.verify(file).is_ok())
+        };
+        let model = models.needed.iter().find(same).ok_or(Error::InvalidModel)?;
+        models.store(model, wanted, |part| {
+            if fs::rename(copy, part).is_err() {
+                fs::copy(copy, part).map_err(|_| Error::Storage)?;
+            }
+            Ok(())
+        })
+    })
+}
+
+impl Preparation {
+    pub fn new(platform: Arc<dyn Platform>, models: Models, outbox: Sender<Message>) -> Self {
+        Self {
             platform,
-            folder,
-            list,
+            models,
             outbox,
             job: None,
             wanted: false,
-        })
+        }
     }
 
     pub fn size(&self) -> u64 {
-        self.list.iter().map(|model| model.size).sum()
+        self.models.needed.iter().map(|model| model.size).sum()
     }
 
     pub fn received(&self) -> u64 {
-        let received = |model: &Model| {
-            let file = self.folder.join(model.name);
-            length(&file).max(length(&draft(&file))).min(model.size)
-        };
-        self.list.iter().map(received).sum()
+        let needed = self.models.needed.iter();
+        needed.map(|model| self.models.received(model)).sum()
     }
 
     pub fn stored(&self) -> bool {
-        let stored = |model: &Model| length(&self.folder.join(model.name)) == model.size;
-        !self.preparing() && self.list.iter().all(stored)
+        !self.preparing() && self.platform.runs_engines() && self.models.missing().is_empty()
     }
 
     pub fn preparing(&self) -> bool {
         self.wanted || self.job.is_some()
     }
 
-    fn start(&mut self, work: impl FnOnce(&AtomicBool) -> Result<(), Trouble> + Send + 'static) {
+    fn start(
+        &mut self,
+        work: impl FnOnce(&Models, &AtomicBool) -> Result<(), Error> + Send + 'static,
+    ) {
         let wanted = Arc::new(AtomicBool::new(true));
         self.job = Some(wanted.clone());
-        let outbox = self.outbox.clone();
-        thread::spawn(move || outbox.send(Message::Prepared(work(&wanted))).is_ok());
+        let (models, outbox) = (self.models.clone(), self.outbox.clone());
+        thread::spawn(move || {
+            let prepared = work(&models, &wanted);
+            outbox.send(Message::Prepared(prepared)).is_ok()
+        });
     }
 
     fn check_processor(&self) -> Result<(), Trouble> {
@@ -148,25 +116,17 @@ impl Models {
         self.check_processor()?;
         self.wanted = true;
         if self.job.is_none() {
-            let (platform, folder, list) = (self.platform.clone(), self.folder.clone(), self.list);
-            self.start(move |wanted| {
-                list.iter()
-                    .try_for_each(|model| fetch(&*platform, &folder, model, wanted))
-            });
+            let platform = self.platform.clone();
+            self.start(move |models, wanted| fetch(&*platform, models, wanted));
         }
         Ok(())
     }
 
     pub fn import(&mut self, copies: Copies) -> Result<(), Trouble> {
         self.check_processor()?;
-        if self.preparing() {
-            return Err(Trouble::Busy);
+        if !self.preparing() {
+            self.start(move |models, wanted| take_in(&copies, models, wanted));
         }
-        let (folder, list) = (self.folder.clone(), self.list);
-        self.start(move |wanted| {
-            let mut paths = copies.0.iter();
-            paths.try_for_each(|path| copy(list, &folder, path, wanted))
-        });
         Ok(())
     }
 
@@ -197,12 +157,12 @@ impl Models {
         }
     }
 
-    pub fn finish(&mut self, result: Result<(), Trouble>) -> Result<(), Trouble> {
+    pub fn finish(&mut self, result: Result<(), Error>) -> Result<(), Trouble> {
         let job = self.job.take();
         if job.is_some_and(|job| !job.load(Ordering::Acquire)) {
             return Ok(());
         }
         self.wanted = false;
-        result
+        Ok(result?)
     }
 }

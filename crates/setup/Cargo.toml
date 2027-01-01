@@ -24,6 +24,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+mayoli-k151 = { workspace = true, features = ["link"] }
 sha2.workspace = true
 tempfile.workspace = true
 ts-rs.workspace = true

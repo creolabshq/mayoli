@@ -10,6 +10,7 @@ mod module;
 #[cfg(feature = "native")]
 pub mod native;
 
+pub use models::Model;
 pub use module::Module;
 
 use mayoli_core::{
@@ -31,6 +32,7 @@ pub enum Error {
     Malformed,
     Link,
     Game,
+    Storage,
 }
 
 impl fmt::Display for Error {
@@ -38,13 +40,14 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::Busy => "Hôte déjà occupé",
             Self::InvalidModel => "Modèle absent ou invalide",
-            Self::OutOfMemory => "Mémoire insuffisante. Libérez de la mémoire et réessayez.",
+            Self::OutOfMemory => "Mémoire insuffisante. Libérez de la mémoire et réessayez",
             Self::Engine => "Moteur local indisponible",
             Self::Interrupted => "Échange interrompu",
             Self::InvalidInput => "Entrée du tour invalide",
             Self::Malformed => "Décision illisible",
             Self::Link => "Échec de la liaison chiffrée",
             Self::Game => "L’hôte n’a pas le même jeu",
+            Self::Storage => "Enregistrement impossible",
         })
     }
 }

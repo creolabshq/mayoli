@@ -4,14 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use mayoli_core::LinkFailure;
 use mayoli_host::line::{POLL, lock};
 use mayoli_modules::Hex;
 
 use crate::Trouble;
 use crate::channel::{Channel, Line, Purpose};
-use crate::robot::{Board, Entry, Robot, Visit};
-use crate::wire::{Answer, Envelope, Request, Welcome};
+use crate::robot::{Board, Entry, Robot};
+use crate::wire::{Answer, Envelope, Welcome};
 
 const VISITORS: usize = 8;
 
@@ -100,16 +99,6 @@ fn visit<B: Board>(
             known.store(lock(robot).admitted(&key).is_ok(), Ordering::Release);
             session(channel, &key, robot)
         }
-        Purpose::Voice => {
-            let caller = lock(robot).voice_caller();
-            let (host, links) = caller.ok_or(Trouble::Access)?;
-            let visit = Visit::answer(line, &secret, &host, &links)?;
-            known.store(true, Ordering::Release);
-            lock(robot).receive_host(&visit)?;
-            let cause = attend(&visit, robot);
-            lock(robot).see_off(&visit, cause);
-            Ok(())
-        }
         purpose => {
             let (id, code) = lock(robot).take_attempt(purpose).unzip();
             let (mut channel, peer, name) =
@@ -127,20 +116,6 @@ fn visit<B: Board>(
                 Err(trouble) => Err(trouble),
             };
             channel.send(&admitted)
-        }
-    }
-}
-
-fn attend<B: Board>(visit: &Arc<Visit>, robot: &Mutex<Robot<B>>) -> LinkFailure {
-    loop {
-        let frame = match visit.read() {
-            Ok(frame) => frame,
-            Err(cause) => return cause,
-        };
-        let game = lock(robot).voice_game();
-        let heard = visit.understand(&frame, game);
-        if lock(robot).hear(visit, game, heard).is_err() {
-            return LinkFailure::Disconnected;
         }
     }
 }
@@ -189,10 +164,6 @@ fn answer<B: Board>(
         }
         None => Vec::new(),
     };
-    if matches!(envelope.request, Request::Rehearse) {
-        let outcome = lock(robot).rehearse()?;
-        outcome.recv().unwrap_or(Err(Trouble::Host))?;
-    }
     lock(robot)
         .execute(key, envelope.request, file)
         .map(|status| Answer::Status(Box::new(status)))

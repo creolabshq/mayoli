@@ -2,7 +2,6 @@
 import type { Change } from "./Change";
 import type { Offer } from "./Offer";
 import type { Reach } from "./Reach";
-import type { Rehearsal } from "./Rehearsal";
 import type { Status } from "./Status";
 
-export type RobotView = { key: string, address: string, reach: Reach, me: number | null, status: Status | null, changes: Array<Change>, offers: Array<Offer>, recallPending: boolean, rehearsal: Rehearsal | null, };
+export type RobotView = { key: string, address: string, reach: Reach, me: number | null, status: Status | null, changes: Array<Change>, offers: Array<Offer>, recallPending: boolean, };

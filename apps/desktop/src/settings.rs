@@ -1,33 +1,20 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use mayoli_core::Route;
+use mayoli_host::line::{Place, route_of};
 use mayoli_host::link::{PublicKey, StaticSecret};
+use mayoli_modules::Hex;
+pub use mayoli_setup::Network;
 use rune::credentials::{CredentialError, Credentials};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::line::{Dial, Place, route_of};
+use crate::line::Dial;
 use crate::target::remote;
 
 const SERVICE: &str = "mayoli";
 const ACCOUNT: &str = "desktop";
 const LONGEST_ADDRESS: usize = 253;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Network {
-    Lan,
-    Tailscale,
-}
-
-impl From<Network> for Route {
-    fn from(network: Network) -> Self {
-        match network {
-            Network::Lan => Self::Lan,
-            Network::Tailscale => Self::Tailscale,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity([u8; 32]);
@@ -49,6 +36,12 @@ impl Identity {
             .collect();
         (digits.len() == 64).then_some(())?;
         bytes.try_into().ok().map(Self)
+    }
+}
+
+impl From<Hex> for Identity {
+    fn from(key: Hex) -> Self {
+        Self(key.0)
     }
 }
 
@@ -82,6 +75,10 @@ impl Address {
             && !wrong_network;
         usable.then(|| Self(name.to_owned()))
     }
+
+    pub fn private(text: &str) -> Option<Self> {
+        Self::parse(text, Network::Lan).or_else(|| Self::parse(text, Network::Tailscale))
+    }
 }
 
 impl fmt::Display for Address {
@@ -96,11 +93,20 @@ pub struct Peer {
     pub network: Network,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loan {
+    pub robot: Hex,
+    pub address: Address,
+    pub network: Network,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     secret: Zeroizing<[u8; 32]>,
     pub host: Option<(Peer, Address)>,
     pub guest: Option<Peer>,
+    #[serde(default)]
+    pub loan: Option<Loan>,
 }
 
 impl Default for Settings {
@@ -109,6 +115,7 @@ impl Default for Settings {
             secret: Zeroizing::new(StaticSecret::random().to_bytes()),
             host: None,
             guest: None,
+            loan: None,
         }
     }
 }
@@ -139,14 +146,13 @@ impl Settings {
         Identity(PublicKey::from(&self.secret()).to_bytes())
     }
 
-    pub fn remote_host(&self, game: [u8; 32]) -> Option<Dial> {
+    pub fn remote_host(&self) -> Option<Dial> {
         let (peer, address) = self.host.as_ref()?;
         Some(Dial {
             place: Place::Other(address.to_string()),
             link: remote(peer.network.into()),
             secret: self.secret(),
             host: peer.identity.key(),
-            game,
         })
     }
 }

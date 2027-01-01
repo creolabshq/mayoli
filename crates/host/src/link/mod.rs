@@ -1,8 +1,10 @@
 mod wire;
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpStream;
 use std::num::NonZeroU64;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use mayoli_core::{
     Action, Core, Event, HostProposal, HostTurnRequest, ListenId, PhaseKind, QuestionId, ReplyId,
@@ -20,18 +22,23 @@ const BLOCK: usize = 320;
 const TAG: usize = 16;
 const HEADER: usize = 64;
 pub const FRAME: usize = HEADER + TAG;
+pub const PORT: u16 = 47_151;
+pub const PRESENCE_LIMIT: Duration = Duration::from_secs(6);
+pub const TRANSFER_LIMIT: Duration = Duration::from_secs(5);
+pub const DECISION_LIMIT: Duration = Duration::from_secs(60);
 type Hello = [u8; 48];
+type Welcome = [u8; 80];
 type Fingerprint = [u8; 32];
 
 pub struct HostLink {
     transport: TransportState,
     link: VoiceLink,
+    game: Fingerprint,
 }
 
 pub struct TargetLink {
     transport: TransportState,
     link: VoiceLink,
-    game: Option<Fingerprint>,
 }
 
 pub struct AwaitTarget(HandshakeState, VoiceLink);
@@ -145,6 +152,10 @@ impl Recording {
         }
     }
 
+    pub fn interrupted(&self) -> bool {
+        self.cancel.check().is_err()
+    }
+
     fn samples(&self) -> Result<MutexGuard<'_, Zeroizing<Vec<i16>>>, Error> {
         let samples = self.samples.lock().map_err(|_| Error::Engine)?;
         self.cancel.check()?;
@@ -189,6 +200,27 @@ impl From<snow::Error> for Error {
     }
 }
 
+pub fn deadlines(stream: &TcpStream, read: Duration) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(read))?;
+    stream.set_write_timeout(Some(TRANSFER_LIMIT))
+}
+
+pub fn announce(mut stream: impl Write, route: Route) -> Result<(), Error> {
+    let route = u8::from(route == Route::Tailscale);
+    stream.write_all(&[route]).map_err(|_| Error::Link)
+}
+
+pub fn announced(mut stream: impl Read) -> Result<Route, Error> {
+    let mut route = [0];
+    stream.read_exact(&mut route).map_err(|_| Error::Link)?;
+    match route {
+        [0] => Ok(Route::Lan),
+        [1] => Ok(Route::Tailscale),
+        _ => Err(Error::Link),
+    }
+}
+
 fn handshake<'a>(
     local: &'a StaticSecret,
     peer: &'a PublicKey,
@@ -198,8 +230,8 @@ fn handshake<'a>(
         return Err(Error::Link);
     }
     let prologue: &[u8] = match route {
-        Route::Lan => b"mayoli/voice/1/lan",
-        Route::Tailscale => b"mayoli/voice/1/tailscale",
+        Route::Lan => b"mayoli/voice/2/lan",
+        Route::Tailscale => b"mayoli/voice/2/tailscale",
     };
     Ok(Builder::new("Noise_KK_25519_ChaChaPoly_SHA256".parse()?)
         .prologue(prologue)
@@ -208,8 +240,9 @@ fn handshake<'a>(
 }
 
 impl AwaitTarget {
-    pub fn finish(mut self, answer: &Hello) -> Result<(HostLink, [u8; TAG]), Error> {
-        self.0.read_message(answer, &mut [])?;
+    pub fn finish(mut self, answer: &Welcome) -> Result<(HostLink, [u8; TAG]), Error> {
+        let mut game = [0; 32];
+        self.0.read_message(answer, &mut game)?;
         let mut state = self.0.into_transport_mode()?;
         let mut confirmation = [0; TAG];
         state.write_message(&[], &mut confirmation)?;
@@ -217,6 +250,7 @@ impl AwaitTarget {
             HostLink {
                 transport: state,
                 link: self.1,
+                game,
             },
             confirmation,
         ))
@@ -240,6 +274,10 @@ impl HostLink {
         let mut hello = [0; 48];
         state.write_message(&[], &mut hello)?;
         Ok((AwaitTarget(state, link), hello))
+    }
+
+    pub fn game(&self) -> Fingerprint {
+        self.game
     }
 
     pub fn receive(&mut self, mut stream: impl Read) -> Result<Capture, Error> {
@@ -303,10 +341,10 @@ impl HostLink {
         Ok(frame)
     }
 
-    pub fn presence(&mut self, game: Result<Fingerprint, Error>) -> Result<[u8; FRAME], Error> {
+    pub fn presence(&mut self, ready: Result<(), Error>) -> Result<[u8; FRAME], Error> {
         let mut frame = [0; FRAME];
         self.transport
-            .write_message(&wire::write_presence(game)?, &mut frame)?;
+            .write_message(&wire::write_presence(ready)?, &mut frame)?;
         Ok(frame)
     }
 }
@@ -316,25 +354,21 @@ impl TargetLink {
         self.link
     }
 
-    pub fn select(&mut self, game: Fingerprint) {
-        self.game = Some(game);
-    }
-
     pub fn accept(
         local: &StaticSecret,
         host: &PublicKey,
         link: VoiceLink,
+        game: Fingerprint,
         hello: &Hello,
-    ) -> Result<(AwaitHost, Hello), Error> {
+    ) -> Result<(AwaitHost, Welcome), Error> {
         let mut state = handshake(local, host, link.route)?.build_responder()?;
         state.read_message(hello, &mut [])?;
-        let mut answer = [0; 48];
-        state.write_message(&[], &mut answer)?;
+        let mut answer = [0; 80];
+        state.write_message(&game, &mut answer)?;
         Ok((
             AwaitHost(TargetLink {
                 transport: state.into_transport_mode()?,
                 link,
-                game: None,
             }),
             answer,
         ))
@@ -387,12 +421,8 @@ impl TargetLink {
     pub fn result(&mut self, frame: &[u8; FRAME]) -> Result<Event, Error> {
         let mut header = Zeroizing::new([0; HEADER]);
         self.transport.read_message(frame, header.as_mut())?;
-        if let Some(presence) = wire::presence(&header)? {
-            return if self.game == Some(presence?) {
-                Ok(Event::HostReady(self.link))
-            } else {
-                Err(Error::Game)
-            };
+        if let Some(ready) = wire::presence(&header)? {
+            return ready.map(|()| Event::HostReady(self.link));
         }
         wire::reply(&header, self.link)
     }

@@ -20,18 +20,16 @@ pub(crate) enum Purpose {
     Session,
     Controller,
     Host,
-    Voice,
 }
 
 impl Purpose {
-    const ALL: [Self; 4] = [Self::Session, Self::Controller, Self::Host, Self::Voice];
+    const ALL: [Self; 3] = [Self::Session, Self::Controller, Self::Host];
 
     fn prologue(self) -> &'static [u8] {
         match self {
             Self::Session => b"mayoli/setup/1/session",
             Self::Controller => b"mayoli/setup/1/controller",
             Self::Host => b"mayoli/setup/1/host",
-            Self::Voice => b"mayoli/setup/1/voice",
         }
     }
 }
@@ -51,10 +49,6 @@ impl Line {
         line.0.set_write_timeout(Some(PATIENCE)).map_err(offline)?;
         line.wait(PATIENCE)?;
         Ok(line)
-    }
-
-    pub fn stream(&self) -> &TcpStream {
-        &self.0
     }
 
     fn wait(&self, patience: Duration) -> Result<(), Trouble> {

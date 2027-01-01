@@ -1,12 +1,13 @@
-use mayoli_core::{Difficulty, questions_for_difficulty_count};
+use mayoli_core::{Difficulty, Route, questions_for_difficulty_count};
+use mayoli_host::line::{Contact, Place};
 use mayoli_modules::{Hex, quiz::Settings};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use ts_rs::TS;
 
-use super::voice::Readiness;
-use super::{Contact, Worker};
-use crate::wire::{Network, Status, Trouble};
+use super::Worker;
+use crate::hostname;
+use crate::wire::{HostTrouble, NETWORKS, Network, Status, Trial, Trouble};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -80,6 +81,14 @@ pub enum Command {
         robot: Hex,
         device: u16,
     },
+    Rehearse {
+        #[cfg_attr(test, ts(type = "string"))]
+        robot: Hex,
+    },
+    RestoreProtection {
+        #[cfg_attr(test, ts(type = "string"))]
+        robot: Hex,
+    },
     Import {
         path: String,
     },
@@ -132,10 +141,6 @@ pub enum Command {
         paths: Vec<String>,
     },
     RetryVoice,
-    Rehearse {
-        #[cfg_attr(test, ts(type = "string"))]
-        robot: Hex,
-    },
 }
 
 impl Command {
@@ -152,6 +157,7 @@ impl Command {
             },
             Self::Revoke { .. } => "Retirer un accord pour la voix",
             Self::RemoveDevice { .. } => "Retirer l’accès d’un appareil",
+            Self::RestoreProtection { .. } => "Rétablir la voix après un incident",
             Self::Install { .. } => "Installer un jeu",
             Self::RemoveGame { .. } => "Retirer un jeu",
             Self::Apply { .. } => "Appliquer un changement prévu",
@@ -160,6 +166,7 @@ impl Command {
             | Self::SetWifi { .. }
             | Self::SetAddress { .. }
             | Self::Refuse { .. }
+            | Self::Rehearse { .. }
             | Self::Import { .. }
             | Self::Discard { .. }
             | Self::Cancel { .. }
@@ -169,8 +176,7 @@ impl Command {
             | Self::PrepareVoice
             | Self::StopPreparing
             | Self::ImportVoice { .. }
-            | Self::RetryVoice
-            | Self::Rehearse { .. } => return None,
+            | Self::RetryVoice => return None,
         })
     }
 }
@@ -300,14 +306,6 @@ pub struct Offer {
     pub trouble: Option<Trouble>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS))]
-#[serde(rename_all = "camelCase")]
-pub enum Rehearsal {
-    Running,
-    Passed,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 #[serde(rename_all = "camelCase")]
@@ -321,7 +319,48 @@ pub struct RobotView {
     pub changes: Vec<Change>,
     pub offers: Vec<Offer>,
     pub recall_pending: bool,
-    pub rehearsal: Option<Rehearsal>,
+}
+
+pub(super) fn addresses(
+    robot: &Hex,
+    chosen: &str,
+    status: Option<&Status>,
+) -> impl Iterator<Item = String> {
+    let known = status.and_then(|status| status.address.clone());
+    [known, Some(chosen.to_owned()), Some(hostname(robot))]
+        .into_iter()
+        .flatten()
+}
+
+impl RobotView {
+    pub(super) fn is_host(&self) -> bool {
+        let host = self.status.as_ref().and_then(|status| status.host);
+        host.is_some() && host == self.me
+    }
+
+    pub fn voice_contact(&self, place: impl Fn(&str) -> Place) -> Option<Contact> {
+        let status = self.status.as_ref();
+        let status = status.filter(|_| self.is_host() && self.reach != Reach::Removed)?;
+        let host = status.host?;
+        let open = |network: &Network| {
+            let withdrawal = Plan::Revoke {
+                host,
+                network: *network,
+            };
+            status.routes.allows(*network)
+                && self.changes.iter().all(|change| change.plan != withdrawal)
+        };
+        let routes: Vec<_> = NETWORKS.into_iter().filter(open).map(Route::from).collect();
+        let mut places: Vec<_> = addresses(&self.key, &self.address, Some(status))
+            .map(|address| place(&address))
+            .collect();
+        places.dedup();
+        (!routes.is_empty()).then_some(Contact {
+            robot: self.key,
+            places,
+            routes,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,7 +380,7 @@ pub enum Stage {
     Stored,
     Loading,
     Ready,
-    Failed(Trouble),
+    Failed(HostTrouble),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,7 +409,7 @@ pub struct State {
 impl State {
     pub(super) fn of(worker: &Worker) -> Self {
         let library = worker.library.sheets(&worker.registry);
-        let robots = worker
+        let robots: Vec<_> = worker
             .contacts
             .iter()
             .enumerate()
@@ -399,30 +438,19 @@ impl State {
                     offers: library.iter().filter_map(offer).collect(),
                     recall_pending: status.map_or(0, |status| status.notices)
                         < worker.registry.revision(),
-                    rehearsal: if contact.rehearsing {
-                        Some(Rehearsal::Running)
-                    } else {
-                        let tried = contact.rehearsed;
-                        let passed = tried.is_some() && tried == status.map(Status::setup);
-                        passed.then_some(Rehearsal::Passed)
-                    },
                 }
             })
             .collect();
-        let preparing = worker.models.preparing();
-        let stage = match worker.desk.readiness() {
-            _ if preparing => Stage::Preparing,
-            _ if !worker.models.stored() => Stage::Missing,
-            Readiness::Idle => Stage::Stored,
-            Readiness::Loading => Stage::Loading,
-            Readiness::Ready => Stage::Ready,
-            Readiness::Failed(trouble) => Stage::Failed(trouble),
+        let preparation = &worker.preparation;
+        let stage = match worker.desk.stage() {
+            _ if preparation.preparing() => Stage::Preparing,
+            _ if !preparation.stored() => Stage::Missing,
+            stage => stage,
         };
-        let hosts_a_turn = |(index, contact): (usize, &Contact)| {
-            let playing = |status: &Status| status.playing;
-            let playing = contact.robot.status.as_ref().is_some_and(playing);
-            worker.is_host(index) && (playing || contact.rehearsing)
-        };
+        let busy = |status: &Status| status.playing || status.trial == Some(Trial::Running);
+        let hosts_a_turn =
+            |robot: &RobotView| robot.is_host() && robot.status.as_ref().is_some_and(busy);
+        let awake = stage == Stage::Preparing || robots.iter().any(hosts_a_turn);
         let questions = |level| questions_for_difficulty_count(level) as u8;
         Self {
             robots,
@@ -437,10 +465,10 @@ impl State {
             },
             voice: Voice {
                 stage,
-                received: worker.models.received(),
-                size: worker.models.size(),
+                received: preparation.received(),
+                size: preparation.size(),
             },
-            awake: preparing || worker.contacts.iter().enumerate().any(hosts_a_turn),
+            awake,
         }
     }
 }

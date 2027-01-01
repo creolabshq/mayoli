@@ -61,9 +61,9 @@ export const status = {
   host: 2,
   routes: { lan: false, tailscale: false },
   revision: 7,
-  hostReady: false,
+  answering: null,
   hostTrouble: null,
-  voiceGame: null,
+  trial: null,
   listening: false,
   playing: false,
   alert: false,
@@ -86,7 +86,6 @@ export const robot = {
   changes: [],
   offers: [{ fingerprint: sheet.fingerprint, installed: false, trouble: null }],
   recallPending: false,
-  rehearsal: null,
 } satisfies RobotView;
 
 export const empty = {

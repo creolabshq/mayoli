@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use support::{LAN, TAILSCALE};
 
 const LOCAL_HOST: DeviceId = DeviceId(7);
+const GAME: [u8; 32] = [7; 32];
 
 pub(super) fn connect(link: VoiceLink) -> (HostLink, TargetLink) {
     let host = StaticSecret::random();
@@ -17,7 +18,7 @@ pub(super) fn connect(link: VoiceLink) -> (HostLink, TargetLink) {
     };
     let (pending, hello) = HostLink::initiate(&host, &PublicKey::from(&target), local).unwrap();
     let (waiting, answer) =
-        TargetLink::accept(&target, &PublicKey::from(&host), link, &hello).unwrap();
+        TargetLink::accept(&target, &PublicKey::from(&host), link, GAME, &hello).unwrap();
     let (remote, confirm) = pending.finish(&answer).unwrap();
     (remote, waiting.finish(&confirm).unwrap())
 }
@@ -34,11 +35,12 @@ fn the_two_pinned_identities_and_the_route_must_match() {
         (&target, &host, TAILSCALE),
     ] {
         assert!(matches!(
-            TargetLink::accept(local, &PublicKey::from(remote), link, &hello),
+            TargetLink::accept(local, &PublicKey::from(remote), link, GAME, &hello),
             Err(Error::Link)
         ));
     }
-    let (waiting, _) = TargetLink::accept(&target, &PublicKey::from(&host), LAN, &hello).unwrap();
+    let (waiting, _) =
+        TargetLink::accept(&target, &PublicKey::from(&host), LAN, GAME, &hello).unwrap();
     assert!(matches!(waiting.finish(&[0; 16]), Err(Error::Link)));
 }
 
@@ -354,30 +356,25 @@ fn pause_commands_retry_on_the_authenticated_link_without_a_quiz_turn() {
 }
 
 #[test]
-fn an_authenticated_presence_confirms_the_host_only_for_the_same_game() {
+fn the_target_names_its_game_and_each_presence_counts_once() {
     let (mut host, mut target) = connect(LAN);
-    let game = [7; 32];
-    let unselected = host.presence(Ok(game)).unwrap();
-    assert_eq!(target.result(&unselected), Err(Error::Game));
-    target.select(game);
+    assert_eq!(host.game(), GAME);
     for _ in 0..2 {
-        let frame = host.presence(Ok(game)).unwrap();
+        let frame = host.presence(Ok(())).unwrap();
         assert_eq!(target.result(&frame), Ok(Event::HostReady(LAN)));
         assert_eq!(target.result(&frame), Err(Error::Link));
     }
-    let other = host.presence(Ok([8; 32])).unwrap();
-    assert_eq!(target.result(&other), Err(Error::Game));
 }
 
 #[test]
 fn a_host_that_cannot_play_reports_why() {
     let (mut host, mut target) = connect(LAN);
-    target.select([7; 32]);
     for error in [
         Error::Busy,
         Error::InvalidModel,
         Error::OutOfMemory,
         Error::Engine,
+        Error::Game,
     ] {
         let frame = host.presence(Err(error)).unwrap();
         assert_eq!(target.result(&frame), Err(error));

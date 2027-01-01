@@ -9,7 +9,7 @@ import {
 } from "../../../native/core";
 import { RobotScreen } from "../../../robot";
 import { Action, Alert, Button, Card, Heading, Muted, Strong, Text } from "../../../ui";
-import { fileSize, networks, troubles, voiceText } from "../../../words";
+import { fileSize, hostTroubles, networks, voiceText } from "../../../words";
 
 const Host = ({ robot, status }: { robot: RobotView; status: Status }) => (
   <Card>
@@ -77,9 +77,9 @@ const Missing = ({ received, size }: Omit<VoiceState, "stage">) => (
   </>
 );
 
-const nextStep = ({ routes, voiceGame }: Status) => {
+const nextStep = ({ next, routes }: Status) => {
   if (!routes.lan && !routes.tailscale) return "Autorisez maintenant la voix ci-dessous.";
-  if (!voiceGame) return "Installez maintenant un jeu sur le robot.";
+  if (!next) return "Installez maintenant un jeu sur le robot.";
   return "Le chargement commence quand le robot répond.";
 };
 
@@ -107,7 +107,7 @@ const Preparation = ({ status }: { status: Status }) => {
       )}
       {typeof stage === "object" && (
         <>
-          <Alert>{troubles[stage.failed]}</Alert>
+          <Alert>{hostTroubles[stage.failed]}</Alert>
           {stage.failed === "models" ? (
             <>
               <Action command={{ type: "prepareVoice" }} label="Préparer à nouveau" main />
@@ -123,10 +123,9 @@ const Preparation = ({ status }: { status: Status }) => {
 };
 
 const Trial = ({ robot, status }: { robot: RobotView; status: Status }) => {
-  const { devices, routes } = status;
-  const host = devices.find(({ id }) => id === status.host);
-  if (!host?.controller || (!routes.lan && !routes.tailscale)) return null;
-  const running = robot.rehearsal === "running";
+  const { host, playing, routes, trial } = status;
+  if (host === null || (!routes.lan && !routes.tailscale)) return null;
+  const running = trial === "running";
   return (
     <Card>
       <Heading>Essai</Heading>
@@ -134,12 +133,11 @@ const Trial = ({ robot, status }: { robot: RobotView; status: Status }) => {
         Le robot envoie une phrase synthétique à l’appareil choisi et attend sa réponse. Le micro
         reste coupé.
       </Text>
-      {robot.rehearsal === "passed" && (
-        <Strong>Essai réussi. La voix et l’IA répondent au robot.</Strong>
-      )}
+      {trial === "passed" && <Strong>Essai réussi. La voix et l’IA répondent au robot.</Strong>}
+      {trial !== null && typeof trial === "object" && <Alert>{hostTroubles[trial.failed]}</Alert>}
       <Action
         command={{ type: "rehearse", robot: robot.key }}
-        disabled={running || status.playing}
+        disabled={running || playing}
         label={running ? "Essai en cours…" : "Tester"}
       />
     </Card>

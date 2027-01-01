@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -9,6 +9,8 @@ use std::time::Duration;
 use mayoli_core::{
     Action, ActionFailure, DrawStrategy, Event, HostTurnRequest, SpokenPrompt, TargetCapabilities,
 };
+use mayoli_host::line::hang_up;
+use mayoli_k151::robot::VoiceLine;
 use mayoli_modules::{Error, Package};
 use mayoli_setup::robot::{Board, File, Heard, Profile, Robot, Stored};
 use mayoli_setup::{Service, Trouble};
@@ -249,5 +251,63 @@ impl Toy {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
         Ok((Service::start(listener, self.robot.clone())?, address))
+    }
+}
+
+pub struct Radio {
+    pub streams: Mutex<Option<Vec<TcpStream>>>,
+    pub visits: AtomicUsize,
+    closed: AtomicBool,
+}
+
+pub struct VoiceDoor {
+    pub address: SocketAddr,
+    pub radio: Arc<Radio>,
+    porter: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl Drop for VoiceDoor {
+    fn drop(&mut self) {
+        self.radio.closed.store(true, Ordering::Release);
+        self.cut();
+        drop(TcpStream::connect(self.address));
+        self.porter.take().map(JoinHandle::join);
+    }
+}
+
+impl VoiceDoor {
+    pub fn open(robot: Arc<Mutex<Robot<Bench>>>, listener: TcpListener) -> io::Result<Self> {
+        let address = listener.local_addr()?;
+        let radio = Arc::new(Radio {
+            streams: Mutex::new(Some(Vec::new())),
+            visits: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        });
+        let (line, waves) = (Arc::new(VoiceLine::new(robot)), radio.clone());
+        let porter = Some(thread::spawn(move || {
+            for stream in listener.incoming() {
+                if waves.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let stream = stream?;
+                if let Some(streams) = &mut *lock(&waves.streams) {
+                    streams.push(stream.try_clone()?);
+                    waves.visits.fetch_add(1, Ordering::AcqRel);
+                    let line = line.clone();
+                    thread::spawn(move || line.serve(&stream));
+                }
+            }
+            Ok(())
+        }));
+        Ok(Self {
+            address,
+            radio,
+            porter,
+        })
+    }
+
+    pub fn cut(&self) {
+        let streams = lock(&self.radio.streams).take();
+        streams.iter().flatten().for_each(hang_up);
     }
 }
