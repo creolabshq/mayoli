@@ -502,7 +502,7 @@ impl<B: Board> Robot<B> {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.shelves.iter().all(|shelf| at_rest(&shelf.slot))
+        self.unfinished.is_none() && self.shelves.iter().all(|shelf| at_rest(&shelf.slot))
     }
 
     fn tick(&mut self) {

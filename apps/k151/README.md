@@ -347,7 +347,8 @@ fermeture tout de suite et un silence après six secondes au plus.
 ### 8. Rappeler un jeu hors ligne
 
 Personne n’a gardé la graine de la clé de rappel de développement. Pour cet essai, créer une
-clé locale qui ne quitte pas l’ordinateur et **ne jamais la publier**. `$ESSAI` est un dossier privé, vide et hors du dépôt.
+clé locale qui ne quitte pas l’ordinateur et **ne jamais la publier**. `$ESSAI` est un dossier vide,
+sur un volume privé chiffré et hors du dépôt. Même si l’essai s’arrête avant la fin, faire l’étape 7.
 
 ```bash
 set -e
@@ -364,16 +365,19 @@ cp "$ESSAI/1.list" "$avis/list"
 
 Le robot et Rune refusent de démarrer si la liste enregistrée vient d’une autre clé. Il faut donc
 changer leur stockage en même temps que la clé. Sur chaque ordinateur, fermer Rune et déplacer
-`games/recalls` du dossier de l’app vers un dossier privé. Sur le robot, copier la zone de Mayoli,
-puis l’effacer après autorisation. La copie contient la clé du robot et le mot de passe du Wi-Fi.
+`games/recalls` du dossier de l’app vers un dossier privé. Mettre le robot en mode téléchargement,
+copier la zone de Mayoli, puis l’effacer après autorisation. La copie contient la clé du robot et le
+mot de passe du Wi-Fi. Ne pas redémarrer avant d’avoir écrit le firmware de l’étape 1.
 
 ```bash
-"${robot[@]}" read-flash 0xE10000 0x1F0000 "$ESSAI/zone.bin"
-"${robot[@]}" erase-region 0xE10000 0x1F0000
+"${robot[@]}" read-flash 0xE10000 0x1F0000 "$ESSAI/zone.bin" &&
+  test "$(wc -c < "$ESSAI/zone.bin")" -eq $((0x1F0000)) &&
+  "${robot[@]}" verify-flash 0xE10000 "$ESSAI/zone.bin" &&
+  "${robot[@]}" erase-region 0xE10000 0x1F0000
 ```
 
-1. Compiler Rune et le firmware avec ces deux fichiers. Après autorisation, écrire ce firmware.
-   Associer deux ordinateurs, choisir le premier comme hôte et installer B.
+1. Compiler Rune et le firmware avec ces deux fichiers. Après autorisation, écrire ce firmware et
+   redémarrer. Associer deux ordinateurs, choisir le premier comme hôte et installer B.
 2. Signer une liste de révision 2 qui [rappelle l’empreinte de B](../../crates/modules/README.md#rappels-et-incompatibilités).
    La copier de même dans `list`, puis compiler une deuxième version de Rune pour le second ordinateur.
 3. Couper Internet pour toute la maison. Isoler le second ordinateur et y ouvrir sa version. Le rappel
@@ -382,8 +386,9 @@ puis l’effacer après autorisation. La copie contient la clé du robot et le m
    coupé, et le second ordinateur doit afficher la confirmation.
 5. Redémarrer le robot sans réseau. B doit rester bloqué. Rétablir le réseau local et jouer au quiz.
 6. Rouvrir Rune sur le premier ordinateur, qui envoie la révision 1. B doit rester bloqué.
-7. Remettre les fichiers avec `git checkout apps/desktop/assets/recalls`. Après autorisation, réécrire
-   le firmware normal, puis la zone avec `"${robot[@]}" write-flash 0xE10000 "$ESSAI/zone.bin"`. Sur chaque
+7. Remettre les fichiers avec `git checkout apps/desktop/assets/recalls`. En mode téléchargement et après
+   autorisation, réécrire le firmware normal, puis la zone avec
+   `"${robot[@]}" write-flash 0xE10000 "$ESSAI/zone.bin"`. Redémarrer seulement ensuite. Sur chaque
    ordinateur, fermer Rune et remettre le `games/recalls` d’origine. Vérifier que tout démarre,
    puis supprimer `$ESSAI`.
 
