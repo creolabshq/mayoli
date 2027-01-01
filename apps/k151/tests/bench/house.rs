@@ -46,8 +46,10 @@ pub struct Room {
     pub blind: bool,
     pub sign: Option<ListeningIndicator>,
     pub page: Option<Page>,
+    pub dark: bool,
     pub hotspot: Option<(String, String)>,
     pub wifi: Option<Wifi>,
+    pub stubborn_wifi: bool,
     pub home: Option<SocketAddr>,
     pub mic: bool,
     pub mic_setup_ms: u64,
@@ -152,6 +154,9 @@ impl Hardware for Toy {
     fn say(&mut self, clip: Vec<u8>) -> Result<(), Fault> {
         let mut room = lock(&self.room);
         assert!(!room.mic);
+        if room.speaking {
+            return Err(Fault::Hardware);
+        }
         room.speaking = true;
         room.said.push(clip);
         Ok(())
@@ -160,6 +165,9 @@ impl Hardware for Toy {
     fn show_page(&mut self, page: &Page) -> Result<(), Fault> {
         let mut room = lock(&self.room);
         assert!(!room.mic);
+        if room.dark {
+            return Err(Fault::Hardware);
+        }
         (room.sign, room.page) = (Some(ListeningIndicator::MicOff), Some(page.clone()));
         Ok(())
     }
@@ -179,7 +187,11 @@ impl Hardware for Toy {
     }
 
     fn join(&mut self, wifi: Option<&Wifi>) -> Result<(), Fault> {
-        lock(&self.room).wifi = wifi.cloned();
+        let mut room = lock(&self.room);
+        if room.stubborn_wifi {
+            return Err(Fault::Hardware);
+        }
+        room.wifi = wifi.cloned();
         Ok(())
     }
 

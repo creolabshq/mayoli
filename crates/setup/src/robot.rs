@@ -7,7 +7,8 @@ use std::io;
 use mayoli_core::{
     Access, AccessEvent, Action, CODE_LIFETIME_MS, CodeId, Configuration, Core, CriticalIncident,
     DeviceId, DrawStrategy, Event, HeadMotion, LinkFailure, ListenId, MicState, PhaseKind,
-    QuizConfig, Reauthenticated, Route, StepNotice, StepOutput, TargetCapabilities, VoiceLink,
+    QuizConfig, Reauthenticated, Route, StepNotice, StepOutput, TargetCapabilities, TurnStageKind,
+    VoiceLink,
 };
 use mayoli_modules::{Block, Error, Hex, Package, Registry, Slot, Target, quiz::Settings};
 use serde::{Deserialize, Serialize};
@@ -219,7 +220,7 @@ fn playing(slot: &Slot<'_>) -> bool {
 }
 
 fn at_rest(slot: &Slot<'_>) -> bool {
-    !playing(slot) && slot.active_core().is_some()
+    !playing(slot) && slot.snapshot().stage == TurnStageKind::Idle && slot.active_core().is_some()
 }
 
 fn only_stops(action: &Action) -> bool {
@@ -500,6 +501,10 @@ impl<B: Board> Robot<B> {
         self.playing_slot().is_some_and(playing)
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.shelves.iter().all(|shelf| at_rest(&shelf.slot))
+    }
+
     fn tick(&mut self) {
         let clock = Event::TimeAdvanced {
             now_ms: self.board.now_ms(),
@@ -560,7 +565,7 @@ impl<B: Board> Robot<B> {
                 self.tell_gate(event);
                 return self.follow_gate();
             }
-            Event::WakeGesture if self.shelves.iter().all(|shelf| at_rest(&shelf.slot)) => {
+            Event::WakeGesture if self.is_idle() => {
                 self.current.clone_from(&self.record.next);
                 self.trial = self.trial.filter(|trial| *trial != Trial::Running);
             }
@@ -1024,9 +1029,6 @@ impl<B: Board> Robot<B> {
 
     fn install(&mut self, by: u16, install: &Install, file: Vec<u8>) -> Result<(), Trouble> {
         self.check_install(install)?;
-        if self.is_playing() {
-            self.stop_games()?;
-        }
         let id = &install.id;
         let mut slot = Slot::new(
             id,
@@ -1044,10 +1046,10 @@ impl<B: Board> Robot<B> {
         if *self.record.authors.get(id).unwrap_or(&author) != author {
             return Err(Trouble::Author);
         }
+        self.stop_games()?;
         self.board
             .store(File::Staged(id), &file)
             .map_err(|_| Trouble::Storage)?;
-        self.stop_games()?;
         self.brief(&mut slot);
         let by = Reauthenticated(DeviceId(by));
         let launched = slot.install(by, file, |game, action| self.board.perform(game, action));

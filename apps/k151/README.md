@@ -153,9 +153,9 @@ sur la carte.
 | Élément | Octets |
 | --- | ---: |
 | Quiz signé embarqué | 2 980 653 |
-| **`mayoli.bin`** | **5 037 152** |
+| **`mayoli.bin`** | **5 037 600** |
 | Place dans un slot (`0x4f0000`) | 5 177 344 |
-| Reste | 140 192 |
+| Reste | 139 744 |
 
 La place manque vite. Garder `opt-level = "z"`, `lto = "fat"` et le quiz dans un `static`.
 Un `const` le copierait à chaque emploi.
@@ -268,7 +268,8 @@ invalide la série pour le calcul des budgets et l’autorisation des moteurs.
   Seul le cœur valide la commande pour l’écoute en cours. Vérifier que la
   reprise conserve la question et que l’arrêt termine le jeu.
 - Envoyer `x` pour simuler une copie imprévue. Vérifier l’alerte adulte sur USB,
-  l’arrêt du banc et le retrait de la voix. Toute panne
+  l’arrêt du banc et le retrait de la voix. Le vrai robot garde l’alerte : l’app doit
+  l’afficher et refuser la voix jusqu’à la vérification de l’adulte. Toute panne
   du repère d’écoute déclenche aussi une alerte. Le banc ne signale jamais
   automatiquement `ProtectionRestored`. Vérifier localement la correction
   avant tout redémarrage et demander un nouvel accord avant un nouvel essai.
@@ -313,7 +314,8 @@ fermeture tout de suite et un silence après six secondes au plus.
 3. Refaire ces quatre essais avec Tailscale. Noter le délai entre la coupure et la ligne
    `connected: None` pour chaque trajet.
 4. Dire « pause ». Dire « reprends » à 29 s et vérifier la reprise. Recommencer sans parler et
-   vérifier le micro coupé à 30 s.
+   vérifier le micro coupé à 30 s. Recommencer en changeant un réglage dans l’app à 30 s. L’écriture
+   en flash retarde la coupure : noter ce retard.
 5. Couper le Wi-Fi. Garder la main sur la tête une seconde pendant une question, puis une écoute.
 6. Couper le Wi-Fi. Garder un doigt sur l’écran deux secondes pendant une écoute. Redémarrer et
    vérifier que la voix reste retirée jusqu’à un nouvel accord dans l’app.
@@ -360,6 +362,16 @@ echo '{ "revision": 1, "recalls": [], "incompatibilities": [] }' > "$ESSAI/1.jso
 cp "$ESSAI/1.list" "$avis/list"
 ```
 
+Le robot et Rune refusent de démarrer si la liste enregistrée vient d’une autre clé. Il faut donc
+changer leur stockage en même temps que la clé. Sur chaque ordinateur, fermer Rune et déplacer
+`games/recalls` du dossier de l’app vers un dossier privé. Sur le robot, copier la zone de Mayoli,
+puis l’effacer après autorisation. La copie contient la clé du robot et le mot de passe du Wi-Fi.
+
+```bash
+"${robot[@]}" read-flash 0xE10000 0x1F0000 "$ESSAI/zone.bin"
+"${robot[@]}" erase-region 0xE10000 0x1F0000
+```
+
 1. Compiler Rune et le firmware avec ces deux fichiers. Après autorisation, écrire ce firmware.
    Associer deux ordinateurs, choisir le premier comme hôte et installer B.
 2. Signer une liste de révision 2 qui [rappelle l’empreinte de B](../../crates/modules/README.md#rappels-et-incompatibilités).
@@ -370,8 +382,10 @@ cp "$ESSAI/1.list" "$avis/list"
    coupé, et le second ordinateur doit afficher la confirmation.
 5. Redémarrer le robot sans réseau. B doit rester bloqué. Rétablir le réseau local et jouer au quiz.
 6. Rouvrir Rune sur le premier ordinateur, qui envoie la révision 1. B doit rester bloqué.
-7. Remettre les fichiers avec `git checkout apps/desktop/assets/recalls`, supprimer `$ESSAI`,
-   puis réécrire le firmware normal après autorisation.
+7. Remettre les fichiers avec `git checkout apps/desktop/assets/recalls`. Après autorisation, réécrire
+   le firmware normal, puis la zone avec `"${robot[@]}" write-flash 0xE10000 "$ESSAI/zone.bin"`. Sur chaque
+   ordinateur, fermer Rune et remettre le `games/recalls` d’origine. Vérifier que tout démarre,
+   puis supprimer `$ESSAI`.
 
 ### 9. Première partie d’un enfant
 

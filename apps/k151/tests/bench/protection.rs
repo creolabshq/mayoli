@@ -11,7 +11,7 @@ use mayoli_setup::{Network, Routes, StaticSecret};
 
 use crate::computer::{Computer, Relay};
 use crate::house::{BOTH, HEAD, House, SCREEN};
-use crate::journey::{answer, lend_voice, start_quiz, with_voice};
+use crate::journey::{answer, start_quiz, with_voice};
 use crate::phone::{House as _, Phone, QUIZ, Result, authorize, invite};
 
 #[test]
@@ -168,6 +168,47 @@ fn a_local_reset_needs_a_confirmation_then_forgets_every_device_and_the_wifi() -
 }
 
 #[test]
+fn a_reset_that_nobody_could_read_or_watch_to_the_end_erases_nothing() -> Result {
+    let (house, phone) = House::adopted()?;
+    house.beat();
+    house.room().dark = true;
+    house.hold(BOTH, 10_100);
+    house.room().dark = false;
+    house.hold(BOTH, 3_100);
+    assert!(house.room().wifi.is_some());
+
+    house.beat();
+    house.hold(BOTH, 10_100);
+    assert_eq!(house.room().page, Some(Page::Reset));
+    house.room().touched = BOTH;
+    house.beat();
+    house.room().blind = true;
+    house.jump_to(house.now() + 3_000);
+    house.room().blind = false;
+    house.beat();
+    assert_eq!(house.room().page, None);
+    assert!(house.room().wifi.is_some());
+    assert_eq!(phone.online(&house)?.devices.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_reset_closes_the_temporary_wifi_and_leaves_the_home_as_soon_as_possible() -> Result {
+    let (house, _phone) = House::adopted()?;
+    house.beat();
+    assert!(house.room().hotspot.is_some());
+    house.room().stubborn_wifi = true;
+    house.hold(BOTH, 10_100);
+    house.hold(BOTH, 3_100);
+    assert_eq!(house.room().hotspot, None);
+    assert!(house.room().wifi.is_some());
+    house.room().stubborn_wifi = false;
+    house.beat();
+    assert_eq!(house.room().wifi, None);
+    Ok(())
+}
+
+#[test]
 fn only_the_approved_host_answers_and_each_route_needs_its_own_consent() -> Result {
     let (house, phone) = House::adopted()?;
     let mut computer = Computer::default();
@@ -216,9 +257,15 @@ fn a_microphone_that_stays_open_raises_an_alert_and_is_closed_as_soon_as_possibl
     house.wave();
     house.room().jammed_mic = false;
     house.until_house(|house| !house.room().mic);
-    assert!(phone.status(&house, |status| status.alert)?.alert);
-    let links = lend_voice(&house, &Phone::new()?, Network::Lan, &[QUIZ]);
-    assert!(links.is_err());
+    let status = phone.status(&house, |status| status.alert)?;
+    let refused = phone.ask(Command::Authorize {
+        robot: house.key(),
+        host: status.host.ok_or("no host")?,
+        network: Network::Lan,
+        revision: status.revision,
+    })?;
+    assert!(refused.trouble.is_some(), "{refused:?}");
+    assert_eq!(phone.online(&house)?.routes, Routes::default());
     Ok(())
 }
 

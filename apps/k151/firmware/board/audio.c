@@ -82,7 +82,8 @@ esp_err_t k151_audio_read(int16_t *pcm, uint16_t *peak) {
     esp_err_t status = i2s_channel_read(rx, block, sizeof block, &read, 25);
     bool complete = status == ESP_OK && read == BLOCK;
     for (size_t i = 0; complete && i < FRAMES; ++i) {
-        pcm[i] = (block[2 * i] + block[2 * i + 1]) / 2;
+        int16_t left = block[2 * i], right = block[2 * i + 1];
+        pcm[i] = abs(left) >= INT16_MAX ? left : abs(right) >= INT16_MAX ? right : (left + right) / 2;
         int level = abs(pcm[i]);
         if (level > *peak) *peak = level;
     }

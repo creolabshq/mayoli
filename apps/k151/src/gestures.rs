@@ -49,6 +49,11 @@ impl Gestures {
         }
     }
 
+    pub fn ask(&mut self, now: u64) {
+        self.question_until = Some(now + QUESTION_MS);
+        self.touch = Touch::Spent;
+    }
+
     fn recognize(&mut self, now: u64, Controls { head, screen }: Controls) -> Option<Gesture> {
         let held = |since: u64| now.saturating_sub(since);
         match self.touch {
@@ -80,7 +85,6 @@ impl Gestures {
                 None
             }
             Touch::Both { since, .. } if head && screen && held(since) >= ASK_RESET_MS => {
-                self.question_until = Some(now + QUESTION_MS);
                 self.spend(Gesture::AskReset)
             }
             Touch::Both {
@@ -111,6 +115,9 @@ impl Gestures {
         Controls { head, screen }: Controls,
         until: u64,
     ) -> Option<Gesture> {
+        if now >= until {
+            return self.close_question(Gesture::CancelReset);
+        }
         match self.touch {
             Touch::Spent if head || screen => {}
             Touch::Spent => self.touch = Touch::Up,
@@ -118,7 +125,6 @@ impl Gestures {
                 if now.saturating_sub(since) >= CONFIRM_RESET_MS {
                     return self.close_question(Gesture::ConfirmReset);
                 }
-                return None;
             }
             Touch::Both { .. } => return self.close_question(Gesture::CancelReset),
             _ if head && screen => {
@@ -126,14 +132,10 @@ impl Gestures {
                     since: now,
                     stopped: true,
                 };
-                return None;
             }
             _ => {}
         }
-        if now < until {
-            return None;
-        }
-        self.close_question(Gesture::CancelReset)
+        None
     }
 
     fn close_question(&mut self, answer: Gesture) -> Option<Gesture> {

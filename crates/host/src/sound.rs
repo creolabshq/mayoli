@@ -49,6 +49,7 @@ pub struct Ear {
     noise: f32,
     loud: usize,
     quiet: usize,
+    waited: usize,
     stage: Stage,
 }
 
@@ -73,6 +74,7 @@ impl Ear {
             noise: LOUDEST_FIRST_NOISE,
             loud: 0,
             quiet: 0,
+            waited: 0,
             stage: Stage::Waiting,
         })
     }
@@ -113,8 +115,9 @@ impl Ear {
             Stage::Waiting => {
                 self.speech.keep_last(self.frame * (LEAD_IN + ONSET));
                 self.measured = self.speech.samples.len();
-                if self.quiet >= NO_ANSWER {
-                    self.quiet = 0;
+                self.waited += 1;
+                if self.waited >= NO_ANSWER && self.loud == 0 {
+                    self.waited = 0;
                     return Some(Hearing::Silence);
                 }
             }

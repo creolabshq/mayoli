@@ -204,6 +204,21 @@ fn a_cut_transfer_leaves_the_first_game_playable_until_its_update_arrives_whole(
 }
 
 #[test]
+fn an_installation_interrupts_the_invitation_to_play() -> Result {
+    let (house, phone) = (House::new()?, Phone::new()?);
+    house.room().long_speech = true;
+    house.beat();
+    house.adopt(&phone)?;
+    assert!(house.room().speaking);
+    house.room().long_speech = false;
+    import(&phone, A)?;
+    assert_eq!(phone.ask(install(&house, A)?)?.trouble, None);
+    phone.installed(&house, "echo")?;
+    assert!(!house.room().speaking);
+    Ok(())
+}
+
+#[test]
 fn imported_games_never_get_the_room_of_the_supplied_quiz() -> Result {
     let (house, phone) = House::adopted()?;
     let quiz = phone.installed(&house, "bebes-animaux")?;

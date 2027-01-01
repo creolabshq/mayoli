@@ -34,6 +34,14 @@ fn a_quiet_room_counts_as_no_answer() {
 }
 
 #[test]
+fn short_noises_never_keep_the_microphone_open() {
+    let mut ear = Ear::new(RATE).unwrap();
+    let room = [tone(960, 0.002), tone(40, 0.3)].concat();
+    assert_eq!(ear.hear(room.repeat(7)), None);
+    assert_eq!(ear.hear(room.repeat(2)), Some(Hearing::Silence));
+}
+
+#[test]
 fn steady_noise_neither_counts_as_speech_nor_prolongs_an_answer() {
     let mut ear = Ear::new(RATE).unwrap();
     assert_eq!(ear.hear(tone(8_100, 0.015)), Some(Hearing::Silence));

@@ -21,7 +21,11 @@ fn recognized(touches: Touches) -> Vec<Gesture> {
     let mut seen = Vec::new();
     for &(controls, milliseconds) in touches {
         for _ in 0..milliseconds / 10 {
-            seen.extend(gestures.update(now, controls));
+            let gesture = gestures.update(now, controls);
+            if gesture == Some(AskReset) {
+                gestures.ask(now);
+            }
+            seen.extend(gesture);
             now += 10;
         }
     }
@@ -51,6 +55,10 @@ fn each_gesture_has_one_meaning_whatever_finger_comes_first() {
         (&[(BOTH, 25_000), REST], &[Stop, AskReset, CancelReset]),
         (
             &[(BOTH, 10_500), (NONE, 11_000)],
+            &[Stop, AskReset, CancelReset],
+        ),
+        (
+            &[(BOTH, 10_500), (NONE, 8_000), (BOTH, 3_500), REST],
             &[Stop, AskReset, CancelReset],
         ),
     ];

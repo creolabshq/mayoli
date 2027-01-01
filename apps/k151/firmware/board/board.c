@@ -97,10 +97,10 @@ esp_err_t k151_show_row(int y, const uint16_t *row) {
 esp_err_t k151_controls(bool *head, bool *screen) {
     uint8_t fingers, zones;
     CHECK(read_reg(touch, 0x02, &fingers));
-    CHECK(read_reg(si12t, 0x10, &zones));
     *screen = (fingers & 0x0f) != 0;
-    *head = (zones & 0x3f) != 0;
-    return ESP_OK;
+    esp_err_t status = read_reg(si12t, 0x10, &zones);
+    *head = status == ESP_OK && (zones & 0x3f) != 0;
+    return *screen ? ESP_OK : status;
 }
 
 esp_err_t k151_init(bool *reduced) {

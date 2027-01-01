@@ -6,7 +6,7 @@ use std::{ffi::CString, fmt, mem, ptr, thread};
 
 use esp_idf_sys as sys;
 use mayoli_core::{
-    Command, CoreSnapshot, CriticalIncident, DrawStrategy, LinkFailure, ListeningIndicator,
+    Command, CoreSnapshot, CriticalIncident, DrawStrategy, Event, LinkFailure, ListeningIndicator,
     PhaseKind, TargetCapabilities, TurnStageKind,
 };
 use mayoli_k151::body::{Hardware, Mayoli};
@@ -139,7 +139,11 @@ fn console(mayoli: &Robot, mut reduced: bool) -> ! {
                     report!("reduced={reduced} after the next restart");
                 })
             }
-            Some(b's') => rehearse(mayoli, false).map(|valid| baseline = valid),
+            Some(b's') => {
+                let valid = rehearse(mayoli, false);
+                baseline = valid == Ok(true);
+                valid.map(drop)
+            }
             Some(b'm') if baseline && !reduced => rehearse(mayoli, true).map(drop),
             Some(b'm') => {
                 report!("motors blocked: baseline={baseline} reduced={reduced}");
@@ -243,7 +247,7 @@ impl Play {
 
 fn rehearse(mayoli: &Robot, motion: bool) -> Result<bool, Fault> {
     let mut robot = mayoli.robot();
-    if robot.is_playing() {
+    if !robot.is_idle() {
         return Err(Fault::Protocol);
     }
     let hardware = &mut robot.board().hardware;
@@ -251,11 +255,18 @@ fn rehearse(mayoli: &Robot, motion: bool) -> Result<bool, Fault> {
     let scanning = check(unsafe { sys::k151_scan_start() });
     let measured = scanning.and_then(|()| measure(hardware, motion));
     let stopped = check(unsafe { sys::k151_scan_stop() });
-    let shown = hardware.show(ListeningIndicator::MicOff);
-    if mem::take(&mut hardware.revoked) {
-        robot.withdraw_voice().map_err(failed("withdrawal"))?;
-    }
-    shown.and(stopped).and(measured)
+    let (revoked, incident) = (mem::take(&mut hardware.revoked), hardware.incident);
+    let recovered = robot.board().recover();
+    let alerted = incident.map_or(Ok(()), |incident| {
+        robot.event(Event::CriticalIncident(incident))
+    });
+    let withdrawn = if revoked {
+        robot.withdraw_voice()
+    } else {
+        Ok(())
+    };
+    let protected = alerted.and(withdrawn).map_err(failed("protection"));
+    recovered.and(protected).and(stopped).and(measured)
 }
 
 fn measure(robot: &mut StackChan, motion: bool) -> Result<bool, Fault> {

@@ -70,6 +70,7 @@ pub struct Body<H> {
     page_until_ms: Option<u64>,
     speech: Option<Speech>,
     wifi: Option<Wifi>,
+    leaving: bool,
     hotspot: Option<Hotspot>,
 }
 
@@ -102,7 +103,8 @@ impl<H: Hardware> Body<H> {
                 self.waiting.extend(self.gestures.update(now, controls));
             }
             Err(_) if now.saturating_sub(self.readable_ms) >= BLIND_MS => {
-                self.waiting.push_back(Gesture::Stop);
+                self.gestures = Gestures::default();
+                self.waiting.extend([Gesture::Stop, Gesture::CancelReset]);
                 self.readable_ms = now;
             }
             Err(_) => {}
@@ -130,12 +132,15 @@ impl<H: Hardware> Body<H> {
         }
     }
 
-    fn turn_page(&mut self, page: Option<Page>) {
+    fn turn_page(&mut self, page: Option<Page>) -> bool {
         self.page = page;
         self.page_until_ms = None;
-        if self.sign == ListeningIndicator::MicOff {
-            self.draw().unwrap_or_default();
-        }
+        self.sign == ListeningIndicator::MicOff && self.draw().is_ok()
+    }
+
+    pub fn recover(&mut self) -> Result<(), Fault> {
+        self.stop_audio()?;
+        self.draw()
     }
 
     fn announce_withdrawal(&mut self) {
@@ -307,12 +312,12 @@ impl<H: Hardware> Body<H> {
         None
     }
 
-    fn leave_home(&mut self) -> Result<(), Trouble> {
+    fn leave_home(&mut self) {
         self.wifi = None;
-        self.hardware.join(None).unwrap_or_default();
+        let left = self.hardware.join(None);
         let vault = &self.vault;
         let forgotten = self.hardware.shelter(|| vault.forget_wifi());
-        forgotten.map_err(|_| Trouble::Storage)
+        self.leaving = left.is_err() || forgotten.is_err();
     }
 
     fn speak_launch(&mut self, clip: Vec<u8>) -> Result<(), Fault> {
@@ -356,6 +361,7 @@ impl<H: Hardware> robot::Board for Body<H> {
             return None;
         }
         self.wifi = Some(wifi);
+        self.leaving = false;
         let until_ms = self.hardware.now_ms() + FAREWELL_MS;
         if let Some(hotspot) = &mut self.hotspot {
             hotspot.until_ms = until_ms;
@@ -424,6 +430,7 @@ impl<H: Hardware> Mayoli<H> {
             page_until_ms: None,
             speech: None,
             wifi: kept.wifi,
+            leaving: false,
             hotspot: None,
         };
         let installed = kept.games.into_values().map(Cow::Owned);
@@ -471,11 +478,16 @@ impl<H: Hardware> Mayoli<H> {
                 settle(&mut robot);
             }
         }
-        if !robot.is_playing() {
-            robot.board().rest_head();
+        let playing = robot.is_playing();
+        let board = robot.board();
+        if !playing || board.motion.is_none() {
+            board.rest_head();
         }
-        robot.board().close_old_page();
-        robot.board().close_old_hotspot();
+        if board.leaving {
+            board.leave_home();
+        }
+        board.close_old_page();
+        board.close_old_hotspot();
     }
 }
 
@@ -502,13 +514,22 @@ fn obey<H: Hardware>(robot: &mut Robot<Body<H>>, gesture: Gesture) -> Result<(),
         }
         Gesture::Pair if !robot.is_playing() => robot.pairing_gesture(),
         Gesture::AskReset if !robot.is_playing() => {
-            robot.board().turn_page(Some(Page::Reset));
+            let board = robot.board();
+            if board.turn_page(Some(Page::Reset)) {
+                board.gestures.ask(board.hardware.now_ms());
+            } else {
+                board.turn_page(None);
+            }
             Ok(())
         }
         Gesture::ConfirmReset if asks => {
-            let forgotten = robot.board().leave_home();
-            robot.board().turn_page(None);
-            robot.reset().and(forgotten)
+            let board = robot.board();
+            if let Some(hotspot) = &mut board.hotspot {
+                hotspot.until_ms = 0;
+            }
+            board.leave_home();
+            board.turn_page(None);
+            robot.reset()
         }
         Gesture::CancelReset if asks => {
             robot.board().turn_page(None);
