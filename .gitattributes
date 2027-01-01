@@ -1,3 +1,5 @@
 *.mayoli binary
 crates/host/**/*.txt text eol=lf
 crates/modules/src/*.txt text eol=lf
+
+apps/desktop/assets/recalls/* binary

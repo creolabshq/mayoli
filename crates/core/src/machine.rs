@@ -269,22 +269,36 @@ impl Core {
     }
 
     pub fn stage_replacement(&mut self, config: QuizConfig) -> Option<StepOutput> {
-        if !self.can_launch()
-            || self.pending_mic_off_indicator.is_some()
-            || !matches!(self.state, State::Resting | State::Booting)
-        {
+        if !self.can_launch() || !self.is_idle() {
             return None;
         }
         Some(self.invite(Some(config)))
     }
 
     #[must_use]
-    pub fn reconfigure(&mut self, config: QuizConfig) -> bool {
-        let resting = matches!(self.state, State::Resting | State::Booting);
-        if resting {
+    pub fn is_idle(&self) -> bool {
+        self.pending_mic_off_indicator.is_none()
+            && matches!(self.state, State::Resting | State::Booting)
+    }
+
+    pub fn configure(&mut self, config: QuizConfig) {
+        if self.state.turn_stage_and_mode().is_none() {
             self.config = config;
         }
-        resting
+    }
+
+    pub fn adopt(&mut self, previous: &mut Self) -> bool {
+        let ready = self.is_idle() && previous.is_idle();
+        if ready {
+            self.access = core::mem::take(&mut previous.access);
+            self.connection = Connection::Offline;
+            previous.connection = Connection::Offline;
+            self.now_ms = previous.now_ms;
+            self.game_visible = previous.game_visible;
+            self.action_ids = previous.action_ids;
+            self.listen_ids = previous.listen_ids;
+        }
+        ready
     }
 
     #[must_use]

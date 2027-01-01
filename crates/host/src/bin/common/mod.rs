@@ -11,9 +11,9 @@ pub struct Verified {
     pub path: PathBuf,
 }
 
-pub fn model(name: &str, expected: Model) -> Result<Verified, Error> {
+pub fn model(expected: &Model) -> Result<Verified, Error> {
     let dir = std::env::args_os().nth(1).ok_or(Error::InvalidModel)?;
-    let path = PathBuf::from(dir).join(name);
+    let path = PathBuf::from(dir).join(expected.name);
     let mut options = File::options();
     options.read(true);
     #[cfg(windows)]

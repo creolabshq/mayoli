@@ -123,6 +123,8 @@ Le fichier commence par 64 octets de signature Ed25519 sur tous les octets suiva
 
 ## Activation sur la cible
 
+Une cible qui garde plusieurs jeux utilise un `Shelf`. Il crée un `Slot` par identifiant, vérifie la place totale avant d’installer et transmet l’heure, les droits et la visibilité au jeu choisi. `Shelf::choose` prépare le jeu du prochain réveil et `Shelf::configure` ses réglages, qui remplacent ceux du fichier pour un quiz. Après un redémarrage, rappelez `bind` pour chaque auteur connu, `restore` pour chaque fichier actif, puis `configure` et `choose`. Les règles suivantes valent pour chaque slot.
+
 Le stockage fournit au `Slot` un fichier complet immuable ou un tampon dont il cède la propriété. Le slot vérifie le candidat avant de toucher à la partie. Sa limite de stockage inclut le fichier actif et le candidat. La première activation réussie lie la clé à l’identifiant pendant la vie du slot, même après retrait.
 
 Créez un `Registry` avec la clé publique de Mayoli intégrée au logiciel et la cible, puis donnez-lui la dernière liste enregistrée avec `Registry::apply`. Si cette liste est illisible, ne lancez aucun jeu. Passez une copie de ce registre à chaque slot. Après un redémarrage, `Slot::restore` recharge le fichier actif sans nouvel accord. Un fichier bloqué revient dans le slot mais ne se lance pas.
@@ -132,7 +134,7 @@ Créez un `Registry` avec la clé publique de Mayoli intégrée au logiciel et l
 1. `Registry::apply` vérifie la liste et renvoie le registre suivant, sans modifier l’actuel. `Error::Version` signale une liste déjà connue ou plus ancienne.
 2. Enregistrez les octets signés par remplacement atomique.
 3. Passez le registre suivant à `Slot::enforce` sur chaque slot, même si l’enregistrement a échoué. Il exécute l’arrêt nécessaire comme `stop`.
-4. Si tout a réussi, gardez le registre suivant pour les prochains slots et confirmez sa `revision` à l’expéditeur. Sinon, gardez l’actuel, ne créez aucun slot et recommencez avec les mêmes octets.
+4. Si tout a réussi, gardez le registre suivant pour les prochains slots et confirmez sa `revision` à l’expéditeur. Sinon, gardez l’actuel, ne créez aucun slot et recommencez avec les mêmes octets. D’ici là, n’acceptez aucune autre liste, sauf une plus récente qui garde tous les rappels de la liste inachevée.
 
 `Slot::block` donne l’explication à afficher et la version compatible éventuelle.
 

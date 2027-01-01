@@ -29,6 +29,9 @@ const SLOW: Duration = Duration::from_secs(60);
 const APPROVAL: Duration = Duration::from_secs(130);
 
 pub trait Platform: Send + Sync + 'static {
+    fn identity(&self) -> Option<StaticSecret> {
+        None
+    }
     fn load(&self) -> Result<Option<Vec<u8>>, Trouble>;
     fn save(&self, settings: &[u8]) -> Result<(), Trouble>;
     fn authenticate(&self, reason: &str) -> bool;
@@ -37,11 +40,10 @@ pub trait Platform: Send + Sync + 'static {
     fn changed(&self, state: &str);
 }
 
-#[derive(Clone, Copy)]
 pub struct Catalog {
     pub mayoli_key: [u8; 32],
     pub game: &'static [u8],
-    pub notices: Option<&'static [u8]>,
+    pub notices: Option<Arc<[u8]>>,
 }
 
 enum Message {
@@ -108,7 +110,8 @@ impl Adult {
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
-    secret: [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<[u8; 32]>,
     robots: Vec<SavedRobot>,
     last_change: u32,
 }
@@ -213,7 +216,9 @@ impl Contact {
 impl Status {
     fn at_rest(self) -> Self {
         Self {
-            host_ready: false,
+            answering: None,
+            host_trouble: None,
+            trial: None,
             listening: false,
             playing: false,
             candidate: None,
@@ -269,11 +274,12 @@ pub fn join_as_host(
 struct Worker {
     platform: Arc<dyn Platform>,
     secret: StaticSecret,
+    saves_secret: bool,
     last_change: u32,
     contacts: Vec<Contact>,
     library: Library,
     registry: Registry,
-    notices: Option<&'static [u8]>,
+    notices: Option<Arc<[u8]>>,
     saved: Zeroizing<Vec<u8>>,
     pairing: Option<Pairing>,
     attempt: u32,
@@ -294,21 +300,25 @@ impl Worker {
         published: Arc<Mutex<String>>,
     ) -> Result<Self, Trouble> {
         let mut registry = Registry::new(catalog.mayoli_key, Target::K151);
-        if let Some(notices) = catalog.notices {
+        if let Some(notices) = &catalog.notices {
             registry = registry.apply(notices)?;
         }
         let stored = platform.load()?.map(Zeroizing::new);
+        let identity = platform.identity();
+        let saves_secret = identity.is_none();
         let saved: Saved = match &stored {
             Some(bytes) => serde_json::from_slice(bytes).map_err(|_| Trouble::Storage)?,
             None => Saved {
-                secret: StaticSecret::random().to_bytes(),
+                secret: Some(StaticSecret::random().to_bytes()),
                 robots: Vec::new(),
                 last_change: 0,
             },
         };
+        let secret = identity.or(saved.secret.map(StaticSecret::from));
         let mut worker = Self {
             platform,
-            secret: saved.secret.into(),
+            secret: secret.ok_or(Trouble::Storage)?,
+            saves_secret,
             last_change: saved.last_change,
             contacts: saved.robots.iter().cloned().map(Contact::new).collect(),
             library: Library::open(folder, catalog.game)?,
@@ -449,7 +459,7 @@ impl Worker {
 
     fn persist(&mut self) -> Result<(), Trouble> {
         let saved = Saved {
-            secret: self.secret.to_bytes(),
+            secret: self.saves_secret.then(|| self.secret.to_bytes()),
             robots: self
                 .contacts
                 .iter()
@@ -514,10 +524,10 @@ impl Worker {
     fn relay_notices(&mut self, index: usize) {
         let status = self.contacts[index].robot.status.as_ref();
         let acknowledged = status.map(|status| status.notices);
-        if let Some(notices) = self.notices {
+        if let Some(notices) = self.notices.clone() {
             if acknowledged < Some(self.registry.revision()) {
                 let size = notices.len();
-                self.ask(index, Request::Notices { size }, false, notices)
+                self.ask(index, Request::Notices { size }, false, &notices)
                     .unwrap_or_default();
             }
         }
@@ -735,6 +745,14 @@ impl Worker {
                     .ok_or(Trouble::Changed)?;
                 self.plan(index, Plan::RemoveDevice { device, name });
                 Ok(())
+            }
+            Command::Rehearse { robot } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::Rehearse, consent, &[])
+            }
+            Command::RestoreProtection { robot } => {
+                let index = self.contact(robot)?;
+                self.ask(index, Request::RestoreProtection, consent, &[])
             }
             Command::Import { path } => self.library.import(&PathBuf::from(path)),
             Command::Discard { fingerprint } => {

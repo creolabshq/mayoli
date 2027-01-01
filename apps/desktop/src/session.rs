@@ -1,20 +1,19 @@
-use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mayoli_core::{
-    Action, ActionId, CoreSnapshot, DrawStrategy, ListenId, ListeningIndicator, StepOutput,
-};
+use mayoli_core::{Action, ActionId, CoreSnapshot, ListenId, ListeningIndicator, StepOutput};
 use mayoli_host::link::Recording;
-use mayoli_modules::Error;
+use mayoli_modules::{Error, Shelf};
+use mayoli_setup::Installed;
 use rune::AppHandle;
 use rune::privacy::{Permission, PermissionStatus, status};
 
 use crate::app::Mayoli;
 use crate::ear::Capture;
-use crate::line::{Dial, Line};
+use crate::library::Library;
+use crate::line::{Dial, Line, Trouble};
 use crate::sound::Sound;
 use crate::target::{Devices, Input, Target};
 
@@ -24,6 +23,7 @@ struct Computer {
     app: AppHandle<Mayoli>,
     inputs: Sender<Input>,
     sound: Sound,
+    library: Arc<Library>,
     line: Option<Line>,
     started: Instant,
     published: Option<CoreSnapshot>,
@@ -84,11 +84,29 @@ impl Devices for Computer {
         self.line = None;
     }
 
-    fn dial(&mut self, dial: Dial) {
+    fn dial(&mut self, dial: Dial, game: [u8; 32]) {
         let app = self.app.clone();
-        self.line = Some(Line::open(dial, self.inputs.clone(), move |health| {
+        self.line = Some(Line::open(dial, game, self.inputs.clone(), move |health| {
             app.update_if(move |s, _| s.host_heard(health));
         }));
+    }
+
+    fn rehearse(&mut self, dial: Option<(Dial, [u8; 32])>) {
+        let Some((dial, game)) = dial else {
+            let busy = Err(Trouble::Host(mayoli_host::Error::Busy));
+            self.app.update(move |s, _| s.rehearsed(busy));
+            return;
+        };
+        let (app, inputs) = (self.app.clone(), self.inputs.clone());
+        let library = self.library.clone();
+        thread::spawn(move || {
+            let result = match library.find(&game) {
+                Some(package) => dial.rehearse(&package),
+                None => Err(Trouble::Host(mayoli_host::Error::Game)),
+            };
+            drop(inputs.send(Input::Rehearsed));
+            app.update(move |s, _| s.rehearsed(result));
+        });
     }
 
     fn ask(&mut self, action: Action, computed: String, recording: Arc<Recording>) {
@@ -108,25 +126,35 @@ impl Devices for Computer {
             self.app.update_if(move |s, _| s.follow(state));
         }
     }
+
+    fn shelved(&mut self, shelf: &Shelf<'static>, change: Option<Result<(), Error>>) {
+        let kept = change.is_none() || self.library.keep(shelf).is_ok();
+        let change = change.unwrap_or(Ok(()));
+        let games = shelf.slots().filter_map(Installed::of).collect();
+        let next = shelf.next().to_owned();
+        self.app
+            .update(move |s, _| s.shelved(games, next, change, kept));
+    }
 }
 
 pub fn start(
     app: AppHandle<Mayoli>,
     inputs: Sender<Input>,
     inbox: Receiver<Input>,
-) -> JoinHandle<Result<(), Error>> {
+    library: Arc<Library>,
+    shelf: Shelf<'static>,
+) -> JoinHandle<()> {
     thread::spawn(move || {
         let computer = Computer {
             app,
             sound: Sound::new(inputs.clone()),
+            library,
             inputs,
             line: None,
             started: now(),
             published: None,
         };
-        let draw = DrawStrategy::Seeded(RandomState::new().hash_one(0));
-        let mut target = Target::new(computer, inbox, draw)?;
+        let mut target = Target::new(computer, inbox, shelf);
         while target.step(TICK) {}
-        Ok(())
     })
 }

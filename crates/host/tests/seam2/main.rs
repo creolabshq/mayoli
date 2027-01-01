@@ -15,6 +15,8 @@ fn only_one_game_can_hold_the_engines() {
 #[test]
 fn a_truncated_or_modified_model_never_reaches_an_engine() {
     let model = Model {
+        name: "",
+        url: "",
         size: 3,
         sha256: [0; 32],
     };

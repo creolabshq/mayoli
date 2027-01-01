@@ -1,6 +1,7 @@
 mod common;
 
-use mayoli_host::{Error, MAX_SAMPLES, MAX_TEXT, Model};
+use mayoli_host::models::{SILERO, WHISPER};
+use mayoli_host::{Error, MAX_SAMPLES, MAX_TEXT};
 use std::process::ExitCode;
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext,
@@ -8,30 +9,13 @@ use whisper_rs::{
 };
 use zeroize::Zeroizing;
 
-const SMALL: Model = Model {
-    size: 487601967,
-    sha256: [
-        0x1b, 0xe3, 0xa9, 0xb2, 0x06, 0x38, 0x67, 0xb9, 0x37, 0xe6, 0x4e, 0x2e, 0xc7, 0x48, 0x33,
-        0x64, 0xa7, 0x99, 0x17, 0xe1, 0x57, 0xfa, 0x98, 0xc5, 0xd9, 0x4b, 0x5c, 0x1f, 0xff, 0xea,
-        0x98, 0x7b,
-    ],
-};
-const SILERO: Model = Model {
-    size: 885098,
-    sha256: [
-        0x2a, 0xa2, 0x69, 0xb7, 0x85, 0xee, 0xb5, 0x3a, 0x82, 0x98, 0x3a, 0x20, 0x50, 0x1d, 0xdf,
-        0x7c, 0x1d, 0x9c, 0x48, 0xe3, 0x3a, 0xb6, 0x3a, 0x41, 0x39, 0x1a, 0xc6, 0xc9, 0xf7, 0xfb,
-        0x69, 0x87,
-    ],
-};
-
 fn main() -> ExitCode {
     common::finish(transcribe())
 }
 
 fn transcribe() -> Result<(), Error> {
     whisper_rs::install_logging_hooks();
-    let weights = common::model("ggml-small.bin", SMALL)?;
+    let weights = common::model(&WHISPER)?;
     let mut config = WhisperContextParameters::default();
     config.use_gpu(false);
     let path = weights.path.to_str().ok_or(Error::InvalidModel)?;
@@ -48,7 +32,7 @@ fn transcribe() -> Result<(), Error> {
     params.set_print_timestamps(false);
     params.set_temperature_inc(0.0);
     let vad = if std::env::args_os().nth(2).is_some() {
-        let weights = common::model("ggml-silero-v6.2.0.bin", SILERO)?;
+        let weights = common::model(&SILERO)?;
         let path = weights.path.to_str().ok_or(Error::InvalidModel)?;
         Some(WhisperVadContext::new(path, Default::default()).map_err(|_| Error::OutOfMemory)?)
     } else {

@@ -79,6 +79,14 @@ pub enum Command {
         robot: Hex,
         device: u16,
     },
+    Rehearse {
+        #[cfg_attr(test, ts(type = "string"))]
+        robot: Hex,
+    },
+    RestoreProtection {
+        #[cfg_attr(test, ts(type = "string"))]
+        robot: Hex,
+    },
     Import {
         path: String,
     },
@@ -141,6 +149,7 @@ impl Command {
             },
             Self::Revoke { .. } => "Retirer un accord pour la voix",
             Self::RemoveDevice { .. } => "Retirer l’accès d’un appareil",
+            Self::RestoreProtection { .. } => "Rétablir la voix après un incident",
             Self::Install { .. } => "Installer un jeu",
             Self::RemoveGame { .. } => "Retirer un jeu",
             Self::Apply { .. } => "Appliquer un changement prévu",
@@ -149,6 +158,7 @@ impl Command {
             | Self::SetWifi { .. }
             | Self::SetAddress { .. }
             | Self::Refuse { .. }
+            | Self::Rehearse { .. }
             | Self::Import { .. }
             | Self::Discard { .. }
             | Self::Cancel { .. }

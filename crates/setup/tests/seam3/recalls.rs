@@ -9,12 +9,45 @@ use crate::phone::{Home, Phone, QUIZ, home_wifi, mayoli};
 use crate::support::lock;
 
 fn recall(revision: u32, file: Hex) -> Result<Vec<u8>> {
-    let list = json!({
-        "revision": revision,
-        "recalls": [{"fingerprint": file, "reason": "Consigne dangereuse"}],
-        "incompatibilities": []
-    });
+    recalls(revision, &[file])
+}
+
+fn recalls(revision: u32, files: &[Hex]) -> Result<Vec<u8>> {
+    let recalls: Vec<_> = files
+        .iter()
+        .map(|file| json!({"fingerprint": file, "reason": "Consigne dangereuse"}))
+        .collect();
+    let list = json!({"revision": revision, "recalls": recalls, "incompatibilities": []});
     Ok(sign_notices(&mayoli(), &list.to_string())?)
+}
+
+#[test]
+fn no_other_list_lifts_the_recall_of_a_list_the_robot_could_not_store() -> Result {
+    let home = Home::new()?;
+    let phone = Phone::new()?;
+    home.joined_by(&phone)?;
+    phone.ask(install(&home, QUIZ)?)?;
+    phone.installed(&home, "bebes-animaux")?;
+    let (quiz, other) = (fingerprint(QUIZ)?, Hex([1; 32]));
+    let blocked = |robot: &RobotView| {
+        let mut games = robot.status.iter().flat_map(|status| &status.games);
+        robot.reach == Reach::Online && games.any(|game| game.blocked.is_some())
+    };
+
+    lock(&home.flash).broken = true;
+    let mut phone = phone.update(recall(3, quiz)?)?;
+    phone.robot(&home, blocked)?;
+    for list in [recall(3, other)?, recall(4, other)?] {
+        phone = phone.update(list)?;
+        lock(&home.flash).broken = false;
+        phone.robot(&home, |robot| robot.recall_pending && blocked(robot))?;
+        assert_eq!(lock(&home.flash).notices, None);
+    }
+    let both = recalls(4, &[quiz, other])?;
+    let phone = phone.update(both.clone())?;
+    phone.robot(&home, |robot| !robot.recall_pending && blocked(robot))?;
+    assert_eq!(lock(&home.flash).notices.as_ref(), Some(&both));
+    Ok(())
 }
 
 #[test]

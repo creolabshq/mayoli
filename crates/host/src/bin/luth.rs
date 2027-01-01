@@ -10,24 +10,16 @@ use llama_cpp_2::{
     llama_batch::LlamaBatch,
     model::{LlamaModel, params::LlamaModelParams},
 };
-use mayoli_host::{Error, MAX_TEXT, Model};
+use mayoli_host::models::LUTH;
+use mayoli_host::{Error, MAX_TEXT};
 use zeroize::Zeroize;
-
-const LUTH: Model = Model {
-    size: 1274397920,
-    sha256: [
-        0xc2, 0x20, 0x9d, 0xf7, 0x2b, 0x47, 0xfe, 0x4c, 0x5d, 0xe4, 0xe5, 0x6e, 0xed, 0xa8, 0x92,
-        0x81, 0x4b, 0x1f, 0xe3, 0x1a, 0xa4, 0xde, 0x6b, 0x5f, 0x8a, 0x17, 0xb3, 0x59, 0x0b, 0x0b,
-        0x62, 0x7d,
-    ],
-};
 
 fn main() -> ExitCode {
     common::finish(classify())
 }
 
 fn classify() -> Result<(), Error> {
-    let weights = common::model("Luth-2-2B-Q4_K_M.gguf", LUTH)?;
+    let weights = common::model(&LUTH)?;
     let mut backend = LlamaBackend::init().map_err(|_| Error::Engine)?;
     backend.void_logs();
 

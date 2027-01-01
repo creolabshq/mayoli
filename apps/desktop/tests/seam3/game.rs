@@ -12,12 +12,14 @@ use mayoli_core::{
     StepOutput, TargetCapabilities, TurnStageKind, Verdict,
 };
 use mayoli_desktop::ear::{Capture, Ear, Hearing};
+use mayoli_desktop::library::{GAME, Library, RECALLS};
 use mayoli_desktop::line::{Dial, Line, Place, Trouble};
-use mayoli_desktop::target::{Devices, GAME, INTEGRATED, Input, Target};
+use mayoli_desktop::target::{Change, Devices, INTEGRATED, Input, Target};
 use mayoli_host::Error;
 use mayoli_host::link::{HostLink, PublicKey, Recording, StaticSecret, TargetLink};
-use mayoli_modules::{Package, quiz};
+use mayoli_modules::{Package, Shelf, quiz};
 
+use crate::shelf::{Home, QUIZ, game as signed};
 use crate::support::{REFERENCE_QUIZ, SimulatedTarget, ask, confirm, effects};
 
 type Trace = Vec<(CoreSnapshot, Vec<Action>)>;
@@ -26,6 +28,7 @@ pub struct Simulated {
     pub inputs: Sender<Input>,
     pub clock: Rc<Cell<u64>>,
     pub holds_speech: bool,
+    pub closes_on_sign: bool,
     pub sign: Option<ListeningIndicator>,
     pub speaking: Option<ActionId>,
     pub played: Vec<Vec<u8>>,
@@ -41,6 +44,9 @@ pub struct Simulated {
     pub health: Option<Sender<Result<(), Trouble>>>,
     pub state: Option<CoreSnapshot>,
     pub actions: Vec<Action>,
+    pub changes: Vec<Result<(), mayoli_modules::Error>>,
+    pub dialled: Vec<[u8; 32]>,
+    pub rehearsed: Vec<bool>,
 }
 
 impl Simulated {
@@ -61,6 +67,10 @@ impl Devices for Simulated {
 
     fn show(&mut self, action_id: ActionId, indicator: ListeningIndicator) {
         self.sign = Some(indicator);
+        if self.closes_on_sign {
+            let closed = Input::Visibility(GameVisibility::Closed);
+            self.inputs.send(closed).unwrap();
+        }
         self.done(action_id);
     }
 
@@ -108,12 +118,21 @@ impl Devices for Simulated {
         self.line = None;
     }
 
-    fn dial(&mut self, dial: Dial) {
+    fn dial(&mut self, dial: Dial, game: [u8; 32]) {
+        self.dialled.push(game);
         self.line = self.health.clone().map(|health| {
-            Line::open(dial, self.inputs.clone(), move |state| {
+            Line::open(dial, game, self.inputs.clone(), move |state| {
                 health.send(state).unwrap_or_default();
             })
         });
+    }
+
+    fn rehearse(&mut self, dial: Option<(Dial, [u8; 32])>) {
+        self.rehearsed.push(dial.is_some());
+    }
+
+    fn shelved(&mut self, _: &Shelf<'static>, change: Option<Result<(), mayoli_modules::Error>>) {
+        self.changes.extend(change);
     }
 
     fn ask(&mut self, action: Action, computed: String, recording: Arc<Recording>) {
@@ -141,6 +160,7 @@ pub struct Game {
     pub target: Target<Simulated>,
     pub inputs: Sender<Input>,
     pub clock: Rc<Cell<u64>>,
+    pub home: Home,
     trace: Trace,
 }
 
@@ -152,6 +172,7 @@ impl Game {
             inputs: inputs.clone(),
             clock: clock.clone(),
             holds_speech: false,
+            closes_on_sign: false,
             sign: None,
             speaking: None,
             played: Vec::new(),
@@ -167,11 +188,16 @@ impl Game {
             health: None,
             state: None,
             actions: Vec::new(),
+            changes: Vec::new(),
+            dialled: Vec::new(),
+            rehearsed: Vec::new(),
         };
+        let home = Home::default();
         Self {
-            target: Target::new(devices, inbox, draw).unwrap(),
+            target: Target::new(devices, inbox, home.library.shelf(draw).unwrap()),
             inputs,
             clock,
+            home,
             trace: Vec::new(),
         }
     }
@@ -258,7 +284,6 @@ pub fn nowhere() -> Dial {
         link: INTEGRATED,
         secret: StaticSecret::random(),
         host: PublicKey::from(&StaticSecret::random()),
-        game: [0; 32],
     }
 }
 
@@ -314,7 +339,8 @@ fn encrypted_link() -> TargetLink {
     let (host, target) = (StaticSecret::random(), StaticSecret::random());
     let (host_key, target_key) = (PublicKey::from(&host), PublicKey::from(&target));
     let (called, hello) = HostLink::initiate(&host, &target_key, INTEGRATED).unwrap();
-    let (waiting, answer) = TargetLink::accept(&target, &host_key, INTEGRATED, &hello).unwrap();
+    let (waiting, answer) =
+        TargetLink::accept(&target, &host_key, INTEGRATED, [0; 32], &hello).unwrap();
     let (_, confirmation) = called.finish(&answer).unwrap();
     waiting.finish(&confirmation).unwrap()
 }
@@ -551,6 +577,147 @@ fn a_failed_microphone_or_loudspeaker_never_leaves_the_mic_open() {
     });
     assert_eq!(game.target.devices().mic, None);
     assert_eq!(game.state().mic, MicState::Off);
+}
+
+#[test]
+fn a_new_game_waits_for_the_window_then_plays_at_the_next_wake_and_survives_a_restart() {
+    let mut game = Game::open();
+    game.start_quiz();
+    let quiz = Package::verify(GAME).unwrap().fingerprint();
+    let (first, second) = (signed("autre", 1, 1), signed("autre", 2, 1));
+    game.send(Input::Visibility(GameVisibility::Hidden));
+    assert!(game.target.devices().changes.is_empty());
+    game.send(Input::Manage(Change::Install(first.clone())));
+    assert!(game.target.shelf().slot("autre").is_none());
+    assert_eq!(game.state().phase, PhaseKind::Resting);
+
+    game.send(Input::Visibility(GameVisibility::Visible));
+    game.send(Input::Manage(Change::PlayNext("autre".to_owned())));
+    let installed = Package::verify(first.clone()).unwrap().fingerprint();
+    assert!(game.target.devices().changes.iter().all(Result::is_ok));
+    assert_eq!(game.target.shelf().current().id(), "autre");
+    assert_eq!(game.target.devices().dialled, [quiz, installed]);
+
+    game.send(Input::Manage(Change::Install(second)));
+    let settings = quiz::Settings {
+        questions: 1,
+        ..QuizConfig::v1_preset().into()
+    };
+    let configure = Change::Configure("autre".to_owned(), settings);
+    game.send(Input::Manage(configure));
+    let changes = &mut game.target.devices().changes;
+    assert!(changes.drain(..).all(|change| change.is_ok()));
+    game.send(Input::Manage(Change::Install(first)));
+    let refused = Err(mayoli_modules::Error::Version);
+    assert!(game.target.devices().changes.contains(&refused));
+
+    let library = &game.home.library;
+    let package = Package::verify(signed("autre", 2, 1)).unwrap();
+    library.add(Arc::new(package)).unwrap();
+    library.keep(game.target.shelf()).unwrap();
+    let folder = game.home.folder.path().to_owned();
+    let again = Library::open(folder, RECALLS).unwrap();
+    let shelf = again.shelf(DrawStrategy::CatalogOrder).unwrap();
+    assert_eq!(shelf.next(), "autre");
+    let slot = shelf.slot("autre").unwrap();
+    assert_eq!(slot.active().unwrap().manifest().version, 2);
+    assert_eq!(slot.settings().unwrap().question_count(), 1);
+
+    game.send(Input::Manage(Change::Remove("autre".to_owned())));
+    assert_eq!(game.target.shelf().current().id(), QUIZ);
+    assert_eq!(game.target.devices().dialled.last(), Some(&quiz));
+}
+
+#[test]
+fn a_launch_interrupted_by_the_window_keeps_the_previous_games() {
+    let mut game = Game::open();
+    game.target.devices().holds_speech = true;
+    for input in [
+        Input::Manage(Change::Install(signed("autre", 1, 1))),
+        Input::Visibility(GameVisibility::Hidden),
+    ] {
+        game.inputs.send(input).unwrap();
+    }
+    game.target.devices().changes.clear();
+    game.target.step(Duration::ZERO);
+    let failed = Err(mayoli_modules::Error::Launch);
+    assert_eq!(game.target.devices().changes, [failed]);
+    assert_eq!(game.target.devices().speaking, None);
+    game.target.devices().holds_speech = false;
+    game.send(Input::Visibility(GameVisibility::Visible));
+    assert_eq!(game.target.shelf().next(), QUIZ);
+    game.send(Input::Host(Event::HostReady(INTEGRATED)));
+    game.start_quiz();
+}
+
+#[test]
+fn a_game_closed_while_another_one_is_installed_ends_at_once() {
+    let mut game = Game::open();
+    game.target.devices().closes_on_sign = true;
+    game.target.devices().played.clear();
+    let install = Change::Install(signed("autre", 1, 1));
+    game.inputs.send(Input::Manage(install)).unwrap();
+    while game.target.step(Duration::ZERO) {}
+    assert!(game.target.devices().played.is_empty());
+}
+
+#[test]
+fn a_refused_file_never_stops_the_game_in_progress() {
+    let mut game = Game::open();
+    game.start_quiz();
+    let playing = game.state();
+    game.send(Input::Manage(Change::Install(signed(QUIZ, 99, 1))));
+    let refused = Err(mayoli_modules::Error::Author);
+    assert_eq!(game.target.devices().changes, [refused]);
+    assert_eq!(game.state(), playing);
+}
+
+#[test]
+fn the_host_confirms_a_new_game_before_the_mic_opens() {
+    let mut game = Game::open();
+    game.send(Input::Manage(Change::Install(signed("autre", 1, 1))));
+    game.send(Input::Host(Event::HostReady(INTEGRATED)));
+    for input in [
+        Input::Manage(Change::PlayNext("autre".to_owned())),
+        Input::Tap,
+        Input::Host(Event::HostReady(INTEGRATED)),
+    ] {
+        game.inputs.send(input).unwrap();
+    }
+    game.target.step(Duration::ZERO);
+    game.send(Input::Tap);
+    assert_eq!(game.target.shelf().current().id(), "autre");
+    assert_eq!(game.state().connected, None);
+    assert_eq!(game.target.devices().mic, None);
+    game.send(Input::Host(Event::HostReady(INTEGRATED)));
+    assert!(game.target.devices().mic.is_some());
+}
+
+#[test]
+fn an_incident_refuses_a_new_game_without_holding_back_other_changes() {
+    let mut game = Game::open();
+    let incident = CriticalIncident::HostIdentity(INTEGRATED);
+    game.send(Input::Host(Event::CriticalIncident(incident)));
+    game.send(Input::Manage(Change::Install(signed("autre", 1, 1))));
+    game.send(Input::Manage(Change::Remove(QUIZ.to_owned())));
+    let refused = Err(mayoli_modules::Error::Launch);
+    assert_eq!(game.target.devices().changes, [refused, Ok(())]);
+}
+
+#[test]
+fn a_test_of_the_host_never_interrupts_a_game() {
+    let mut game = Game::open();
+    game.send(Input::Rehearse);
+    assert_eq!(game.state().connected, None);
+    assert_eq!(game.target.devices().dialled.len(), 1);
+    game.send(Input::Rehearsed);
+    assert_eq!(game.target.devices().dialled.len(), 2);
+    game.send(Input::Host(Event::HostReady(INTEGRATED)));
+    game.start_quiz();
+    let playing = game.state();
+    game.send(Input::Rehearse);
+    assert_eq!(game.state(), playing);
+    assert_eq!(game.target.devices().rehearsed, [true, false]);
 }
 
 #[test]

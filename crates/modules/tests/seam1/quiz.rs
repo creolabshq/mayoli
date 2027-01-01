@@ -213,7 +213,7 @@ pub fn propose(
 }
 
 #[test]
-fn an_adult_can_tune_the_quiz_only_between_games() -> Result {
+fn a_new_tuning_of_the_quiz_waits_for_the_next_game() -> Result {
     let bytes = std::fs::read("../../modules/bebes-animaux/quiz.mayoli")?;
     let mut slot = connected_slot(
         "bebes-animaux",
@@ -230,12 +230,11 @@ fn an_adult_can_tune_the_quiz_only_between_games() -> Result {
         hints: 0,
         points_after_hint: 0,
     })?;
-    assert_eq!(slot.tune(short), Err(Error::Launch));
     slot.install(ADULT, &bytes, |_, _| Ok(()))?;
-    slot.tune(short)?;
-    assert_eq!(slot.tuning(), Some(short));
+    slot.configure(short);
+    assert_eq!(slot.settings(), Some(short));
     dispatch(&mut slot, Event::WakeGesture)?;
-    assert_eq!(slot.tune(QuizConfig::v1_preset()), Err(Error::Launch));
+    slot.configure(QuizConfig::v1_preset());
     propose(&mut slot, Verdict::AcceptPlay, &[Effect::StartGame])?;
     assert_eq!(slot.snapshot().total_questions, 2);
     assert_eq!(slot.snapshot().attempts_remaining, 1);

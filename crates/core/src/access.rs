@@ -134,7 +134,9 @@ impl Access {
         self.revision = self.revision.saturating_add(1);
         self.lan = false;
         self.tailscale = false;
-        self.challenge.pending = None;
+        self.challenge
+            .pending
+            .take_if(|purpose| matches!(purpose, Purpose::Host(_)));
     }
 
     fn select_host(&mut self, host: DeviceId) {
@@ -230,6 +232,7 @@ impl Access {
             AccessEvent::RevokeVoiceLocally => self.revoke_voice(),
             AccessEvent::ConfirmedLocalReset => {
                 self.revoke_voice();
+                self.challenge.pending = None;
                 self.controllers.clear();
                 self.host = None;
             }

@@ -457,6 +457,7 @@ fn a_microphone_that_does_not_close_blocks_the_change_until_it_does() -> Result 
     assert!(status.listening && status.games.len() == 1);
 
     lock(&home.toy.robot).board().jammed_mic = false;
+    phone.status(&home, |status| !status.listening)?;
     phone.ask(apply(&home, change.id, false))?;
     phone.installed(&home, "echo")?;
     home.play(link)?;
@@ -495,6 +496,7 @@ fn an_adult_chooses_the_next_game_tunes_the_quiz_and_keeps_it_calm() -> Result {
     phone.ask(install(&home, QUIZ)?)?;
     phone.ask(install(&home, &file)?)?;
     phone.installed(&home, "echo")?;
+    home.play(authorize(&phone, &home, Network::Lan)?)?;
     phone.prompts();
 
     let robot = home.key();
@@ -517,6 +519,7 @@ fn an_adult_chooses_the_next_game_tunes_the_quiz_and_keeps_it_calm() -> Result {
     };
     assert_eq!(phone.ask(tune(too_many))?.trouble, Some(Trouble::Settings));
     assert_eq!(phone.ask(tune(settings))?.trouble, None);
+    assert!(phone.online(&home)?.playing);
     phone.ask(Command::ChooseNext {
         robot,
         game: "echo".to_owned(),

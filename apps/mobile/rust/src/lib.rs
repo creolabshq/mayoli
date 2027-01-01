@@ -86,7 +86,7 @@ impl Mayoli {
         let catalog = Catalog {
             mayoli_key: Package::verify(QUIZ).map_err(Trouble::from)?.author_key(),
             game: QUIZ,
-            notices: NOTICES,
+            notices: NOTICES.map(Into::into),
         };
         let adult = Adult::open(Arc::new(Handset(phone)), catalog, folder.into())?;
         Ok(Arc::new(Self(adult)))
