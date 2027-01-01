@@ -9,6 +9,7 @@ pub mod models;
 mod module;
 #[cfg(feature = "native")]
 pub mod native;
+pub mod sound;
 
 pub use models::Model;
 pub use module::Module;

@@ -27,7 +27,6 @@ pub struct Trial {
 
 #[derive(Debug)]
 pub struct Budget {
-    pub package_bytes: u32,
     pub wasm_bytes: u32,
     pub wasm_ms: u32,
     pub output_bytes: u32,
@@ -45,15 +44,13 @@ impl Trial {
         self.samples = self.samples.saturating_add(1);
     }
 
-    pub fn budget(&self, flash_free: u32) -> Budget {
+    pub fn budget(&self) -> Budget {
         let ram = self.low;
         let allow_wasm = ram.internal.min_free >= 32 * 1024
             && ram.dma.largest >= 8 * 1024
             && ram.psram.min_free >= 512 * 1024
             && ram.psram.largest >= 256 * 1024;
         Budget {
-            package_bytes: (flash_free.saturating_sub(1024 * 1024 + 256 * 1024) / 2)
-                .min(1024 * 1024),
             wasm_bytes: if allow_wasm { 64 * 1024 } else { 0 },
             wasm_ms: if allow_wasm { 5 } else { 0 },
             output_bytes: if allow_wasm { 1024 } else { 0 },

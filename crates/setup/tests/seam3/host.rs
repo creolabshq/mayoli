@@ -1,64 +1,9 @@
-use std::thread;
+use mayoli_core::Event;
+use mayoli_setup::adult::Command;
+use mayoli_setup::{HostTrouble, Network, Routes, StaticSecret, Trial, Trouble};
 
-use mayoli_core::{DeviceId, Event, VoiceLink};
-use mayoli_setup::adult::{Command, join_as_host};
-use mayoli_setup::{HostTrouble, Network, Routes, StaticSecret, Status, Trial, Trouble};
-
-use crate::Result;
-use crate::changes::{echo, install};
-use crate::phone::{Home, Phone, QUIZ, home_wifi};
-use crate::support::lock;
-
-pub fn authorize(phone: &Phone, home: &Home, network: Network) -> Result<VoiceLink> {
-    let status = phone.online(home)?;
-    let host = match status.host {
-        Some(host) => host,
-        None => {
-            let me = phone.robot(home, |robot| robot.me.is_some())?.me;
-            let device = me.ok_or(Trouble::Access)?;
-            let robot = home.key();
-            phone.ask(Command::SelectHost { robot, device })?;
-            device
-        }
-    };
-    let revision = phone.status(home, |status| status.host.is_some())?.revision;
-    let answer = phone.ask(Command::Authorize {
-        robot: home.key(),
-        host,
-        network,
-        revision,
-    })?;
-    assert_eq!(answer.trouble, None);
-    Ok(VoiceLink {
-        host: DeviceId(host),
-        route: network.into(),
-    })
-}
-
-fn invite(phone: &Phone, home: &Home, secret: &StaticSecret, name: &'static str) -> Result<Status> {
-    phone.ask(Command::InviteHost { robot: home.key() })?;
-    let status = phone.status(home, |status| status.invitation.is_some())?;
-    let code = status.invitation.ok_or(Trouble::Code)?.code;
-    assert_eq!(home.screen(), None);
-    let (address, secret) = (home.setup_address.to_string(), secret.clone());
-    let host = thread::spawn(move || join_as_host(&address, &secret, &code, name));
-    let status = phone.status(home, |status| status.candidate.is_some())?;
-    let candidate = status.candidate.ok_or(Trouble::Outdated)?;
-    assert_eq!(
-        (candidate.name.as_str(), candidate.controller),
-        (name, false)
-    );
-    let known = status.devices.len();
-    phone.ask(Command::Approve {
-        robot: home.key(),
-        key: candidate.key,
-    })?;
-    let robot = host.join().map_err(|_| Trouble::Refused)??;
-    assert_eq!(robot, home.key());
-    phone.status(home, |status| {
-        status.devices.len() > known || status.host.is_some()
-    })
-}
+use crate::home::{Home, home_wifi};
+use crate::phone::{House, Phone, QUIZ, Result, authorize, echo, install, invite, lock};
 
 #[test]
 fn another_host_gets_the_voice_only_and_each_route_needs_its_own_consent() -> Result {

@@ -16,7 +16,7 @@ fn say(game: &mut Game, words: &str) {
         .as_chunks()
         .0
         .iter()
-        .map(|&sample| f32::from(i16::from_le_bytes(sample)) / f32::from(i16::MAX))
+        .map(|&sample| i16::from_le_bytes(sample))
         .collect();
     game.speak();
 }

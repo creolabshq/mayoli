@@ -245,6 +245,16 @@ dependencies:
     targets:
     - esp32s3
     version: 4.1.0
+  espressif/mdns:
+    component_hash: 29c9a54a0ac5bc47ef6bc6fad0e25562e93e4daba858a9742b7a8e3c3077503f
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.16.1
   espressif/sensor_hub:
     component_hash: ea30db551c34aee2862482abf8b3164dd3855ecb4b4659b1e6878455c9cb9e22
     dependencies:
@@ -307,6 +317,16 @@ dependencies:
     source:
       type: idf
     version: 6.1.1
+  joltwallet/littlefs:
+    component_hash: 98b5f96bcfbbfad65630fc3c47374e1b0da438c85432f76c7f4676010247576b
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.23.4
   lvgl/lvgl:
     component_hash: 86513f796e0ea4ffdff9f59463996e174aa76ffcd45ff2456f425db0ef6c722b
     dependencies:
@@ -340,6 +360,8 @@ dependencies:
     version: 9.6.1
 direct_dependencies:
 - espressif/m5stack_core_s3
-manifest_hash: ae8ceb51234e84027e6dbe6288237b67aea216f88782079b98780719cf79a79a
+- espressif/mdns
+- joltwallet/littlefs
+manifest_hash: 1cf9d1e6ab285ec1c4a13ff97ddf0d5ee311dc2558c29bf1700f6d3184e6ae98
 target: esp32s3
 version: 3.0.0

@@ -1,12 +1,12 @@
 # Robot setup protocol
 
-`mayoli-setup` lets an adult configure a robot over the local network. The mobile app and the [Rune app](../../apps/desktop/README.md) use the adult side. The K151 firmware needs the robot side for #57.
+`mayoli-setup` lets an adult configure a robot over the local network. The mobile app and the [Rune app](../../apps/desktop/README.md) use the adult side. The [K151 firmware](../../apps/k151/README.md) uses the robot side.
 
 | Part | Use |
 | --- | --- |
 | `adult::Adult` | Robots, signed game library, planned changes and recall relay for one adult device |
 | `robot::Robot` | Access, games and settings on the robot |
-| `Service` | TCP service in front of a `Robot` |
+| `Service` | TCP service in front of a `Robot`. `Service::admit` gives another protocol the same limits on connections |
 | `examples/robot.rs` | Simulated robot for the apps |
 
 The voice link stays in [`mayoli-host`](../host/README.md). This protocol never carries sound or transcripts. `VoiceLine` in [`apps/k151`](../../apps/k151/README.md#liaison-avec-les-appareils-de-la-maison) puts a `Robot` on that link, and `adult/voice.rs` is its phone end.
@@ -53,7 +53,7 @@ A paired phone becomes the host with `Command::SelectHost` and its own ID. `join
 Implement `Board` for the screen, the Wi-Fi, the flash and the game actions. `Robot` owns the only `Core` that decides on access and copies its decisions to each game `Slot`.
 
 - `store` must replace a file atomically. `promote` moves the staged game to its place after its first launch succeeded. `erase_game` succeeds if the file is already gone. If one of them fails, the robot keeps the installed game and the app offers a new attempt.
-- Give every stored game to `Robot::open`. It skips a file that no longer opens, and the adult can install the game again.
+- Give every stored game to `Robot::open`, the games supplied with the firmware first. It skips a file that no longer opens, and the adult can install the game again. If two files have the same ID, the last one wins.
 - `perform` runs the closing orders of a stopped game at once. For `CloseMic`, also cancel an `OpenMic` that is still in progress. If a closing order fails after a failed first launch, the robot repeats it at its next event and accepts no other installation or removal before it succeeds.
 - Send the host, link, gesture and action events to `Robot::event`. `HostReady` concerns only the game in progress or the next one, so confirm the host again after a change of game. Drain `next_action` after each event and after each network request.
 - Close the microphone, then call `mic_closed`. No game starts while a microphone has not confirmed that it is closed.

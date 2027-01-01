@@ -82,7 +82,7 @@ Le programme exporte :
 
 Le texte contient 1 à 1 024 octets UTF-8, sans caractère de contrôle et pas seulement des espaces. La cible refuse à l’installation tout import, plus de 16 exports, les fonctions à plusieurs résultats, les nombres à virgule flottante, les constantes étendues, la mémoire 64 bits et les données placées hors de la page. En Rust, compilez pour `wasm32-unknown-unknown` avec `-C link-arg=-zstack-size=8192`, car la pile par défaut dépasse une page.
 
-Chaque appel part d’une mémoire neuve. La cible limite sa durée avec un nombre d’instructions, `Limits::fuel`. Après un dépassement ou une erreur, ou si le texte dépasse la place restante du modèle, la partie continue et l’IA reçoit la mention « indisponibles ». Écrivez des règles qui restent jouables dans ce cas.
+Chaque appel part d’une mémoire neuve. La cible limite sa durée avec un nombre d’instructions, `Limits::fuel`. Le robot et la mini-app utilisent la même constante `FUEL`. Elle vaut zéro, ce qui refuse le contrat 2, jusqu’à la [mesure sur un K151](../../apps/k151/README.md#7-mesurer-les-calculs). `calibrate` fait cette mesure avec `src/slowest.wasm`, qui parcourt les instructions les plus lentes. Après un dépassement ou une erreur, ou si le texte dépasse la place restante du modèle, la partie continue et l’IA reçoit la mention « indisponibles ». Écrivez des règles qui restent jouables dans ce cas.
 
 ## Rappels et incompatibilités
 

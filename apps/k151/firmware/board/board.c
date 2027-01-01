@@ -94,15 +94,11 @@ esp_err_t k151_show_row(int y, const uint16_t *row) {
     return atomic_load(&delivered) ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }
 
-esp_err_t k151_controls(bool *head, bool *withdraw) {
+esp_err_t k151_controls(bool *head, bool *screen) {
     uint8_t fingers, zones;
     CHECK(read_reg(touch, 0x02, &fingers));
-    *withdraw = (fingers & 0x0f) != 0;
-    if (*withdraw) {
-        *head = false;
-        return ESP_OK;
-    }
     CHECK(read_reg(si12t, 0x10, &zones));
+    *screen = (fingers & 0x0f) != 0;
     *head = (zones & 0x3f) != 0;
     return ESP_OK;
 }
@@ -131,24 +127,16 @@ esp_err_t k151_init(bool *reduced) {
     return ESP_OK;
 }
 
-static esp_err_t save(const char *key, uint8_t value) {
+esp_err_t k151_set_reduced(bool reduced) {
     nvs_handle_t settings;
     CHECK(nvs_open("mayoli", NVS_READWRITE, &settings));
-    esp_err_t status = nvs_set_u8(settings, key, value);
+    esp_err_t status = nvs_set_u8(settings, "reduce", reduced);
     if (status == ESP_OK) status = nvs_commit(settings);
     uint8_t stored;
-    if (status == ESP_OK) status = nvs_get_u8(settings, key, &stored);
-    if (status == ESP_OK && stored != value) status = ESP_ERR_INVALID_RESPONSE;
+    if (status == ESP_OK) status = nvs_get_u8(settings, "reduce", &stored);
+    if (status == ESP_OK && stored != reduced) status = ESP_ERR_INVALID_RESPONSE;
     nvs_close(settings);
     return status;
-}
-
-esp_err_t k151_revoke(void) {
-    return save("voice_routes", 0);
-}
-
-esp_err_t k151_set_reduced(bool reduced) {
-    return save("reduce", reduced);
 }
 
 esp_err_t k151_calibration(int32_t *yaw, int32_t *pitch) {

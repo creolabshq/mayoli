@@ -11,11 +11,14 @@ resolver = "3"
 [dependencies]
 mayoli-k151 = { path = ".." }
 mayoli-core = { path = "../../../crates/core", default-features = false }
+mayoli-host = { path = "../../../crates/host" }
+mayoli-modules = { path = "../../../crates/modules", default-features = false }
+mayoli-setup = { path = "../../../crates/setup" }
 esp-idf-sys = "0.39"
+zeroize = "1.8"
 
 [build-dependencies]
 embuild = { version = "0.33.7", features = ["espidf"] }
-mayoli-core = { path = "../../../crates/core", default-features = false }
 
 [package.metadata.esp-idf-sys]
 esp_idf_version = "tag:v6.1.1"
@@ -25,7 +28,9 @@ component_dirs = "board"
 bindings_header = "board/board.h"
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 overflow-checks = true
 
 [lints.rust]

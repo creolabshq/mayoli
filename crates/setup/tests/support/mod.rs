@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -194,7 +195,7 @@ impl Toy {
             Stored {
                 record: flash.record.clone(),
                 notices: flash.notices.clone(),
-                games: flash.games.values().cloned().collect(),
+                games: flash.games.values().cloned().map(Cow::Owned).collect(),
             }
         };
         let profile = Profile {
@@ -294,7 +295,7 @@ impl VoiceDoor {
                     streams.push(Arc::downgrade(&stream));
                     waves.visits.fetch_add(1, Ordering::AcqRel);
                     let line = line.clone();
-                    thread::spawn(move || line.serve(&stream));
+                    thread::spawn(move || line.serve(&stream, &AtomicBool::default()));
                 }
             }
             Ok(())

@@ -4,10 +4,12 @@ use mayoli_core::{
 };
 use mayoli_host::link::{HostLink, PublicKey, Recording, StaticSecret, TargetLink};
 use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use support::{LAN, TAILSCALE};
 
 const LOCAL_HOST: DeviceId = DeviceId(7);
 const GAME: [u8; 32] = [7; 32];
+const HERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 50_000);
 
 pub(super) fn connect(link: VoiceLink) -> (HostLink, TargetLink) {
     let host = StaticSecret::random();
@@ -16,9 +18,10 @@ pub(super) fn connect(link: VoiceLink) -> (HostLink, TargetLink) {
         host: LOCAL_HOST,
         ..link
     };
-    let (pending, hello) = HostLink::initiate(&host, &PublicKey::from(&target), local).unwrap();
+    let (pending, hello) =
+        HostLink::initiate(&host, &PublicKey::from(&target), local, HERE).unwrap();
     let (waiting, answer) =
-        TargetLink::accept(&target, &PublicKey::from(&host), link, GAME, &hello).unwrap();
+        TargetLink::accept(&target, &PublicKey::from(&host), link, HERE, GAME, &hello).unwrap();
     let (remote, confirm) = pending.finish(&answer).unwrap();
     (remote, waiting.finish(&confirm).unwrap())
 }
@@ -28,20 +31,41 @@ fn the_two_pinned_identities_and_the_route_must_match() {
     let host = StaticSecret::random();
     let target = StaticSecret::random();
     let stranger = StaticSecret::random();
-    let (_, hello) = HostLink::initiate(&host, &PublicKey::from(&target), LAN).unwrap();
+    let (_, hello) = HostLink::initiate(&host, &PublicKey::from(&target), LAN, HERE).unwrap();
     for (local, remote, link) in [
         (&stranger, &host, LAN),
         (&target, &stranger, LAN),
         (&target, &host, TAILSCALE),
     ] {
         assert!(matches!(
-            TargetLink::accept(local, &PublicKey::from(remote), link, GAME, &hello),
+            TargetLink::accept(local, &PublicKey::from(remote), link, HERE, GAME, &hello),
             Err(Error::Link)
         ));
     }
     let (waiting, _) =
-        TargetLink::accept(&target, &PublicKey::from(&host), LAN, GAME, &hello).unwrap();
+        TargetLink::accept(&target, &PublicKey::from(&host), LAN, HERE, GAME, &hello).unwrap();
     assert!(matches!(waiting.finish(&[0; 16]), Err(Error::Link)));
+}
+
+#[test]
+fn a_translated_address_is_never_taken_for_the_home_network() {
+    let (host, target) = (StaticSecret::random(), StaticSecret::random());
+    let (host_key, target_key) = (PublicKey::from(&host), PublicKey::from(&target));
+    let at = |ip: [u8; 4], port| SocketAddr::from((ip, port));
+    let mapped = Ipv4Addr::new(192, 168, 1, 20).to_ipv6_mapped();
+    let abroad = at([203, 0, 113, 9], 50_000);
+    for (link, here, there, passes) in [
+        (LAN, HERE, (mapped, 50_000).into(), true),
+        (LAN, HERE, at([192, 168, 1, 20], 50_001), false),
+        (LAN, HERE, at([192, 168, 1, 2], 50_000), false),
+        (LAN, abroad, abroad, false),
+        (LAN, HERE, at([127, 0, 0, 1], 1), true),
+        (TAILSCALE, HERE, at([192, 168, 1, 2], 1), true),
+    ] {
+        let (_, hello) = HostLink::initiate(&host, &target_key, link, here).unwrap();
+        let accepted = TargetLink::accept(&target, &host_key, link, there, GAME, &hello);
+        assert_eq!(accepted.is_ok(), passes, "{here} {there}");
+    }
 }
 
 #[test]

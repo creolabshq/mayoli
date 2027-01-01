@@ -7,13 +7,20 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[features]
-link = ["dep:mayoli-host", "dep:mayoli-setup"]
-
 [dependencies]
+getrandom.workspace = true
 mayoli-core.workspace = true
-mayoli-host = { workspace = true, optional = true }
-mayoli-setup = { workspace = true, optional = true }
+mayoli-host.workspace = true
+mayoli-modules.workspace = true
+mayoli-setup.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+wat.workspace = true
 
 [lints]
 workspace = true

@@ -1,7 +1,7 @@
 mod wire;
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::num::NonZeroU64;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -16,17 +16,21 @@ use snow::{Builder, HandshakeState, TransportState};
 pub use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::line::route_of;
+use crate::sound::voiced;
 use crate::{Cancel, Error, Input, MAX_SAMPLES};
 
 const BLOCK: usize = 320;
 const TAG: usize = 16;
 const HEADER: usize = 64;
+const SEAT: usize = 18;
 pub const FRAME: usize = HEADER + TAG;
 pub const PORT: u16 = 47_151;
 pub const PRESENCE_LIMIT: Duration = Duration::from_secs(6);
 pub const TRANSFER_LIMIT: Duration = Duration::from_secs(5);
 pub const DECISION_LIMIT: Duration = Duration::from_secs(60);
-type Hello = [u8; 48];
+pub const HELLO: usize = 32 + SEAT + TAG;
+type Hello = [u8; HELLO];
 type Welcome = [u8; 80];
 type Fingerprint = [u8; 32];
 
@@ -96,12 +100,6 @@ impl Recording {
             }
         };
         let clip = package.clip(reply).ok_or(Error::Game)?;
-        let pcm = |byte: u8| (i16::from(byte) - 128) * 256;
-        let samples = clip.iter().zip(clip.iter().skip(1).chain(clip.last()));
-        let samples = samples.flat_map(|(&now, &next)| {
-            let (now, next) = (pcm(now), pcm(next));
-            [now, now / 2 + next / 2]
-        });
         let listen_id = ListenId::new(NonZeroU64::MAX);
         let action = Action::RequestHostTurn(HostTurnRequest {
             destination,
@@ -127,7 +125,7 @@ impl Recording {
         let recording = Self {
             destination,
             listen_id,
-            samples: Mutex::new(Zeroizing::new(samples.take(MAX_SAMPLES).collect())),
+            samples: Mutex::new(Zeroizing::new(voiced(clip).take(MAX_SAMPLES).collect())),
             clipped: false,
             cancel: Cancel::default(),
         };
@@ -221,6 +219,22 @@ pub fn announced(mut stream: impl Read) -> Result<Route, Error> {
     }
 }
 
+fn seat(address: SocketAddr) -> [u8; SEAT] {
+    let mut seat = [0; SEAT];
+    let (ip, port) = seat.split_at_mut(16);
+    ip.copy_from_slice(&match address.ip() {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
+        IpAddr::V6(ip) => ip.octets(),
+    });
+    port.copy_from_slice(&address.port().to_be_bytes());
+    seat
+}
+
+fn at_home(there: SocketAddr, claimed: &[u8; SEAT]) -> bool {
+    there.ip().to_canonical().is_loopback()
+        || (route_of(there.ip()) == Some(Route::Lan) && *claimed == seat(there))
+}
+
 fn handshake<'a>(
     local: &'a StaticSecret,
     peer: &'a PublicKey,
@@ -230,8 +244,8 @@ fn handshake<'a>(
         return Err(Error::Link);
     }
     let prologue: &[u8] = match route {
-        Route::Lan => b"mayoli/voice/2/lan",
-        Route::Tailscale => b"mayoli/voice/2/tailscale",
+        Route::Lan => b"mayoli/voice/3/lan",
+        Route::Tailscale => b"mayoli/voice/3/tailscale",
     };
     Ok(Builder::new("Noise_KK_25519_ChaChaPoly_SHA256".parse()?)
         .prologue(prologue)
@@ -269,10 +283,11 @@ impl HostLink {
         local: &StaticSecret,
         target: &PublicKey,
         link: VoiceLink,
+        here: SocketAddr,
     ) -> Result<(AwaitTarget, Hello), Error> {
         let mut state = handshake(local, target, link.route)?.build_initiator()?;
-        let mut hello = [0; 48];
-        state.write_message(&[], &mut hello)?;
+        let mut hello = [0; HELLO];
+        state.write_message(&seat(here), &mut hello)?;
         Ok((AwaitTarget(state, link), hello))
     }
 
@@ -358,11 +373,16 @@ impl TargetLink {
         local: &StaticSecret,
         host: &PublicKey,
         link: VoiceLink,
+        there: SocketAddr,
         game: Fingerprint,
         hello: &Hello,
     ) -> Result<(AwaitHost, Welcome), Error> {
         let mut state = handshake(local, host, link.route)?.build_responder()?;
-        state.read_message(hello, &mut [])?;
+        let mut claimed = [0; SEAT];
+        state.read_message(hello, &mut claimed)?;
+        if link.route == Route::Lan && !at_home(there, &claimed) {
+            return Err(Error::Link);
+        }
         let mut answer = [0; 80];
         state.write_message(&game, &mut answer)?;
         Ok((

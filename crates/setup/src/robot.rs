@@ -1,5 +1,6 @@
 mod voice;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 
@@ -60,7 +61,7 @@ pub struct Profile {
 pub struct Stored {
     pub record: Option<Vec<u8>>,
     pub notices: Option<Vec<u8>>,
-    pub games: Vec<Vec<u8>>,
+    pub games: Vec<Cow<'static, [u8]>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,6 +96,7 @@ struct Window {
 struct Shelf {
     id: String,
     slot: Slot<'static>,
+    supplied: bool,
 }
 
 trait Gate {
@@ -270,6 +272,7 @@ pub struct Robot<B> {
     trial_ms: u64,
     tried: Setup,
     shelves: Vec<Shelf>,
+    supplied: usize,
     unfinished: Option<Slot<'static>>,
     current: Option<String>,
     actions: VecDeque<Action>,
@@ -319,6 +322,7 @@ impl<B: Board> Robot<B> {
             trial_ms: 0,
             tried: Setup::default(),
             shelves: Vec::new(),
+            supplied: 0,
             unfinished: None,
             current: None,
             actions: VecDeque::new(),
@@ -326,6 +330,11 @@ impl<B: Board> Robot<B> {
         };
         align(&mut robot.gate, &robot.record, &mut robot.codes);
         for game in stored.games {
+            let supplied = match game {
+                Cow::Borrowed(bytes) => bytes.len(),
+                Cow::Owned(_) => 0,
+            };
+            robot.supplied += supplied;
             let restored = Slot::restore(
                 game,
                 profile.capabilities,
@@ -334,7 +343,7 @@ impl<B: Board> Robot<B> {
                 robot.registry.clone(),
             );
             if let Ok(slot) = restored {
-                robot.shelve(slot)?;
+                robot.shelve(slot, supplied > 0)?;
             }
         }
         robot.keep_next();
@@ -432,7 +441,7 @@ impl<B: Board> Robot<B> {
         }
     }
 
-    fn shelve(&mut self, mut slot: Slot<'static>) -> Result<(), Trouble> {
+    fn shelve(&mut self, mut slot: Slot<'static>, supplied: bool) -> Result<(), Trouble> {
         let (id, author) = slot
             .active()
             .map(|game| (game.manifest().id.clone(), Hex(game.author_key())))
@@ -444,8 +453,8 @@ impl<B: Board> Robot<B> {
             slot.configure(QuizConfig::try_from(*settings)?);
         }
         match self.shelves.iter_mut().find(|shelf| shelf.id == id) {
-            Some(shelf) => shelf.slot = slot,
-            None => self.shelves.push(Shelf { id, slot }),
+            Some(shelf) => (shelf.slot, shelf.supplied) = (slot, supplied),
+            None => self.shelves.push(Shelf { id, slot, supplied }),
         }
         Ok(())
     }
@@ -855,11 +864,9 @@ impl<B: Board> Robot<B> {
     }
 
     fn occupied(&self) -> usize {
-        self.shelves
-            .iter()
-            .filter_map(|shelf| shelf.slot.active())
-            .map(|game| game.bytes().len())
-            .sum()
+        let imported = self.shelves.iter().filter(|shelf| !shelf.supplied);
+        let games = imported.filter_map(|shelf| shelf.slot.active());
+        self.supplied + games.map(|game| game.bytes().len()).sum::<usize>()
     }
 
     fn check_install(&self, install: &Install) -> Result<(), Trouble> {
@@ -1017,6 +1024,9 @@ impl<B: Board> Robot<B> {
 
     fn install(&mut self, by: u16, install: &Install, file: Vec<u8>) -> Result<(), Trouble> {
         self.check_install(install)?;
+        if self.is_playing() {
+            self.stop_games()?;
+        }
         let id = &install.id;
         let mut slot = Slot::new(
             id,
@@ -1048,7 +1058,7 @@ impl<B: Board> Robot<B> {
         }
         alerted?;
         self.board.promote(id).map_err(|_| Trouble::Storage)?;
-        self.shelve(slot)?;
+        self.shelve(slot, false)?;
         self.keep_next();
         self.save()
     }

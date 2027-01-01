@@ -8,7 +8,8 @@ use mayoli_host::line::Games;
 use mayoli_host::models::Models;
 use mayoli_modules::quiz::Settings;
 use mayoli_modules::{
-    Error, Game, Hex, Limits, MAX_FILE_BYTES, MAX_NOTICES_BYTES, Package, Registry, Shelf, Target,
+    Error, FUEL, Game, Hex, Limits, MAX_FILE_BYTES, MAX_NOTICES_BYTES, Package, Registry, Shelf,
+    Target,
 };
 use mayoli_setup::adult::Catalog;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ pub const GAME: &[u8] = include_bytes!("../../../modules/bebes-animaux/quiz.mayo
 pub const LIMITS: Limits = Limits {
     file: 16 << 20,
     storage: 32 << 20,
-    fuel: 0,
+    fuel: FUEL,
 };
 pub const RECALLS: Recalls = Recalls {
     key: *include_bytes!("../assets/recalls/key"),

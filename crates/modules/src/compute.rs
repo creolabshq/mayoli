@@ -1,5 +1,5 @@
 use alloc::string::String;
-use mayoli_core::TurnContext;
+use mayoli_core::{PhaseKind, TargetCapabilities, TurnContext};
 use wasmi::{
     Config, EnforcedLimits, Engine, ExternType, Linker, Module, StackLimits, Store,
     StoreLimitsBuilder,
@@ -11,6 +11,12 @@ use crate::{Error, manifest::text};
 
 pub const MAX_WASM_BYTES: usize = 8 * 1024;
 pub const MAX_COMPUTED_BYTES: usize = 1024;
+pub const FUEL: u64 = 0;
+pub const LONGEST_CALL_US: u64 = 5_000;
+const FIRST_FUEL: u64 = 1_000_000;
+const CALIBRATION_ROUNDS: usize = 20;
+const SLOWEST: &[u8] = include_bytes!("slowest.wasm");
+const SLOWEST_LOOPS: u8 = 5;
 const PAGE_BYTES: usize = 64 * 1024;
 const MAX_TABLE_ELEMENTS: usize = 1024;
 const MAX_EXPORTS: usize = 16;
@@ -109,6 +115,40 @@ impl Compute {
             .map(String::from)
             .ok_or(Error::Compute)
     }
+}
+
+pub fn calibrate(now_us: impl Fn() -> u64) -> Result<u64, Error> {
+    let slowest = Compute::parse(SLOWEST)?;
+    let duration = |question_index, fuel| {
+        let context = TurnContext {
+            phase: PhaseKind::Dialogue,
+            dialogue_turn: None,
+            current_question: None,
+            question_index,
+            total_questions: 0,
+            attempts_used: 0,
+            attempts_remaining: 0,
+            hints_used: 0,
+            hints_remaining: 0,
+            score: 0,
+            max_points_this_question: 0,
+            awaiting_confirmation: false,
+            capabilities: TargetCapabilities::full_robot(),
+        };
+        let started = now_us();
+        slowest.run(&context, fuel).unwrap_or_default();
+        now_us().saturating_sub(started)
+    };
+    let mut fuel = FIRST_FUEL;
+    for _ in 0..CALIBRATION_ROUNDS {
+        let longest = (0..SLOWEST_LOOPS).map(|index| duration(index, fuel)).max();
+        let longest = longest.unwrap_or(0);
+        if longest <= LONGEST_CALL_US {
+            return Ok(fuel);
+        }
+        fuel = fuel * LONGEST_CALL_US / longest * 9 / 10;
+    }
+    Err(Error::Compute)
 }
 
 fn loads_without_panic(wasm: &[u8]) -> Result<bool, Error> {

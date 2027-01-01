@@ -1,5 +1,4 @@
 pub mod app;
-pub mod ear;
 pub mod engines;
 pub mod library;
 pub mod line;

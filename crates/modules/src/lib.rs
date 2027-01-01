@@ -12,7 +12,7 @@ mod registry;
 mod shelf;
 mod slot;
 
-pub use compute::{MAX_COMPUTED_BYTES, MAX_WASM_BYTES};
+pub use compute::{FUEL, LONGEST_CALL_US, MAX_COMPUTED_BYTES, MAX_WASM_BYTES, calibrate};
 pub use hex::Hex;
 pub use manifest::{Capabilities, Game, Manifest, Motion, Part, Reply, Required, Turn};
 pub use mayoli_core::DialogueAnswer as Answer;

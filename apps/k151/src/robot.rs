@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use mayoli_setup::robot::{Board, Robot, Turn, VoiceCall};
 pub struct VoiceLine<B> {
     robot: Arc<Mutex<Robot<B>>>,
     taken: AtomicBool,
-    visits: AtomicU64,
+    visits: AtomicU32,
 }
 
 fn broken<E>(_: E) -> Error {
@@ -44,7 +44,7 @@ impl<B: Board> VoiceLine<B> {
         Self {
             robot,
             taken: AtomicBool::new(false),
-            visits: AtomicU64::new(0),
+            visits: AtomicU32::new(0),
         }
     }
 
@@ -52,7 +52,7 @@ impl<B: Board> VoiceLine<B> {
         lock(&self.robot)
     }
 
-    pub fn serve(&self, stream: &TcpStream) -> Result<(), Error> {
+    pub fn serve(&self, stream: &TcpStream, known: &AtomicBool) -> Result<(), Error> {
         deadlines(stream, TRANSFER_LIMIT).map_err(broken)?;
         let route = announced(stream)?;
         let (secret, call) = {
@@ -61,6 +61,7 @@ impl<B: Board> VoiceLine<B> {
         };
         let call = call.ok_or(Error::Link)?;
         let link = accept(stream, &secret, &call.host, call.link, call.game).map_err(broken)??;
+        known.store(true, Ordering::Release);
         if self.taken.swap(true, Ordering::AcqRel) {
             return Err(Error::Busy);
         }
@@ -76,7 +77,7 @@ impl<B: Board> VoiceLine<B> {
         ended.map(drop)
     }
 
-    fn lose(&self, link: VoiceLink, visit: u64, cause: LinkFailure) {
+    fn lose(&self, link: VoiceLink, visit: u32, cause: LinkFailure) {
         let mut robot = self.robot();
         if self.visits.load(Ordering::Acquire) == visit {
             let lost = Event::LinkLost { link, cause };
@@ -84,7 +85,7 @@ impl<B: Board> VoiceLine<B> {
         }
     }
 
-    fn await_return(&self, link: VoiceLink, visit: u64) -> Result<(), Error> {
+    fn await_return(&self, link: VoiceLink, visit: u32) -> Result<(), Error> {
         for _ in 0..PRESENCE_LIMIT.as_millis() / POLL.as_millis() {
             if self.visits.load(Ordering::Acquire) != visit {
                 return Ok(());

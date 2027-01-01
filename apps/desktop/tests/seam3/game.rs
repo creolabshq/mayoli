@@ -11,13 +11,13 @@ use mayoli_core::{
     ListeningIndicator, MicState, PAUSED_PROMPT, PhaseKind, QUESTION_CAT, QuizConfig, ReplyId,
     StepOutput, TargetCapabilities, TurnStageKind, Verdict,
 };
-use mayoli_desktop::ear::{Capture, Ear, Hearing};
 use mayoli_desktop::library::{GAME, Library, RECALLS};
 use mayoli_desktop::line::{Dial, Line, Trouble};
 use mayoli_desktop::target::{Change, Devices, INTEGRATED, Input, Target};
 use mayoli_host::Error;
 use mayoli_host::line::Place;
 use mayoli_host::link::{HostLink, PublicKey, Recording, StaticSecret, TargetLink};
+use mayoli_host::sound::{Ear, Hearing, RATE, Speech};
 use mayoli_modules::{Package, Shelf, quiz};
 
 use crate::shelf::{Home, QUIZ, game as signed};
@@ -38,7 +38,7 @@ pub struct Simulated {
     pub mic_broken: bool,
     pub mic_action: Option<ActionId>,
     pub mic_losses: usize,
-    pub voice: Vec<f32>,
+    pub voice: Vec<i16>,
     pub asked: Vec<(Action, Arc<Recording>)>,
     pub hung_up: usize,
     pub line: Option<Line>,
@@ -108,11 +108,11 @@ impl Devices for Simulated {
         self.mic_losses += 1;
     }
 
-    fn close_mic(&mut self) -> Option<Capture> {
+    fn close_mic(&mut self) -> Option<Speech> {
         self.mic.take()?;
-        let mut ear = Ear::new(16_000);
+        let mut ear = Ear::new(RATE).unwrap();
         ear.hear(self.voice.iter().copied());
-        Some(ear.into_capture())
+        Some(ear.into_speech())
     }
 
     fn leave_host(&mut self) {
@@ -182,7 +182,7 @@ impl Game {
             mic_broken: false,
             mic_action: None,
             mic_losses: 0,
-            voice: vec![0.5; 320],
+            voice: vec![16_000; 320],
             asked: Vec::new(),
             hung_up: 0,
             line: None,
@@ -339,9 +339,10 @@ fn the_mini_app_and_the_core_produce_identical_states_and_actions() {
 fn encrypted_link() -> TargetLink {
     let (host, target) = (StaticSecret::random(), StaticSecret::random());
     let (host_key, target_key) = (PublicKey::from(&host), PublicKey::from(&target));
-    let (called, hello) = HostLink::initiate(&host, &target_key, INTEGRATED).unwrap();
+    let here = (Ipv4Addr::LOCALHOST, 50_000).into();
+    let (called, hello) = HostLink::initiate(&host, &target_key, INTEGRATED, here).unwrap();
     let (waiting, answer) =
-        TargetLink::accept(&target, &host_key, INTEGRATED, [0; 32], &hello).unwrap();
+        TargetLink::accept(&target, &host_key, INTEGRATED, here, [0; 32], &hello).unwrap();
     let (_, confirmation) = called.finish(&answer).unwrap();
     waiting.finish(&confirmation).unwrap()
 }

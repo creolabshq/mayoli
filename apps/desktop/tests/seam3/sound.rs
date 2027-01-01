@@ -1,40 +1,41 @@
 use std::time::Duration;
 
-use mayoli_desktop::ear::{Ear, Hearing};
-use mayoli_desktop::sound::Voice;
+use mayoli_desktop::sound::{Voice, for_host};
+use mayoli_host::sound::{Ear, Hearing};
 
 const RATE: usize = 48_000;
 
-fn tone(ms: usize, level: f32) -> Vec<f32> {
+fn tone(ms: usize, level: f32) -> Vec<i16> {
+    let wave = |i| level * (i as f32 * 220.0 * std::f32::consts::TAU / RATE as f32).sin();
     (0..RATE * ms / 1_000)
-        .map(|i| level * (i as f32 * 220.0 * std::f32::consts::TAU / RATE as f32).sin())
+        .map(|i| (wave(i) * f32::from(i16::MAX)) as i16)
         .collect()
 }
 
 #[test]
 fn speech_ends_after_a_short_silence_and_leaves_as_mono_16_khz() {
-    let mut ear = Ear::new(RATE);
+    let mut ear = Ear::new(RATE).unwrap();
     assert_eq!(ear.hear(tone(2_000, 0.001)), None);
     assert_eq!(ear.hear(tone(1_000, 0.3)), None);
     assert_eq!(ear.hear(tone(500, 0.0)), None);
     assert_eq!(ear.hear(tone(1_000, 0.0)), Some(Hearing::Speech));
     assert_eq!(ear.hear(tone(2_000, 0.3)), None);
-    let (samples, clipped) = ear.into_capture().for_host().unwrap();
-    assert!((16 * 2_000..16 * 2_500).contains(&samples.len()));
-    assert!(samples.iter().any(|&s| s > 8_000));
-    assert!(!clipped);
+    let speech = for_host(ear.into_speech()).unwrap();
+    assert!((16 * 2_000..16 * 2_500).contains(&speech.samples.len()));
+    assert!(speech.samples.iter().any(|&s| s > 8_000));
+    assert!(!speech.clipped);
 }
 
 #[test]
 fn a_quiet_room_counts_as_no_answer() {
-    let mut ear = Ear::new(RATE);
+    let mut ear = Ear::new(RATE).unwrap();
     assert_eq!(ear.hear(tone(7_900, 0.002)), None);
     assert_eq!(ear.hear(tone(200, 0.002)), Some(Hearing::Silence));
 }
 
 #[test]
 fn steady_noise_neither_counts_as_speech_nor_prolongs_an_answer() {
-    let mut ear = Ear::new(RATE);
+    let mut ear = Ear::new(RATE).unwrap();
     assert_eq!(ear.hear(tone(8_100, 0.015)), Some(Hearing::Silence));
     assert_eq!(ear.hear(tone(600, 0.3)), None);
     assert_eq!(ear.hear(tone(800, 0.015)), None);
@@ -43,15 +44,15 @@ fn steady_noise_neither_counts_as_speech_nor_prolongs_an_answer() {
 
 #[test]
 fn saturated_or_endless_speech_is_flagged_as_incomplete() {
-    let mut loud = Ear::new(RATE);
+    let mut loud = Ear::new(RATE).unwrap();
     loud.hear(tone(500, 1.5));
-    assert!(loud.into_capture().for_host().unwrap().1);
-    let mut endless = Ear::new(RATE);
+    assert!(for_host(loud.into_speech()).unwrap().clipped);
+    let mut endless = Ear::new(RATE).unwrap();
     let syllable = [tone(150, 0.3), tone(50, 0.005)].concat();
     assert_eq!(endless.hear(syllable.repeat(155)), Some(Hearing::Speech));
-    let (samples, clipped) = endless.into_capture().for_host().unwrap();
-    assert!(samples.len() <= 16_000 * 30);
-    assert!(clipped);
+    let speech = for_host(endless.into_speech()).unwrap();
+    assert!(speech.samples.len() <= 16_000 * 30);
+    assert!(speech.clipped);
 }
 
 #[test]
