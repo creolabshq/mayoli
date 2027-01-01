@@ -7,7 +7,7 @@ use mayoli_core::{CriticalIncident, ListeningIndicator, PhaseKind, Route, TurnSt
 use mayoli_host::link::announce;
 use mayoli_k151::display::Page;
 use mayoli_setup::adult::{Command, Reach};
-use mayoli_setup::{Network, Routes, StaticSecret};
+use mayoli_setup::{Network, Routes, StaticSecret, Trouble};
 
 use crate::computer::{Computer, Relay};
 use crate::house::{BOTH, HEAD, House, SCREEN};
@@ -264,8 +264,23 @@ fn a_microphone_that_stays_open_raises_an_alert_and_is_closed_as_soon_as_possibl
         network: Network::Lan,
         revision: status.revision,
     })?;
-    assert!(refused.trouble.is_some(), "{refused:?}");
+    assert_eq!(refused.trouble, Some(Trouble::Outdated));
     assert_eq!(phone.online(&house)?.routes, Routes::default());
+    Ok(())
+}
+
+#[test]
+fn a_page_waits_until_a_jammed_microphone_is_closed() -> Result {
+    let house = House::new()?;
+    house.beat();
+    (house.room().mic, house.room().jammed_mic) = (true, true);
+    assert!(house.mayoli().robot().board().recover().is_err());
+    house.hold(SCREEN, 2_100);
+    assert_eq!(house.room().page, None);
+    house.room().jammed_mic = false;
+    house.beat();
+    assert!(!house.room().mic);
+    assert_eq!(house.room().page, Some(Page::Withdrawn));
     Ok(())
 }
 

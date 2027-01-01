@@ -135,7 +135,8 @@ impl<H: Hardware> Body<H> {
     fn turn_page(&mut self, page: Option<Page>) -> bool {
         self.page = page;
         self.page_until_ms = None;
-        self.sign == ListeningIndicator::MicOff && self.draw().is_ok()
+        let closed = !matches!(self.audio, Audio::Stuck(_));
+        closed && self.sign == ListeningIndicator::MicOff && self.draw().is_ok()
     }
 
     pub fn recover(&mut self) -> Result<(), Fault> {
@@ -476,6 +477,7 @@ impl<H: Hardware> Mayoli<H> {
         if let Audio::Stuck(listen_id) = robot.board().audio {
             if close_mic(&mut robot, listen_id) {
                 settle(&mut robot);
+                robot.board().draw().unwrap_or_default();
             }
         }
         let playing = robot.is_playing();

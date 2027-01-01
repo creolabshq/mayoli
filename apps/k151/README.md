@@ -153,9 +153,9 @@ sur la carte.
 | Élément | Octets |
 | --- | ---: |
 | Quiz signé embarqué | 2 980 653 |
-| **`mayoli.bin`** | **5 037 536** |
+| **`mayoli.bin`** | **5 037 568** |
 | Place dans un slot (`0x4f0000`) | 5 177 344 |
-| Reste | 139 808 |
+| Reste | 139 776 |
 
 La place manque vite. Garder `opt-level = "z"`, `lto = "fat"` et le quiz dans un `static`.
 Un `const` le copierait à chaque emploi.
